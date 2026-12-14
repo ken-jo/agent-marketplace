@@ -1,6 +1,7 @@
 import { ChangeStream } from "../src/changeStream.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { appendFileSync, existsSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import type { EgressChannel } from "../src/egressBroker.js";
@@ -102,7 +103,24 @@ const getStructureMock = vi.fn(async (_docId) => ({
 const pickFoldersMock = vi.fn(async () => ({ canceled: false, folders: [] as string[] }));
 
 // Hooks into the copy of a pre-0.8.0 index (torn copies, a full disk).
-let copyFileHook: ((src: string, dst: string) => void | Promise<void>) | null = null;
+let readStreamHook: ((src: string) => void) | null = null;
+vi.mock("node:fs", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...real,
+    createReadStream: (src: string, options: { end: number }) => {
+      const stream = real.createReadStream(src, options);
+      stream.once("open", () => {
+        try {
+          readStreamHook?.(src);
+        } catch (err) {
+          stream.destroy(err as Error);
+        }
+      });
+      return stream;
+    },
+  };
+});
 let statfsOverride: ((path: string) => { bavail: number; bsize: number }) | null = null;
 let statSizeOverride: ((path: string, size: number) => number) | null = null;
 let lstatHook: ((path: string, real: any) => any) | null = null;
@@ -110,10 +128,6 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   const real = await importOriginal<typeof import("node:fs/promises")>();
   return {
     ...real,
-    copyFile: async (src: string, dst: string, mode?: number) => {
-      if (copyFileHook) await copyFileHook(src, dst);
-      return real.copyFile(src, dst, mode);
-    },
     statfs: async (path: string, opts?: any) => (statfsOverride ? statfsOverride(path) : real.statfs(path, opts)),
     stat: async (path: string) => {
       const st = await real.stat(path);
@@ -434,7 +448,7 @@ describe("hostPlugin createPlugin", () => {
     mockWalkedByFolder = null;
     mockLegacyManifest = [];
     legacyIndexManifestMock.mockClear();
-    copyFileHook = null;
+    readStreamHook = null;
     statfsOverride = null;
     statSizeOverride = null;
     lstatHook = null;
@@ -1241,11 +1255,11 @@ describe("hostPlugin createPlugin", () => {
       await writeFile(join(legacy, "fts5.sqlite-wal"), "wal v1");
       await oldIndexHolds(await savedFolders());
       let torn = 0;
-      copyFileHook = async (src) => {
+      readStreamHook = (src) => {
         // A checkpoint lands after the main file was copied, once.
         if (src.endsWith("fts5.sqlite-wal") && torn === 0) {
           torn += 1;
-          await writeFile(join(legacy, "fts5.sqlite-wal"), "wal v2, longer");
+          writeFileSync(join(legacy, "fts5.sqlite-wal"), "wal v2, longer");
         }
       };
       legacyIndexManifestMock.mockImplementationOnce(async (sqlitePath: string) => {
@@ -1261,13 +1275,50 @@ describe("hostPlugin createPlugin", () => {
       await plugin.stop();
     });
 
+    it("caps staging writes when the WAL grows past the disk budget during copy", async () => {
+      const legacy = await legacyIndexFixture();
+      const database = join(legacy, "fts5.sqlite");
+      const wal = `${database}-wal`;
+      const stagedWal = join(manifestCopyDir(), "fts5.sqlite-wal");
+      const oldDatabase = await readFile(database, "utf-8");
+      const oldWal = "committed WAL";
+      await writeFile(wal, oldWal);
+      await oldIndexHolds(await savedFolders());
+      const stagingBudget = Buffer.byteLength(oldDatabase) + Buffer.byteLength(oldWal);
+      statfsOverride = () => ({ bavail: 64 * 1024 * 1024 + 2 * stagingBudget, bsize: 1 });
+      readStreamHook = (src) => {
+        if (src === wal) appendFileSync(wal, " plus a new transaction");
+      };
+      const stagedSizes: number[] = [];
+      statSizeOverride = (path, size) => {
+        if (path === wal && existsSync(stagedWal)) {
+          stagedSizes.push(statSync(stagedWal).size + statSync(join(manifestCopyDir(), "fts5.sqlite")).size);
+        }
+        return size;
+      };
+
+      const { ctx } = makeContext(hostRoot, {}, { pluginDataDir: hostRoot });
+      const plugin = await createPlugin(ctx);
+      try {
+        await plugin.onPublished?.();
+        expect(await settledMigration(plugin)).toMatchObject({ phase: "kept-old", deferred: "no-space" });
+        expect(stagedSizes).toEqual([stagingBudget]);
+        expect(legacyIndexManifestMock).not.toHaveBeenCalled();
+        expect(await readFile(database, "utf-8")).toBe(oldDatabase);
+        expect(await readFile(wal, "utf-8")).toBe(oldWal + " plus a new transaction");
+        await expect(stat(stagedWal)).rejects.toMatchObject({ code: "ENOENT" });
+      } finally {
+        await plugin.stop();
+      }
+    });
+
     it("an old index that keeps changing while copied waits for the next start, without using an attempt", async () => {
       const legacy = await legacyIndexFixture();
       await writeFile(join(legacy, "fts5.sqlite-wal"), "wal");
       await oldIndexHolds(await savedFolders());
       let n = 0;
-      copyFileHook = async (src) => {
-        if (src.endsWith("fts5.sqlite-wal")) await writeFile(join(legacy, "fts5.sqlite-wal"), `wal ${"x".repeat(++n)}`);
+      readStreamHook = (src) => {
+        if (src.endsWith("fts5.sqlite-wal")) writeFileSync(join(legacy, "fts5.sqlite-wal"), `wal ${"x".repeat(++n)}`);
       };
       const { ctx, events } = makeContext(hostRoot, {}, { pluginDataDir: hostRoot });
       const plugin = await createPlugin(ctx);
@@ -1292,12 +1343,12 @@ describe("hostPlugin createPlugin", () => {
           statSizeOverride = (path, size) => path.endsWith("fts5.sqlite") ? 3 * 1024 * 1024 : size;
         },
         () => {
-          copyFileHook = async () => { throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" }); };
+          readStreamHook = () => { throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" }); };
         },
       ]) {
         const legacy = await legacyIndexFixture();
         await oldIndexHolds(await savedFolders());
-        copyFileHook = null;
+        readStreamHook = null;
         statfsOverride = null;
         statSizeOverride = null;
         setup();
@@ -1320,7 +1371,7 @@ describe("hostPlugin createPlugin", () => {
       await oldIndexHolds(await savedFolders());
       statSizeOverride = (path, size) => path === wal ? 512 * 1024 * 1024 : size;
       const copied = vi.fn();
-      copyFileHook = copied;
+      readStreamHook = copied;
       const { ctx } = makeContext(hostRoot, {}, { pluginDataDir: hostRoot });
       const plugin = await createPlugin(ctx);
       await plugin.onPublished?.();

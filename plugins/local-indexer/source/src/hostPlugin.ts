@@ -1,6 +1,7 @@
-import { copyFile, lstat, mkdir, opendir, readFile, readdir, realpath, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
+import { lstat, mkdir, opendir, readFile, readdir, realpath, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { ChangeStream } from "./changeStream.js";
-import { existsSync, readFileSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, readFileSync } from "node:fs";
+import { pipeline } from "node:stream/promises";
 import { randomUUID } from "node:crypto";
 import { basename, dirname, extname, isAbsolute, join, posix as posixPath, relative, resolve, sep as pathSep, win32 as win32Path } from "node:path";
 import { platform as osPlatform, tmpdir as osTmpdir } from "node:os";
@@ -2873,14 +2874,16 @@ export default async function createPlugin(context: PluginRuntimeContext) {
   const LEGACY_COPY_HEADROOM = 64 * 1024 * 1024;
 
   /** Size and mtime of each part of the old index (absent parts included). */
-  async function legacyIndexShape(dir: string): Promise<{ key: string; bytes: number; transferBytes: number }> {
+  async function legacyIndexShape(dir: string) {
     const parts: string[] = [];
+    const sizes = new Map<(typeof LEGACY_INDEX_PARTS)[number], number>();
     let bytes = 0;
     let transferBytes = 0;
     for (const name of LEGACY_INDEX_PARTS) {
       try {
         const st = await stat(join(dir, name));
         parts.push(`${name}:${st.size}:${st.mtimeMs}`);
+        sizes.set(name, st.size);
         bytes += st.size;
         if (name !== "fts5.sqlite-shm") transferBytes += st.size;
       } catch (err) {
@@ -2888,7 +2891,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         parts.push(`${name}:absent`);
       }
     }
-    return { key: parts.join("|"), bytes, transferBytes };
+    return { key: parts.join("|"), sizes, bytes, transferBytes };
   }
 
   /**
@@ -2963,6 +2966,9 @@ export default async function createPlugin(context: PluginRuntimeContext) {
   async function copyLegacyIndex(legacyIndexDir: string, copyDir: string): Promise<string> {
     const copyPath = join(copyDir, "fts5.sqlite");
     for (let attempt = 1; attempt <= LEGACY_COPY_TRIES; attempt += 1) {
+      for (const name of LEGACY_INDEX_PARTS) {
+        await rm(join(copyDir, name), { force: true });
+      }
       const before = await legacyIndexShape(legacyIndexDir);
       const space = await statfs(copyDir);
       const free = Number(space.bavail) * Number(space.bsize);
@@ -2974,14 +2980,23 @@ export default async function createPlugin(context: PluginRuntimeContext) {
           `not enough free disk space to read the old index (${copyBytes} bytes for both copies, ${free} free)`,
         );
       }
-      assertLegacySnapshotSize(before.transferBytes);
+      let complete = before.sizes.has("fts5.sqlite");
       try {
-        for (const name of LEGACY_INDEX_PARTS) {
-          await rm(join(copyDir, name), { force: true });
+        for (const [name, size] of before.sizes) {
+          const destination = join(copyDir, name);
+          if (size === 0) {
+            await writeFile(destination, "", { flag: "wx" });
+            continue;
+          }
+          // Each part can use only its share of the space approved above.
+          // The shape check below detects growth past this inclusive end.
+          const source = createReadStream(join(legacyIndexDir, name), { end: size - 1 });
           try {
-            await copyFile(join(legacyIndexDir, name), join(copyDir, name));
+            await pipeline(source, createWriteStream(destination, { flags: "wx" }));
+            if (source.bytesRead !== size) complete = false;
           } catch (err) {
-            if ((err as NodeJS.ErrnoException).code !== "ENOENT" || name === "fts5.sqlite") throw err;
+            if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+            complete = false;
           }
         }
       } catch (err) {
@@ -2991,7 +3006,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         throw err;
       }
       const after = await legacyIndexShape(legacyIndexDir);
-      if (after.key === before.key) return copyPath;
+      if (complete && after.key === before.key) return copyPath;
       console.error("warn", "local_indexer.index_migration.copy_torn", { attempt });
     }
     throw new MigrationDeferred(
