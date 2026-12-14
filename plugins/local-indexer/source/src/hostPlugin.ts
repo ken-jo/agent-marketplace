@@ -2834,6 +2834,12 @@ export default async function createPlugin(context: PluginRuntimeContext) {
   // vectors), read once and kept beside the old directory so a retry, or a
   // start after the user moved files, measures against the same list.
   const indexMigrationManifestPath = join(pluginDataDir, "index-migration-manifest.json");
+  const legacyManifestStageDir = join(pluginDataDir, LEGACY_MANIFEST_STAGE_DIR);
+
+  async function clearLegacyManifestStage(): Promise<void> {
+    if (!(await lstat(legacyManifestStageDir).catch(() => null))?.isDirectory()) return;
+    await Promise.allSettled(LEGACY_INDEX_PARTS.map((name) => rm(join(legacyManifestStageDir, name), { force: true })));
+  }
 
   async function loadLegacyManifest(legacyIndexDir: string): Promise<LegacyManifest> {
     try {
@@ -2862,12 +2868,11 @@ export default async function createPlugin(context: PluginRuntimeContext) {
     // folder missing from a later list was removed by the user.
     const folderSet = await loadPersistedFolderSet();
     const folders = folderSet.source === "saved" ? [...folderSet.folders] : null;
-    const copyDir = join(pluginDataDir, LEGACY_MANIFEST_STAGE_DIR);
     // Staging is part of post-readiness migration so a filesystem error here
     // is reported by migrateLegacyIndex and leaves the incumbent index intact.
-    await mkdir(copyDir, { recursive: true });
+    await mkdir(legacyManifestStageDir, { recursive: true });
     try {
-      const copyPath = await copyLegacyIndex(legacyIndexDir, copyDir);
+      const copyPath = await copyLegacyIndex(legacyIndexDir, legacyManifestStageDir);
       const rows = await workerClient.legacyIndexManifest(copyPath);
       const documents = rows.map(({ path, mtimeMs, hadVectors }) => ({ path, mtimeMs, hadVectors }));
       await writeFile(indexMigrationManifestPath, JSON.stringify({ version: 2, documents, folders }), "utf-8");
@@ -2878,7 +2883,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       });
       return { documents, folders };
     } finally {
-      await Promise.allSettled(LEGACY_INDEX_PARTS.map((name) => rm(join(copyDir, name), { force: true })));
+      await clearLegacyManifestStage();
     }
   }
 
@@ -3298,6 +3303,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
             startupWarmupPromise = null;
           });
       }
+      if (!indexMigrationPromise) await clearLegacyManifestStage();
       startIndexMigration();
     })();
     try {

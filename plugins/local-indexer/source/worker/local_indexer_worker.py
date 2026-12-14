@@ -50,7 +50,9 @@ import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
+import stat
 import sys
 import tempfile
 import time
@@ -69,6 +71,24 @@ LEGACY_SNAPSHOT_CHUNK_BYTES = 1024 * 1024
 # uneven split between the SQLite and WAL files.
 LEGACY_SNAPSHOT_MAX_BYTES = 512 * LEGACY_SNAPSHOT_CHUNK_BYTES
 LEGACY_SNAPSHOT_MAX_CHUNKS = 513
+LEGACY_SNAPSHOT_DIR_PREFIX = "legacy-manifest-"
+
+
+def reclaim_legacy_snapshots(state_dir: str) -> None:
+    if not state_dir:
+        return
+    try:
+        for path in Path(state_dir).glob(f"{LEGACY_SNAPSHOT_DIR_PREFIX}*"):
+            try:
+                info = path.lstat()
+                # Skip symlinks and Windows junctions, even with a matching name.
+                if (stat.S_ISDIR(info.st_mode) and not
+                        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                    shutil.rmtree(path)
+            except OSError as exc:
+                _warning("legacy_snapshot.reclaim_failed", error=str(exc))
+    except OSError as exc:
+        _warning("legacy_snapshot.reclaim_failed", error=str(exc))
 
 # Ensure the worker directory is importable whether launched from the
 # repository root or from inside the extraResources bundle.
@@ -527,6 +547,7 @@ class AppState:
         self.lock = asyncio.Lock()
         self.started_at = time.time()
         self.storage_closed = False
+        self.legacy_snapshot: Optional[tempfile.TemporaryDirectory] = None
         # The frame limit the host announced (serve() points this at the
         # peer once the hello is answered); answers that grow with the index
         # are paged to stay inside it.
@@ -538,6 +559,11 @@ class AppState:
             "search_vector": 0,
             "search_hybrid": 0,
         }
+
+    def close_legacy_snapshot(self) -> None:
+        if self.legacy_snapshot is not None:
+            self.legacy_snapshot.cleanup()
+            self.legacy_snapshot = None
 
     def close_storage(self) -> None:
         if self.storage_closed:
@@ -687,36 +713,34 @@ def build_handlers(state: AppState, *, egress_relay: Optional[Any] = None) -> Di
         cut = _budgeted_page(rows, req.limit, state.frame_bytes_max(), "doc_id")
         return {"documents": cut["rows"], "next_after": cut["next_after"]}
 
-    manifest_snapshot: Optional[tempfile.TemporaryDirectory] = None
     snapshot_id: Optional[str] = None
     snapshot_reading = False
     snapshot_bytes = 0
     snapshot_chunks = 0
 
     def discard_snapshot(request_id: Optional[str]) -> None:
-        nonlocal manifest_snapshot, snapshot_id
-        if manifest_snapshot is not None and request_id == snapshot_id:
-            manifest_snapshot.cleanup()
-            manifest_snapshot = None
+        nonlocal snapshot_id
+        if request_id == snapshot_id:
+            state.close_legacy_snapshot()
             snapshot_id = None
 
     def begin_snapshot(req: LegacySnapshotRequest) -> None:
-        nonlocal manifest_snapshot, snapshot_id, snapshot_reading
+        nonlocal snapshot_id, snapshot_reading
         nonlocal snapshot_bytes, snapshot_chunks
         state_dir = state.runtime_info.get("state_dir")
         if not state_dir:
             raise RequestError(SERVER_ERROR, "legacy manifest recovery requires a worker state directory")
         discard_snapshot(snapshot_id)
-        manifest_snapshot = tempfile.TemporaryDirectory(prefix="legacy-manifest-", dir=state_dir)
+        state.legacy_snapshot = tempfile.TemporaryDirectory(prefix=LEGACY_SNAPSHOT_DIR_PREFIX, dir=state_dir)
         snapshot_id = req.snapshot_id
         snapshot_reading = False
         snapshot_bytes = 0
         snapshot_chunks = 0
 
     def snapshot_path(request_id: str, filename: str) -> Path:
-        if manifest_snapshot is None or request_id != snapshot_id:
+        if state.legacy_snapshot is None or request_id != snapshot_id:
             raise RequestError(INVALID_PARAMS, "legacy snapshot is not active")
-        return Path(manifest_snapshot.name) / filename
+        return Path(state.legacy_snapshot.name) / filename
 
     def write_snapshot_chunk(req: LegacySnapshotChunk) -> None:
         nonlocal snapshot_bytes, snapshot_chunks
@@ -883,6 +907,7 @@ def build_handlers(state: AppState, *, egress_relay: Optional[Any] = None) -> Di
         state.search.set_embedding_egress(False)
         state.openai_api_key = ""
         async with state.lock:
+            await asyncio.to_thread(discard_snapshot, snapshot_id)
             await asyncio.to_thread(state.close_storage)
         return {"bye": True}
 
@@ -1144,6 +1169,7 @@ async def serve(
 
     storage = resolve_storage(args, env)
     try:
+        await asyncio.to_thread(reclaim_legacy_snapshots, storage["state_dir"])
         state = await asyncio.to_thread(state_factory, args, storage, relay)
     except Exception as exc:
         holder["error"] = str(exc)
@@ -1167,6 +1193,12 @@ async def serve(
         await asyncio.wait_for(close_stores(), close_timeout_s)
     except Exception as exc:  # pragma: no cover - a wedged store
         _warning("shutdown.storage_close_timeout", error=str(exc))
+    finally:
+        # Explicit even if a wedged store exceeded the close deadline.
+        try:
+            state.close_legacy_snapshot()
+        except OSError as exc:
+            _warning("shutdown.legacy_snapshot_close_failed", error=str(exc))
     peer.flush()
     return 0
 

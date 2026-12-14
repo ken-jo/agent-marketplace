@@ -1478,6 +1478,21 @@ describe("hostPlugin createPlugin", () => {
       await plugin.stop();
     });
 
+    it("clears interrupted staging even when there is no legacy index to migrate", async () => {
+      await mkdir(manifestCopyDir(), { recursive: true });
+      const stagedWal = join(manifestCopyDir(), "fts5.sqlite-wal");
+      const otherFile = join(manifestCopyDir(), "unrelated");
+      await writeFile(stagedWal, "interrupted copy");
+      await writeFile(otherFile, "keep");
+      const { ctx } = makeContext(hostRoot, {}, { pluginDataDir: hostRoot });
+      const plugin = await createPlugin(ctx);
+      await plugin.onPublished?.();
+      await expect(stat(stagedWal)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await readFile(otherFile, "utf-8")).toBe("keep");
+      expect(legacyIndexManifestMock).not.toHaveBeenCalled();
+      await plugin.stop();
+    });
+
     it("reports a blocked staging path after publication and keeps the old index", async () => {
       const legacy = await legacyIndexFixture();
       await writeFile(manifestCopyDir(), "staging is obstructed");
