@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.8.4] - Unreleased
+
+Use Ave's worker state directory for the default scratch workspace, so Local Indexer can start with its background worker approval and no plugin-data write grant. User-chosen storage still goes through Ave's existing permission checks. Legacy index rebuilds read their SQLite copies in the plugin process.
+
 ## [0.8.3] - Unreleased
 
 Declare `background:spawn-worker`, so Ave can ask once when the extension is enabled for the indexing worker it starts after publication, outside any tool call, instead of refusing it. The extension makes no background model call and declares none.
