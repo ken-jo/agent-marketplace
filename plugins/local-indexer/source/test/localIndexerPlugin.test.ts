@@ -15,6 +15,7 @@ import { dirname, join, resolve } from "node:path";
 import { flattenAgentPluginsManifest, type PluginWorkerSpec } from "@ave/plugin-contract";
 import {
   LEGACY_INDEX_DIR_NAME,
+  LEGACY_MANIFEST_STAGE_DIR,
   LOCAL_INDEXER_WORKER_ID,
   LocalIndexerPlugin,
 } from "../src/localIndexerPlugin";
@@ -431,13 +432,21 @@ describe("LocalIndexerPlugin — worker egress requests", () => {
 });
 
 describe("LocalIndexerPlugin — index location", () => {
-  it("reports the pre-0.8.0 index directory when it still holds an index", async () => {
+  it("reports the legacy index and grants read access only to its staging copy", async () => {
     await withTempDir("ave-li-legacy-", async (dir) => {
       const legacy = join(dir, LEGACY_INDEX_DIR_NAME);
       await mkdir(legacy, { recursive: true });
       await writeFile(join(legacy, "fts5.sqlite"), "");
-      const plugin = makePlugin(spawnSequence(readyWorker({}, { document_count: 3 })).spawnWorker, { pluginDataDir: dir });
+      const { spawnWorker, specs } = spawnSequence(readyWorker({}, { document_count: 3 }));
+      const plugin = makePlugin(spawnWorker, { pluginDataDir: dir });
       await plugin.start();
+      const stage = join(dir, LEGACY_MANIFEST_STAGE_DIR);
+      const spec = specs[0]!;
+      const args = spec.args ?? [];
+      expect(args[args.indexOf("--legacy-manifest-stage") + 1]).toBe(stage);
+      expect(spec.allowReadPaths).toContain(stage);
+      expect(spec.allowReadPaths).not.toContain(legacy);
+      expect(spec.allowWritePaths).toBeUndefined();
       expect(plugin.getIndexLocation()).toEqual({
         indexRoot: "/state/workers/local-indexer-worker/index",
         documentCount: 3,

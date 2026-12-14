@@ -12,17 +12,15 @@
  */
 import { describe, expect, it, vi } from "vitest";
 import { existsSync, statSync } from "node:fs";
-import { chmod, copyFile, mkdir, mkdtemp, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { WorkerControlError } from "@ave/plugin-contract";
 import { FolderAutoIndexer } from "../src/folderIndexer";
 import {
   BACKFILL_STOP_AFTER,
   INDEX_MIGRATION_MAX_ATTEMPTS,
   migrateLegacyIndex,
-  readLegacyManifestCopy,
   type FolderSource,
   type IndexMigrationDeps,
   type DirectIndexResult,
@@ -43,34 +41,6 @@ interface Row {
   content_state: string;
   mtime_ms: number;
 }
-
-it("reads indexed documents and their vector coverage from a legacy WAL copy", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "ave-legacy-wal-"));
-  const original = join(dir, "original.sqlite");
-  const copy = join(dir, "copy.sqlite");
-  const db = new DatabaseSync(original);
-  try {
-    db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA wal_autocheckpoint = 0;
-      CREATE TABLE documents (doc_id TEXT, path TEXT, mtime_ms INTEGER, status TEXT);
-      CREATE TABLE chunks (doc_id TEXT, chunk_id TEXT);
-      CREATE TABLE embeddings_meta (chunk_id TEXT);
-      PRAGMA wal_checkpoint(TRUNCATE);
-      INSERT INTO documents VALUES ('a', '/a.md', 123, 'indexed'), ('b', '/b.md', 456, 'failed');
-      INSERT INTO chunks VALUES ('a', 'a1');
-      INSERT INTO embeddings_meta VALUES ('a1');
-    `);
-    await copyFile(original, copy);
-    await copyFile(original + "-wal", copy + "-wal");
-    await expect(readLegacyManifestCopy(copy)).resolves.toEqual([
-      { path: "/a.md", mtimeMs: 123, hadVectors: true },
-    ]);
-  } finally {
-    db.close();
-    await rm(dir, { recursive: true, force: true });
-  }
-});
 
 /**
  * The new index, behind a scripted stdio worker. Embedding is "up" or "down";

@@ -362,7 +362,8 @@ export class WorkerClient implements WorkerSearchClient, KnowledgeWorkerClient {
 
   /**
    * The documents a copy of a pre-0.8.0 index held as indexed. `sqlitePath`
-   * must be inside the worker's workspace. Paged like listDocuments.
+   * must point to the worker's configured legacy staging copy or be inside
+   * the worker's workspace. Paged like listDocuments.
    */
   async legacyIndexManifest(sqlitePath: string): Promise<LegacyIndexDocument[]> {
     const rows: RawLegacyIndexRow[] = [];

@@ -34,10 +34,6 @@ let mockLegacyManifest: Array<{
 const prePopulateCacheMock = vi.fn((_docs: unknown[]) => {});
 const prePopulateCacheFromStateMock = vi.fn((_state: Map<string, unknown>) => {});
 const legacyIndexManifestMock = vi.fn(async (_sqlitePath: string) => mockLegacyManifest);
-vi.mock("../src/indexMigration.js", async (importOriginal) => ({
-  ...await importOriginal<typeof import("../src/indexMigration.js")>(),
-  readLegacyManifestCopy: (sqlitePath: string) => legacyIndexManifestMock(sqlitePath),
-}));
 let mockIndexLocation: {
   indexRoot: string;
   documentCount: number;
@@ -263,7 +259,7 @@ vi.mock("../src/folderIndexer.js", () => {
   return { FolderAutoIndexer };
 });
 
-vi.mock("../src/localIndexerPlugin.js", () => {
+vi.mock("../src/localIndexerPlugin.js", async (importOriginal) => {
   class LocalIndexerPlugin {
     opts;
     started = false;
@@ -274,6 +270,7 @@ vi.mock("../src/localIndexerPlugin.js", () => {
     get isRunning() { return this.started; }
     getWorkerClient() {
       return {
+        legacyIndexManifest: legacyIndexManifestMock,
         searchBm25: searchBm25Mock,
         searchVector: searchVectorMock,
         searchHybrid: searchHybridMock,
@@ -324,7 +321,10 @@ vi.mock("../src/localIndexerPlugin.js", () => {
     async getDocumentStructure() { return { sections: [] }; }
     async getPageContent() { return []; }
   }
-  return { LocalIndexerPlugin };
+  return {
+    ...await importOriginal<typeof import("../src/localIndexerPlugin.js")>(),
+    LocalIndexerPlugin,
+  };
 });
 
 import createPlugin, { MAX_PREVIEW_ENTRIES } from "../src/hostPlugin.js";
@@ -992,7 +992,7 @@ describe("hostPlugin createPlugin", () => {
 
     const ledgerPath = () => join(hostRoot, "index-migration-attempts.json");
     const manifestPath = () => join(hostRoot, "index-migration-manifest.json");
-    const manifestCopyDir = () => join(hostRoot, ".local-indexer-workspace", ".legacy-index-manifest");
+    const manifestCopyDir = () => join(hostRoot, ".legacy-index-manifest");
 
     async function settledMigration(plugin: any) {
       let status: any;
@@ -1014,7 +1014,7 @@ describe("hostPlugin createPlugin", () => {
       await writeFile(join(legacy, "fts5.sqlite-wal"), "un-checkpointed rows");
       await oldIndexHolds(await savedFolders());
       await writeFile(ledgerPath(), JSON.stringify({ attempts: 2, lastReason: "earlier" }));
-      // The plugin reads a copy in its workspace, WAL included.
+      // The worker reads a staged copy, WAL included.
       legacyIndexManifestMock.mockImplementationOnce(async (sqlitePath: string) => {
         expect(sqlitePath).toBe(join(manifestCopyDir(), "fts5.sqlite"));
         expect(await readFile(sqlitePath, "utf-8")).toBe("pre-0.8.0 index");
@@ -1039,7 +1039,8 @@ describe("hostPlugin createPlugin", () => {
       await expect(stat(legacy)).rejects.toMatchObject({ code: "ENOENT" });
       await expect(stat(ledgerPath())).rejects.toMatchObject({ code: "ENOENT" });
       await expect(stat(manifestPath())).rejects.toMatchObject({ code: "ENOENT" });
-      await expect(stat(manifestCopyDir())).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(stat(join(manifestCopyDir(), "fts5.sqlite-wal"))).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(stat(join(manifestCopyDir(), "fts5.sqlite"))).rejects.toMatchObject({ code: "ENOENT" });
       const notices = migrationNotices(events);
       expect(notices).toHaveLength(2);
       expect(notices[0]).toMatch(/전체 재인덱싱/);
@@ -1073,7 +1074,7 @@ describe("hostPlugin createPlugin", () => {
       const saved = JSON.parse(await readFile(manifestPath(), "utf-8"));
       expect(saved).toMatchObject({ version: 2, folders: [docs] });
       expect(saved.documents.map((d: any) => d.path)).toEqual(mockLegacyManifest.map((d) => d.path));
-      await expect(stat(manifestCopyDir())).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(stat(join(manifestCopyDir(), "fts5.sqlite"))).rejects.toMatchObject({ code: "ENOENT" });
       await plugin.stop();
 
       // The next start measures against the saved manifest, without reading the old index again.
@@ -1423,7 +1424,7 @@ describe("hostPlugin createPlugin", () => {
       expect(keptLog?.reason).toBe("the old index could not be read: Error (SQLITE_CORRUPT)");
       expect(JSON.stringify(keptLog)).not.toContain(hostRoot);
       expect((await stat(join(legacy, "fts5.sqlite"))).isFile()).toBe(true);
-      await expect(stat(manifestCopyDir())).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(stat(join(manifestCopyDir(), "fts5.sqlite"))).rejects.toMatchObject({ code: "ENOENT" });
       await plugin.stop();
     });
 

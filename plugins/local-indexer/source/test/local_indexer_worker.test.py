@@ -610,8 +610,8 @@ def test_legacy_manifest_keeps_rows_the_wal_has_not_checkpointed(tmp_path: Path)
     )
     writer.commit()
     try:
-        workspace = tmp_path / "workspace"
-        copy = _copy_index(src, workspace)  # copied while the rows are only in the -wal
+        staging = tmp_path / "plugin-data"
+        copy = _copy_index(src, staging)  # copied while the rows are only in the -wal
         assert Path(f"{copy}-wal").stat().st_size > 0
         # Control: an immutable open of the same copy cannot see them.
         immutable = sqlite3.connect(f"file:{copy}?immutable=1", uri=True)
@@ -619,8 +619,34 @@ def test_legacy_manifest_keeps_rows_the_wal_has_not_checkpointed(tmp_path: Path)
             assert immutable.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == 0
         finally:
             immutable.close()
-        page = _call(_manifest_handlers(workspace), "legacy_index_manifest", {"sqlite_path": str(copy)})
-        assert [r["doc_id"] for r in page["documents"]] == [f"d{i}" for i in range(5)]
+        shm = Path(f"{copy}-shm")
+        shm.unlink()
+        state_dir = tmp_path / "worker-state"
+        state_dir.mkdir()
+        state = w.AppState(
+            indexer=FakeIndexer(), search=FakeSearch(),
+            runtime_info={"workspace": str(state_dir / "index" / "workspace"), "state_dir": str(state_dir)},
+            legacy_manifest_stage=str(copy.parent),
+        )
+        handlers = w.build_handlers(state)
+        main_before = copy.read_bytes()
+        wal_before = Path(f"{copy}-wal").read_bytes()
+        rows = []
+        params = {"sqlite_path": str(copy), "limit": 2}
+        while True:
+            page = _call(handlers, "legacy_index_manifest", params)
+            rows.extend(r["doc_id"] for r in page["documents"])
+            if page["next_after"] is None:
+                break
+            params["after"] = page["next_after"]
+        assert rows == [f"d{i}" for i in range(5)]
+        assert copy.read_bytes() == main_before
+        assert Path(f"{copy}-wal").read_bytes() == wal_before
+        assert not shm.exists()
+        assert list(state_dir.iterdir()) == []
+        with pytest.raises(sc.RequestError) as outside:
+            _call(handlers, "legacy_index_manifest", {"sqlite_path": str(src)})
+        assert outside.value.code == sc.INVALID_PARAMS
     finally:
         writer.close()
 

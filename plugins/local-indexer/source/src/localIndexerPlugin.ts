@@ -24,6 +24,7 @@ export const LOCAL_INDEXER_WORKER_ID = "local-indexer-worker";
 
 /** Where versions before 0.8.0 kept the index, inside the plugin's own data directory. */
 export const LEGACY_INDEX_DIR_NAME = "index";
+export const LEGACY_MANIFEST_STAGE_DIR = ".legacy-index-manifest";
 
 const DEFAULT_OPENAI_MODEL = "text-embedding-3-small";
 const OPENAI_MODEL_PREFIXES = ["text-embedding-"];
@@ -323,6 +324,16 @@ export class LocalIndexerPlugin {
       allowWritePaths.push(workspace);
     }
     if (userIndexRoot) args.push("--index-root", userIndexRoot);
+    const legacyCandidate = !userIndexRoot && this.options.pluginDataDir
+      ? resolve(this.options.pluginDataDir, LEGACY_INDEX_DIR_NAME)
+      : null;
+    const legacyStage = legacyCandidate && existsSync(resolve(legacyCandidate, "fts5.sqlite"))
+      ? resolve(legacyCandidate, "..", LEGACY_MANIFEST_STAGE_DIR)
+      : null;
+    if (legacyStage) {
+      await mkdir(legacyStage, { recursive: true });
+      args.push("--legacy-manifest-stage", legacyStage);
+    }
 
     if (this.options.model) {
       args.push("--model", this.options.model);
@@ -438,6 +449,7 @@ export class LocalIndexerPlugin {
     // environment, not just its entry files. Keep grants within this lock's
     // runtime rather than widening to the runtime root or another plugin.
     const workerReadGrantPaths = [pythonExecutable, workerScriptPath, dirname(workerScriptPath)];
+    if (legacyStage) workerReadGrantPaths.push(legacyStage);
     const venvRoot = dirname(dirname(pythonExecutable));
     if (dirname(venvRoot) !== venvRoot && /[\\/]venv$/.test(venvRoot)) {
       workerReadGrantPaths.push(venvRoot, resolve(venvRoot, "../python"));
@@ -496,11 +508,11 @@ export class LocalIndexerPlugin {
     });
     this.workerHandle = handle;
     this.workerClient.attach(handle);
-    await this.waitUntilReady(userIndexRoot);
+    await this.waitUntilReady(userIndexRoot, legacyStage ? legacyCandidate : null);
   }
 
   /** Wait for the worker's stores to open, and learn where the index lives. */
-  private async waitUntilReady(userIndexRoot: string | null): Promise<void> {
+  private async waitUntilReady(userIndexRoot: string | null, legacyCandidate: string | null): Promise<void> {
     let info: WorkerRuntimeInfo;
     try {
       info = await this.workerClient.runtimeInfo({ signal: AbortSignal.timeout(this.options.startupTimeoutMs) });
@@ -512,9 +524,6 @@ export class LocalIndexerPlugin {
         `Local Indexer worker failed to become ready within ${this.options.startupTimeoutMs}ms: ${(err as Error).message}`,
       );
     }
-    const legacyCandidate = !userIndexRoot && this.options.pluginDataDir
-      ? resolve(this.options.pluginDataDir, LEGACY_INDEX_DIR_NAME)
-      : null;
     const legacyIndexDir = legacyCandidate
       && resolve(info.index_root) !== legacyCandidate
       && existsSync(resolve(legacyCandidate, "fts5.sqlite"))

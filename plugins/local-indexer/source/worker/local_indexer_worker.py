@@ -49,8 +49,10 @@ import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional
@@ -509,10 +511,12 @@ class AppState:
         search: Any,
         runtime_info: Dict[str, Any],
         openai_api_key: str = "",
+        legacy_manifest_stage: str = "",
     ) -> None:
         self.indexer = indexer
         self.search = search
         self.runtime_info = runtime_info
+        self.legacy_manifest_stage = legacy_manifest_stage
         # Used only by the direct (non-relayed) caption fallback; kept out of
         # runtime_info, which the plugin reads.
         self.openai_api_key = openai_api_key
@@ -677,21 +681,66 @@ def build_handlers(state: AppState, *, egress_relay: Optional[Any] = None) -> Di
         cut = _budgeted_page(rows, req.limit, state.frame_bytes_max(), "doc_id")
         return {"documents": cut["rows"], "next_after": cut["next_after"]}
 
-    async def legacy_index_manifest(params: Any) -> Dict[str, Any]:
-        # Read-only over a copy the plugin placed in the workspace; the worker
-        # never reads the old index directory itself. Paged like documents_list.
-        req = _validated(LegacyManifestRequest, params)
-        workspace = str(state.runtime_info.get("workspace") or "")
-        if not workspace or not _is_within(req.sqlite_path, workspace):
-            raise RequestError(INVALID_PARAMS, "sqlite_path must be inside the worker workspace")
-        if not os.path.isfile(req.sqlite_path):
-            raise RequestError(NOT_FOUND, f"no index copy at {req.sqlite_path}")
+    manifest_snapshot: Optional[tempfile.TemporaryDirectory] = None
+
+    def read_staged_manifest(req: LegacyManifestRequest, staged: Path) -> Dict[str, Any]:
+        nonlocal manifest_snapshot
+
+        def cleanup() -> None:
+            nonlocal manifest_snapshot
+            if manifest_snapshot is not None:
+                manifest_snapshot.cleanup()
+                manifest_snapshot = None
+
         try:
-            rows = await _blocking(read_legacy_manifest_page, req.sqlite_path, req.after, req.limit)
-        except (sqlite3.DatabaseError, ValueError) as exc:
-            raise RequestError(SERVER_ERROR, f"the old index could not be read: {exc}") from None
-        cut = _budgeted_page(rows, req.limit, state.frame_bytes_max(), "doc_id")
+            if req.after is None:
+                cleanup()
+                state_dir = state.runtime_info.get("state_dir")
+                if not state_dir:
+                    raise ValueError("legacy manifest recovery requires a worker state directory")
+                manifest_snapshot = tempfile.TemporaryDirectory(prefix="legacy-manifest-", dir=state_dir)
+                # Rebuild the SHM in private writable state, even when the
+                # staging directory has a WAL but no SHM. Never open staging
+                # with SQLite or grant the worker write access to it.
+                for part in (staged, staged.with_name(staged.name + "-wal")):
+                    try:
+                        if part.is_symlink():
+                            raise ValueError("legacy manifest staging files must not be symlinks")
+                        shutil.copyfile(part, Path(manifest_snapshot.name) / part.name)
+                    except FileNotFoundError:
+                        if part == staged:
+                            raise
+            if manifest_snapshot is None:
+                raise ValueError("legacy manifest paging must start at the first page")
+            copy = Path(manifest_snapshot.name) / staged.name
+            rows = read_legacy_manifest_page(str(copy), req.after, req.limit)
+            page = manifest_page(rows, req.limit)
+            if page["next_after"] is None:
+                cleanup()
+            return page
+        except (OSError, sqlite3.DatabaseError, ValueError):
+            cleanup()
+            raise
+
+    def manifest_page(rows: List[Dict[str, Any]], limit: int) -> Dict[str, Any]:
+        cut = _budgeted_page(rows, limit, state.frame_bytes_max(), "doc_id")
         return {"documents": cut["rows"], "next_after": cut["next_after"]}
+
+    async def legacy_index_manifest(params: Any) -> Dict[str, Any]:
+        req = _validated(LegacyManifestRequest, params)
+        staged = Path(state.legacy_manifest_stage) / "fts5.sqlite"
+        try:
+            if state.legacy_manifest_stage and Path(os.path.abspath(req.sqlite_path)) == staged:
+                return await _exclusive(state, read_staged_manifest, req, staged)
+            workspace = str(state.runtime_info.get("workspace") or "")
+            if not workspace or not _is_within(req.sqlite_path, workspace):
+                raise RequestError(INVALID_PARAMS, "sqlite_path must be inside the worker workspace or be the configured staging copy")
+            if not os.path.isfile(req.sqlite_path):
+                raise RequestError(NOT_FOUND, f"no index copy at {req.sqlite_path}")
+            rows = await _blocking(read_legacy_manifest_page, req.sqlite_path, req.after, req.limit)
+            return manifest_page(rows, req.limit)
+        except (OSError, sqlite3.DatabaseError, ValueError) as exc:
+            raise RequestError(SERVER_ERROR, f"the old index could not be read: {exc}") from None
 
     async def document_get(params: Any) -> Dict[str, Any]:
         req = _validated(DocIdRequest, params)
@@ -869,6 +918,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # two stores directly (tests and manual runs).
     parser.add_argument("--index-root", default="")
     parser.add_argument("--workspace", default="")
+    parser.add_argument("--legacy-manifest-stage", default="")
     parser.add_argument("--sqlite", default="")
     parser.add_argument("--lance", default="")
     parser.add_argument("--model", default="gpt-4o-mini")
@@ -1021,7 +1071,10 @@ def build_state(args: argparse.Namespace, storage: Dict[str, str], egress_relay:
         embedding_api_version=args.embedding_api_version,
         egress_relay=egress_relay,
     )
-    return AppState(indexer=indexer, search=search, runtime_info=_build_runtime_info(args, storage))
+    return AppState(
+        indexer=indexer, search=search, runtime_info=_build_runtime_info(args, storage),
+        legacy_manifest_stage=args.legacy_manifest_stage,
+    )
 
 
 async def serve(

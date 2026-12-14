@@ -70,12 +70,11 @@ import {
   maybeProposeRescanRoutine,
   RESCAN_LEDGER_FILENAME,
 } from "./rescanSuggestion.js";
-import { LocalIndexerPlugin } from "./localIndexerPlugin.js";
+import { LEGACY_MANIFEST_STAGE_DIR, LocalIndexerPlugin } from "./localIndexerPlugin.js";
 import { errorLogFields, isTransientIndexFailure, WorkerIndexFailure } from "./workerClient.js";
 import {
   MigrationDeferred,
   migrateLegacyIndex,
-  readLegacyManifestCopy,
   type DirectIndexResult,
   type EmbeddingState,
   type FolderSource,
@@ -2832,14 +2831,12 @@ export default async function createPlugin(context: PluginRuntimeContext) {
     // folder missing from a later list was removed by the user.
     const folderSet = await loadPersistedFolderSet();
     const folders = folderSet.source === "saved" ? [...folderSet.folders] : null;
-    const copyDir = join(workspace, ".legacy-index-manifest");
-    await rm(copyDir, { recursive: true, force: true });
+    const copyDir = join(pluginDataDir, LEGACY_MANIFEST_STAGE_DIR);
     await mkdir(copyDir, { recursive: true });
     try {
       const copyPath = await copyLegacyIndex(legacyIndexDir, copyDir);
-      // The default worker workspace is private. Read this copy in the
-      // plugin, which already owns the metadata workspace and the old index.
-      const documents = await readLegacyManifestCopy(copyPath);
+      const rows = await workerClient.legacyIndexManifest(copyPath);
+      const documents = rows.map(({ path, mtimeMs, hadVectors }) => ({ path, mtimeMs, hadVectors }));
       await writeFile(indexMigrationManifestPath, JSON.stringify({ version: 2, documents, folders }), "utf-8");
       console.error("info", "local_indexer.index_migration.manifest", {
         documents: documents.length,
@@ -2848,7 +2845,8 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       });
       return { documents, folders };
     } finally {
-      await rm(copyDir, { recursive: true, force: true }).catch(() => {});
+      // Keep the directory that carries the worker's read grant in place.
+      await Promise.allSettled(LEGACY_INDEX_PARTS.map((name) => rm(join(copyDir, name), { force: true })));
     }
   }
 
