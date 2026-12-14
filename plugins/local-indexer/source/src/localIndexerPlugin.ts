@@ -136,13 +136,13 @@ export class LocalIndexerPlugin {
     if (line) this.options.onWorkerStderr?.(line);
   }
 
-  async start(): Promise<void> {
+  async start(locations: Pick<LocalIndexerWorkerOptions, "workspace" | "allowedRoots"> = this.options): Promise<void> {
     if (this.workerHandle) return;
     if (this.startingPromise) {
       await this.startingPromise;
       return;
     }
-    this.startingPromise = this.startInternal();
+    this.startingPromise = this.startInternal(locations);
     try {
       await this.startingPromise;
     } catch (err) {
@@ -250,7 +250,7 @@ export class LocalIndexerPlugin {
     return (await this.workerClient.getPageContent(docId, pages)) as unknown as PageContentItem[];
   }
 
-  private async startInternal(): Promise<void> {
+  private async startInternal(locations: Pick<LocalIndexerWorkerOptions, "workspace" | "allowedRoots">): Promise<void> {
     // Worker is bundled into `dist/worker/` by `scripts/copy-worker.mjs` (build
     // step). The marketplace publish artifact only ships `dist/` + `plugin.json`,
     // so the sibling `worker/` directory used during local dev does not exist
@@ -281,7 +281,7 @@ export class LocalIndexerPlugin {
       );
     }
     const userIndexRoot = this.options.indexStorageRoot ? resolve(this.options.indexStorageRoot) : null;
-    const workspace = this.options.workspace || (userIndexRoot && resolve(userIndexRoot, "workspace"));
+    const workspace = locations.workspace || (userIndexRoot && resolve(userIndexRoot, "workspace"));
     if (typeof this.options.spawnWorker !== "function") {
       throw new Error(
         "[ave-local-indexer] requires a host with the spawnWorker capability. Please update Ave.",
@@ -428,8 +428,8 @@ export class LocalIndexerPlugin {
     // 미지정 시 worker default (~/Documents, ~/Desktop, ~/.ave)를 그대로 사용.
     // host(hostPlugin)는 single source of truth로서 scan folders + workspace +
     // ~/.ave 등 indexing 대상이 될 모든 경로를 명시한다.
-    if (this.options.allowedRoots && this.options.allowedRoots.length > 0) {
-      env.AVE_INDEX_ALLOWED_ROOTS = this.options.allowedRoots.join(pathDelimiter);
+    if (locations.allowedRoots && locations.allowedRoots.length > 0) {
+      env.AVE_INDEX_ALLOWED_ROOTS = locations.allowedRoots.join(pathDelimiter);
     }
 
     // §17 C1: corp-ca-loader가 ~/.ave/certs/corp-ca.pem을 생성했으면

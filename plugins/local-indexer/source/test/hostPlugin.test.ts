@@ -8,7 +8,7 @@ import type { EgressChannel } from "../src/egressBroker.js";
 const removeDocumentMock = vi.fn(async (_docId) => {});
 const indexDocumentMock = vi.fn(async (filePath) => `doc:${filePath}`);
 const invalidateImageEntriesMock = vi.fn(() => 0);
-const localIndexerStartMock = vi.fn(async () => {});
+const localIndexerStartMock = vi.fn(async (_locations: { workspace?: string; allowedRoots?: string[] }) => {});
 const localIndexerStopMock = vi.fn(async () => {});
 const folderAutoIndexerEnsureWatchingMock = vi.fn(async () => {});
 const folderAutoIndexerStopMock = vi.fn(async () => {});
@@ -300,9 +300,9 @@ vi.mock("../src/localIndexerPlugin.js", async (importOriginal) => {
         }),
       };
     }
-    async start() {
+    async start(locations: { workspace?: string; allowedRoots?: string[] }) {
       try {
-        await localIndexerStartMock();
+        await localIndexerStartMock(locations);
         this.started = true;
       } catch (err) {
         // Match the production core plugin contract: partial startup is
@@ -534,7 +534,7 @@ describe("hostPlugin createPlugin", () => {
     const { ctx } = makeContext(hostRoot, config);
     const plugin = await createPlugin(ctx);
     await plugin.onPublished?.();
-    expect(localIndexerPluginInstances.at(-1)?.opts?.workspace).toBe(config.workspace || undefined);
+    expect(localIndexerStartMock.mock.lastCall?.[0].workspace).toBe(config.workspace || undefined);
     expect(localIndexerPluginInstances.at(-1)?.opts?.indexStorageRoot).toBe(config.indexStorageRoot || undefined);
     await plugin.stop();
   });
@@ -549,7 +549,7 @@ describe("hostPlugin createPlugin", () => {
     const plugin = await createPlugin(ctx);
     await plugin.onPublished?.();
     await plugin.onPublished?.();
-    expect(localIndexerPluginInstances.at(-1)?.opts?.workspace).toBeUndefined();
+    expect(localIndexerStartMock.mock.lastCall?.[0].workspace).toBeUndefined();
     expect(localIndexerStartMock).toHaveBeenCalledTimes(1);
     expect(ctx.stderr).toHaveBeenCalledWith("info", "local_indexer.workspace.using_worker_default", {
       reason: "the saved workspace is a legacy default or lies inside plugin data",
@@ -576,7 +576,7 @@ describe("hostPlugin createPlugin", () => {
     const { ctx } = makeContext(hostRoot, { workspace: saved });
     const plugin = await createPlugin(ctx);
     await plugin.onPublished?.();
-    expect(localIndexerPluginInstances.at(-1)?.opts?.workspace).toBeUndefined();
+    expect(localIndexerStartMock.mock.lastCall?.[0].workspace).toBeUndefined();
     await plugin.stop();
   });
 
@@ -1985,6 +1985,34 @@ describe("hostPlugin createPlugin", () => {
       "warn:local_indexer.worker_restart_required",
       { reason: "started flag set but worker process is not running" },
     ]);
+  });
+
+  it("rechecks a saved alias before publication and each worker restart", async () => {
+    const data = join(hostRoot, "plugin-data");
+    const outside = join(hostRoot, "outside-workspace");
+    const alias = join(hostRoot, "workspace-alias");
+    const saved = join(alias, "scratch");
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    await mkdir(outside, { recursive: true });
+    await mkdir(data, { recursive: true });
+    await symlink(outside, alias, linkType);
+    const { ctx } = makeContext(hostRoot, { workspace: saved });
+    const plugin = await createPlugin(ctx);
+    await rm(alias);
+    await symlink(data, alias, linkType);
+
+    await plugin.onPublished?.();
+    expect(localIndexerStartMock.mock.lastCall?.[0].workspace).toBeUndefined();
+    await expect(stat(join(data, "scratch"))).rejects.toMatchObject({ code: "ENOENT" });
+
+    await rm(alias);
+    await symlink(outside, alias, linkType);
+    localIndexerPluginInstances[0].started = false;
+    await plugin.handlers.index_scan_status();
+    expect(localIndexerStartMock).toHaveBeenCalledTimes(2);
+    expect(localIndexerStartMock.mock.lastCall?.[0].workspace).toBe(saved);
+    expect((await stat(join(outside, "scratch"))).isDirectory()).toBe(true);
+    await plugin.stop();
   });
 
   it("shows image-only folders as images_disabled while image captioning is off", async () => {

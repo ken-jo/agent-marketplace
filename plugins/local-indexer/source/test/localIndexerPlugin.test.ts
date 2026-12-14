@@ -8,7 +8,7 @@
  * an incarnation ends.
  */
 import { describe, expect, it, vi } from "vitest";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
@@ -244,8 +244,9 @@ describe("LocalIndexerPlugin — spawn spec", () => {
     await withTempDir("ave-li-workspace-", async (dir) => {
       const workspace = join(dir, "chosen");
       const { spawnWorker, specs } = spawnSequence(readyWorker());
-      const plugin = makePlugin(spawnWorker, { workspace, pluginDataDir: join(dir, "data") });
-      await plugin.start();
+      const plugin = makePlugin(spawnWorker, { pluginDataDir: join(dir, "data") });
+      await plugin.start({ workspace });
+      expect((await stat(workspace)).isDirectory()).toBe(true);
       const spec = specs[0]!;
       const args = spec.args ?? [];
       expect(args[args.indexOf("--workspace") + 1]).toBe(workspace);
