@@ -18,8 +18,20 @@
 import type { StdioControlPluginWorker } from "@ave/plugin-contract";
 import { randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
+import { stat } from "node:fs/promises";
 import type { SearchHit, DocumentRow } from "./types.js";
 import type { WorkerSearchClient, KnowledgeWorkerClient } from "./host-contracts.js";
+
+const LEGACY_SNAPSHOT_CHUNK_BYTES = 1024 * 1024;
+// Keep in sync with the worker's cumulative limit. A split across SQLite and
+// WAL can use one more chunk than an evenly divided upload of the same size.
+export const LEGACY_SNAPSHOT_MAX_BYTES = 512 * LEGACY_SNAPSHOT_CHUNK_BYTES;
+
+export function assertLegacySnapshotSize(bytes: number): void {
+  if (bytes > LEGACY_SNAPSHOT_MAX_BYTES) {
+    throw new Error(`legacy snapshot exceeds the ${LEGACY_SNAPSHOT_MAX_BYTES}-byte transfer limit`);
+  }
+}
 
 /** The worker methods this client calls (worker stdio control v1 request names). */
 export const WORKER_METHODS = {
@@ -367,6 +379,12 @@ export class WorkerClient implements WorkerSearchClient, KnowledgeWorkerClient {
 
   /** Stream the plugin-owned SQLite snapshot over stdio, then page its manifest. */
   async legacyIndexManifest(sqlitePath: string): Promise<LegacyIndexDocument[]> {
+    const database = await stat(sqlitePath);
+    const wal = await stat(sqlitePath + "-wal").catch((err: NodeJS.ErrnoException) => {
+      if (err.code !== "ENOENT") throw err;
+      return null;
+    });
+    assertLegacySnapshotSize(database.size + (wal?.size ?? 0));
     const snapshot_id = randomUUID();
     try {
       await this.call(WORKER_METHODS.legacySnapshotBegin, { snapshot_id });
@@ -375,7 +393,7 @@ export class WorkerClient implements WorkerSearchClient, KnowledgeWorkerClient {
         let offset = 0;
         try {
           // One 1 MiB binary chunk at a time leaves room for base64 and JSON framing.
-          for await (const bytes of createReadStream(path, { highWaterMark: 1024 * 1024 })) {
+          for await (const bytes of createReadStream(path, { highWaterMark: LEGACY_SNAPSHOT_CHUNK_BYTES })) {
             const chunk = bytes as Buffer;
             await this.call(WORKER_METHODS.legacySnapshotChunk, {
               snapshot_id, part, offset, data: chunk.toString("base64"),

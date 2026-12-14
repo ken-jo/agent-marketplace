@@ -104,6 +104,7 @@ const pickFoldersMock = vi.fn(async () => ({ canceled: false, folders: [] as str
 // Hooks into the copy of a pre-0.8.0 index (torn copies, a full disk).
 let copyFileHook: ((src: string, dst: string) => void | Promise<void>) | null = null;
 let statfsOverride: ((path: string) => { bavail: number; bsize: number }) | null = null;
+let statSizeOverride: ((path: string, size: number) => number) | null = null;
 let lstatHook: ((path: string, real: any) => any) | null = null;
 vi.mock("node:fs/promises", async (importOriginal) => {
   const real = await importOriginal<typeof import("node:fs/promises")>();
@@ -114,6 +115,11 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       return real.copyFile(src, dst, mode);
     },
     statfs: async (path: string, opts?: any) => (statfsOverride ? statfsOverride(path) : real.statfs(path, opts)),
+    stat: async (path: string) => {
+      const st = await real.stat(path);
+      if (statSizeOverride) st.size = statSizeOverride(path, st.size);
+      return st;
+    },
     lstat: async (path: string, opts?: any) => {
       const st = await real.lstat(path, opts);
       return lstatHook ? lstatHook(path, st) : st;
@@ -430,6 +436,7 @@ describe("hostPlugin createPlugin", () => {
     legacyIndexManifestMock.mockClear();
     copyFileHook = null;
     statfsOverride = null;
+    statSizeOverride = null;
     lstatHook = null;
     prePopulateCacheMock.mockClear();
     prePopulateCacheFromStateMock.mockClear();
@@ -1280,6 +1287,11 @@ describe("hostPlugin createPlugin", () => {
       for (const setup of [
         () => { statfsOverride = () => ({ bavail: 10, bsize: 4096 }); },
         () => {
+          // The stage alone fits with headroom, but the worker copy does not.
+          statfsOverride = () => ({ bavail: 68 * 1024 * 1024, bsize: 1 });
+          statSizeOverride = (path, size) => path.endsWith("fts5.sqlite") ? 3 * 1024 * 1024 : size;
+        },
+        () => {
           copyFileHook = async () => { throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" }); };
         },
       ]) {
@@ -1287,6 +1299,7 @@ describe("hostPlugin createPlugin", () => {
         await oldIndexHolds(await savedFolders());
         copyFileHook = null;
         statfsOverride = null;
+        statSizeOverride = null;
         setup();
         const { ctx, events } = makeContext(hostRoot, {}, { pluginDataDir: hostRoot });
         const plugin = await createPlugin(ctx);
@@ -1298,6 +1311,27 @@ describe("hostPlugin createPlugin", () => {
         expect((await stat(join(legacy, "fts5.sqlite"))).isFile()).toBe(true);
         await plugin.stop();
       }
+    });
+
+    it("keeps an oversized SQLite and WAL snapshot before copying or streaming it", async () => {
+      const legacy = await legacyIndexFixture();
+      const wal = join(legacy, "fts5.sqlite-wal");
+      await writeFile(wal, "committed WAL");
+      await oldIndexHolds(await savedFolders());
+      statSizeOverride = (path, size) => path === wal ? 512 * 1024 * 1024 : size;
+      const copied = vi.fn();
+      copyFileHook = copied;
+      const { ctx } = makeContext(hostRoot, {}, { pluginDataDir: hostRoot });
+      const plugin = await createPlugin(ctx);
+      await plugin.onPublished?.();
+      expect(await settledMigration(plugin)).toMatchObject({
+        phase: "kept-old", reason: expect.stringContaining("transfer limit"),
+      });
+      expect(copied).not.toHaveBeenCalled();
+      expect(legacyIndexManifestMock).not.toHaveBeenCalled();
+      expect((await stat(join(legacy, "fts5.sqlite"))).isFile()).toBe(true);
+      expect(await readFile(wal, "utf-8")).toBe("committed WAL");
+      await plugin.stop();
     });
 
     it("keeps the old vectors when the host refuses the embedding lease (embedding state unknown)", async () => {

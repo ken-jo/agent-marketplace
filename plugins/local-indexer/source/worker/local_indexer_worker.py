@@ -64,6 +64,11 @@ _PAGES_RE = re.compile(r"^[\d,\-\s]{1,200}$")
 # The host names the worker's private state directory here
 # (PluginWorkerSpec.stateDirectory).
 WORKER_STATE_DIR_ENV = "AVE_WORKER_STATE_DIR"
+LEGACY_SNAPSHOT_CHUNK_BYTES = 1024 * 1024
+# Keep the byte limit in sync with workerClient.ts. Allow one chunk for the
+# uneven split between the SQLite and WAL files.
+LEGACY_SNAPSHOT_MAX_BYTES = 512 * LEGACY_SNAPSHOT_CHUNK_BYTES
+LEGACY_SNAPSHOT_MAX_CHUNKS = 513
 
 # Ensure the worker directory is importable whether launched from the
 # repository root or from inside the extraResources bundle.
@@ -685,6 +690,8 @@ def build_handlers(state: AppState, *, egress_relay: Optional[Any] = None) -> Di
     manifest_snapshot: Optional[tempfile.TemporaryDirectory] = None
     snapshot_id: Optional[str] = None
     snapshot_reading = False
+    snapshot_bytes = 0
+    snapshot_chunks = 0
 
     def discard_snapshot(request_id: Optional[str]) -> None:
         nonlocal manifest_snapshot, snapshot_id
@@ -695,6 +702,7 @@ def build_handlers(state: AppState, *, egress_relay: Optional[Any] = None) -> Di
 
     def begin_snapshot(req: LegacySnapshotRequest) -> None:
         nonlocal manifest_snapshot, snapshot_id, snapshot_reading
+        nonlocal snapshot_bytes, snapshot_chunks
         state_dir = state.runtime_info.get("state_dir")
         if not state_dir:
             raise RequestError(SERVER_ERROR, "legacy manifest recovery requires a worker state directory")
@@ -702,6 +710,8 @@ def build_handlers(state: AppState, *, egress_relay: Optional[Any] = None) -> Di
         manifest_snapshot = tempfile.TemporaryDirectory(prefix="legacy-manifest-", dir=state_dir)
         snapshot_id = req.snapshot_id
         snapshot_reading = False
+        snapshot_bytes = 0
+        snapshot_chunks = 0
 
     def snapshot_path(request_id: str, filename: str) -> Path:
         if manifest_snapshot is None or request_id != snapshot_id:
@@ -709,17 +719,25 @@ def build_handlers(state: AppState, *, egress_relay: Optional[Any] = None) -> Di
         return Path(manifest_snapshot.name) / filename
 
     def write_snapshot_chunk(req: LegacySnapshotChunk) -> None:
+        nonlocal snapshot_bytes, snapshot_chunks
         filename = "fts5.sqlite" if req.part == "database" else "fts5.sqlite-wal"
         target = snapshot_path(req.snapshot_id, filename)
         if snapshot_reading:
             raise RequestError(INVALID_PARAMS, "legacy snapshot is already being read")
         data = base64.b64decode(req.data, validate=True)
-        if len(data) > 1024 * 1024:
-            raise RequestError(INVALID_PARAMS, "legacy snapshot chunk is too large")
+        if (len(data) > LEGACY_SNAPSHOT_CHUNK_BYTES or
+                snapshot_bytes + len(data) > LEGACY_SNAPSHOT_MAX_BYTES):
+            discard_snapshot(req.snapshot_id)
+            raise RequestError(INVALID_PARAMS, "legacy snapshot byte limit exceeded")
+        if snapshot_chunks >= LEGACY_SNAPSHOT_MAX_CHUNKS:
+            discard_snapshot(req.snapshot_id)
+            raise RequestError(INVALID_PARAMS, "legacy snapshot chunk limit exceeded")
         with target.open("ab") as part:
             if part.tell() != req.offset:
                 raise RequestError(INVALID_PARAMS, "legacy snapshot chunk offset does not match")
             part.write(data)
+        snapshot_bytes += len(data)
+        snapshot_chunks += 1
 
     def read_snapshot(req: LegacyManifestRequest) -> Dict[str, Any]:
         nonlocal snapshot_reading

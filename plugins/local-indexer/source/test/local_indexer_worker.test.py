@@ -679,6 +679,33 @@ def test_legacy_snapshot_rejects_inactive_ids_invalid_parts_and_out_of_order_chu
     assert list((tmp_path / "state").iterdir()) == []
 
 
+@pytest.mark.parametrize("limit", ["byte", "chunk"])
+def test_legacy_snapshot_limits_apply_across_database_and_wal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str
+) -> None:
+    if limit == "byte":
+        monkeypatch.setattr(w, "LEGACY_SNAPSHOT_MAX_BYTES", 6)
+    else:
+        monkeypatch.setattr(w, "LEGACY_SNAPSHOT_MAX_CHUNKS", 2)
+    state_dir = tmp_path / "state"
+    handlers = _manifest_handlers(state_dir)
+    snapshot = {"snapshot_id": "bounded"}
+    _call(handlers, "legacy_snapshot_begin", snapshot)
+    chunk = {**snapshot, "data": "YWJj"}
+    _call(handlers, "legacy_snapshot_chunk", {**chunk, "part": "database", "offset": 0})
+    _call(handlers, "legacy_snapshot_chunk", {**chunk, "part": "wal", "offset": 0})
+    with pytest.raises(sc.RequestError, match=f"{limit} limit exceeded") as refused:
+        _call(handlers, "legacy_snapshot_chunk", {**chunk, "part": "wal", "offset": 3})
+    assert refused.value.code == sc.INVALID_PARAMS
+    assert list(state_dir.iterdir()) == []
+    with pytest.raises(sc.RequestError, match="snapshot is not active"):
+        _call(handlers, "legacy_index_manifest", snapshot)
+
+    _call(handlers, "legacy_snapshot_begin", snapshot)
+    _call(handlers, "legacy_snapshot_chunk", {**chunk, "part": "database", "offset": 0})
+    _call(handlers, "legacy_snapshot_discard", snapshot)
+
+
 def test_an_unparseable_file_is_a_failed_result_not_a_fault(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(w, "_ALLOWED_ROOTS_RUNTIME", w._ALLOWED_ROOTS_RUNTIME)  # restored after the test
     indexer = LocalIndexer(

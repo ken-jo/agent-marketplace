@@ -71,7 +71,7 @@ import {
   RESCAN_LEDGER_FILENAME,
 } from "./rescanSuggestion.js";
 import { LEGACY_MANIFEST_STAGE_DIR, LocalIndexerPlugin } from "./localIndexerPlugin.js";
-import { errorLogFields, isTransientIndexFailure, WorkerIndexFailure } from "./workerClient.js";
+import { assertLegacySnapshotSize, errorLogFields, isTransientIndexFailure, WorkerIndexFailure } from "./workerClient.js";
 import {
   MigrationDeferred,
   migrateLegacyIndex,
@@ -2884,24 +2884,26 @@ export default async function createPlugin(context: PluginRuntimeContext) {
 
   const LEGACY_INDEX_PARTS = ["fts5.sqlite", "fts5.sqlite-wal", "fts5.sqlite-shm"] as const;
   const LEGACY_COPY_TRIES = 3;
-  // Free space kept beyond the copy itself.
+  // Free space kept beyond the staging and worker copies.
   const LEGACY_COPY_HEADROOM = 64 * 1024 * 1024;
 
   /** Size and mtime of each part of the old index (absent parts included). */
-  async function legacyIndexShape(dir: string): Promise<{ key: string; bytes: number }> {
+  async function legacyIndexShape(dir: string): Promise<{ key: string; bytes: number; transferBytes: number }> {
     const parts: string[] = [];
     let bytes = 0;
+    let transferBytes = 0;
     for (const name of LEGACY_INDEX_PARTS) {
       try {
         const st = await stat(join(dir, name));
         parts.push(`${name}:${st.size}:${st.mtimeMs}`);
         bytes += st.size;
+        if (name !== "fts5.sqlite-shm") transferBytes += st.size;
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
         parts.push(`${name}:absent`);
       }
     }
-    return { key: parts.join("|"), bytes };
+    return { key: parts.join("|"), bytes, transferBytes };
   }
 
   /**
@@ -2979,12 +2981,15 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       const before = await legacyIndexShape(legacyIndexDir);
       const space = await statfs(copyDir);
       const free = Number(space.bavail) * Number(space.bsize);
-      if (free < before.bytes + LEGACY_COPY_HEADROOM) {
+      const copyBytes = before.bytes + before.transferBytes;
+      assertLegacySnapshotSize(before.transferBytes);
+      if (free < copyBytes + LEGACY_COPY_HEADROOM) {
         throw new MigrationDeferred(
           "no-space",
-          `not enough free disk space to read the old index (${before.bytes} bytes to copy, ${free} free)`,
+          `not enough free disk space to read the old index (${copyBytes} bytes for both copies, ${free} free)`,
         );
       }
+      assertLegacySnapshotSize(before.transferBytes);
       try {
         for (const name of LEGACY_INDEX_PARTS) {
           await rm(join(copyDir, name), { force: true });
