@@ -250,6 +250,7 @@ def test_index_defaults_to_the_worker_state_directory(tmp_path: Path) -> None:
     assert storage["index_root"] == str(tmp_path / "index")
     assert storage["sqlite"] == str(tmp_path / "index" / "fts5.sqlite")
     assert storage["lance"] == str(tmp_path / "index" / "vectors.lance")
+    assert storage["workspace"] == str(tmp_path / "index" / "workspace")
     assert storage["state_dir"] == str(tmp_path)
 
 

@@ -75,6 +75,7 @@ import { errorLogFields, isTransientIndexFailure, WorkerIndexFailure } from "./w
 import {
   MigrationDeferred,
   migrateLegacyIndex,
+  readLegacyManifestCopy,
   type DirectIndexResult,
   type EmbeddingState,
   type FolderSource,
@@ -780,10 +781,11 @@ export default async function createPlugin(context: PluginRuntimeContext) {
   // and mkdir fails with ENOTDIR. Stage 3 contract guarantees `pluginDataDir`,
   // so use it as the base for relative workspace paths.
   // Absolute config.workspace overrides — preserved verbatim.
-  const workspaceConfig =
+  const configuredWorkspace =
     typeof config.workspace === "string" && config.workspace.length > 0
       ? config.workspace
-      : ".local-indexer-workspace";
+      : undefined;
+  const workspaceConfig = configuredWorkspace ?? ".local-indexer-workspace";
   const workspace = isAbsolute(workspaceConfig)
     ? resolve(workspaceConfig)
     : resolve(pluginDataDir, workspaceConfig);
@@ -1685,9 +1687,9 @@ export default async function createPlugin(context: PluginRuntimeContext) {
   const corpCaPath = existsSync(corpCaPemPath) ? corpCaPemPath : null;
 
   const plugin = new LocalIndexerPlugin({
-    workspace,
+    workspace: configuredWorkspace ? workspace : undefined,
     pluginDataDir: context.pluginDataDir,
-    indexStorageRoot: typeof config.indexStorageRoot === "string" ? config.indexStorageRoot : process.env.LOCAL_INDEXER_ROOT,
+    indexStorageRoot: (typeof config.indexStorageRoot === "string" ? config.indexStorageRoot : process.env.LOCAL_INDEXER_ROOT) || undefined,
     apiKey: embeddingApiKey,
     pythonExecutable,
     allowedRoots,
@@ -2835,12 +2837,9 @@ export default async function createPlugin(context: PluginRuntimeContext) {
     await mkdir(copyDir, { recursive: true });
     try {
       const copyPath = await copyLegacyIndex(legacyIndexDir, copyDir);
-      const rows = await workerClient.legacyIndexManifest(copyPath);
-      const documents: LegacyManifestDocument[] = rows.map((row) => ({
-        path: row.path,
-        mtimeMs: row.mtimeMs,
-        hadVectors: row.hadVectors,
-      }));
+      // The default worker workspace is private. Read this copy in the
+      // plugin, which already owns the metadata workspace and the old index.
+      const documents = await readLegacyManifestCopy(copyPath);
       await writeFile(indexMigrationManifestPath, JSON.stringify({ version: 2, documents, folders }), "utf-8");
       console.error("info", "local_indexer.index_migration.manifest", {
         documents: documents.length,
@@ -2937,7 +2936,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
   }
 
   /**
-   * Copy the old index (main file, -wal, -shm) into the worker's workspace as
+   * Copy the old index (main file, -wal, -shm) into the plugin's workspace as
    * one consistent set. A checkpoint between copying the main file and the
    * -wal would lose rows silently, so every part's size and mtime must be the
    * same before and after the copy; otherwise it is retried, and after

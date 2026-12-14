@@ -229,11 +229,9 @@ describe("LocalIndexerPlugin — spawn spec", () => {
       expect(spec.workerId).toMatch(/^[a-z0-9][a-z0-9-]*$/);
       expect(spec.control).toBe("stdio-control-v1");
       expect(spec.stateDirectory).toBe(true);
-      const workspace = resolve(dir, ".local-indexer-workspace");
-      expect(spec.allowWritePaths).toEqual([workspace]);
-      expect(spec.args).toEqual(expect.arrayContaining(["--workspace", workspace]));
+      expect(spec.allowWritePaths).toBeUndefined();
       // The index is the worker's state directory; nothing names a location for it.
-      for (const flag of ["--index-root", "--sqlite", "--lance", "--port", "--uds", "--host", "--egress-broker-url"]) {
+      for (const flag of ["--workspace", "--index-root", "--sqlite", "--lance", "--port", "--uds", "--host", "--egress-broker-url"]) {
         expect(spec.args, flag).not.toContain(flag);
       }
       expect(JSON.stringify(spec)).not.toMatch(/token|socket|127\.0\.0\.1/i);

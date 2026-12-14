@@ -77,6 +77,43 @@ export interface LegacyManifest {
   folders: string[] | null;
 }
 
+/** Read the plugin-owned copy with its WAL before verifying rebuild coverage. */
+export async function readLegacyManifestCopy(sqlitePath: string): Promise<LegacyManifestDocument[]> {
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(sqlitePath);
+  try {
+    // SQLite must be able to recover the WAL on the copy. The original index
+    // is never opened here.
+    db.exec("PRAGMA query_only = ON");
+    if (db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok") {
+      throw new Error("the index copy failed its integrity check");
+    }
+    const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name));
+    if (!tables.has("documents")) throw new Error("not an index: the documents table is missing");
+    const columns = db.prepare("PRAGMA table_info(documents)").all();
+    let hadVectors = "0";
+    if (tables.has("embeddings_meta") && tables.has("chunks")) {
+      hadVectors = "EXISTS (SELECT 1 FROM chunks c JOIN embeddings_meta e ON e.chunk_id = c.chunk_id WHERE c.doc_id = d.doc_id)";
+    } else if (columns.some((column) => column.name === "content_state")) {
+      hadVectors = "(d.content_state = 'ok')";
+    }
+    const documents: LegacyManifestDocument[] = [];
+    const indexedDocuments = db.prepare(`
+      SELECT d.path, d.mtime_ms, ${hadVectors} AS had_vectors
+      FROM documents d WHERE d.status = 'indexed' ORDER BY d.doc_id
+    `);
+    for (const row of indexedDocuments.iterate()) {
+      if (typeof row.path !== "string" || typeof row.mtime_ms !== "number") {
+        throw new Error("the index copy contains an invalid document");
+      }
+      documents.push({ path: row.path, mtimeMs: row.mtime_ms, hadVectors: row.had_vectors === 1 });
+    }
+    return documents;
+  } finally {
+    db.close();
+  }
+}
+
 /**
  * The manifest could not be read for a reason that is not the rebuild's
  * fault (the old index changed while it was copied, the disk is full). The

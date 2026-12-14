@@ -272,7 +272,7 @@ export class LocalIndexerPlugin {
     // worker's AVE_WORKER_STATE_DIR (spec `stateDirectory: true`). Only the
     // worker can write there. A user-chosen `indexStorageRoot` replaces it and
     // keeps its own write grant (manifest sandbox.write userChosenDirectory).
-    // The scratch workspace stays in the plugin's data directory.
+    // The worker defaults its scratch workspace to <index root>/workspace.
     if (!this.options.pluginDataDir && !this.options.indexStorageRoot) {
       throw new Error(
         "[ave-local-indexer] indexStorageRoot or pluginDataDir is required; " +
@@ -280,17 +280,14 @@ export class LocalIndexerPlugin {
       );
     }
     const userIndexRoot = this.options.indexStorageRoot ? resolve(this.options.indexStorageRoot) : null;
-    const workspace = this.options.workspace
-      ?? (userIndexRoot
-        ? resolve(userIndexRoot, "workspace")
-        : resolve(this.options.pluginDataDir!, ".local-indexer-workspace"));
+    const workspace = this.options.workspace || (userIndexRoot && resolve(userIndexRoot, "workspace"));
     if (typeof this.options.spawnWorker !== "function") {
       throw new Error(
         "[ave-local-indexer] requires a host with the spawnWorker capability. Please update Ave.",
       );
     }
     if (userIndexRoot) await mkdir(userIndexRoot, { recursive: true });
-    await mkdir(workspace, { recursive: true });
+    if (workspace) await mkdir(workspace, { recursive: true });
 
     // ── Plugin-mediated egress ────────────────────────────────────────────
     // The worker asks THIS plugin for every provider call (egress_embedding /
@@ -318,7 +315,13 @@ export class LocalIndexerPlugin {
       },
     });
 
-    const args: string[] = [workerScriptPath, "--workspace", workspace];
+    const args = [workerScriptPath];
+    const allowWritePaths: string[] = [];
+    if (userIndexRoot) allowWritePaths.push(userIndexRoot);
+    if (workspace) {
+      args.push("--workspace", workspace);
+      allowWritePaths.push(workspace);
+    }
     if (userIndexRoot) args.push("--index-root", userIndexRoot);
 
     if (this.options.model) {
@@ -454,7 +457,7 @@ export class LocalIndexerPlugin {
       args,
       env,
       allowReadPaths: workerReadGrantPaths,
-      allowWritePaths: userIndexRoot ? [userIndexRoot, workspace] : [workspace],
+      ...(allowWritePaths.length > 0 ? { allowWritePaths } : {}),
       control: "stdio-control-v1",
       stateDirectory: true,
     });

@@ -27,13 +27,17 @@ let mockScanTotalIndexed = 5;
 let mockUnreadableFolders: string[] = [];
 // Files the mocked walk saw per folder; null = 2 in every scanned folder.
 let mockWalkedByFolder: Record<string, number> | null = null;
-// What the mocked worker reads from the copy of a pre-0.8.0 index.
+// What the manifest reader finds in the copy of a pre-0.8.0 index.
 let mockLegacyManifest: Array<{
   docId: string; path: string; mtimeMs: number; contentState: string | null; contentHash: string | null; hadVectors: boolean;
 }> = [];
 const prePopulateCacheMock = vi.fn((_docs: unknown[]) => {});
 const prePopulateCacheFromStateMock = vi.fn((_state: Map<string, unknown>) => {});
 const legacyIndexManifestMock = vi.fn(async (_sqlitePath: string) => mockLegacyManifest);
+vi.mock("../src/indexMigration.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../src/indexMigration.js")>(),
+  readLegacyManifestCopy: (sqlitePath: string) => legacyIndexManifestMock(sqlitePath),
+}));
 let mockIndexLocation: {
   indexRoot: string;
   documentCount: number;
@@ -283,7 +287,6 @@ vi.mock("../src/localIndexerPlugin.js", () => {
         reconcile: reconcileMock,
         reindex: reindexMock,
         indexDocument: (filePath: string) => indexDocumentMock(filePath),
-        legacyIndexManifest: legacyIndexManifestMock,
         captionImage: async () => ({
           filePath: "",
           caption: "",
@@ -509,6 +512,23 @@ describe("hostPlugin createPlugin", () => {
     await Promise.all([plugin.onPublished?.(), plugin.onPublished?.()]);
 
     expect(localIndexerStartMock).toHaveBeenCalledTimes(1);
+    await plugin.stop();
+  });
+
+  it.each([
+    { workspace: "", indexStorageRoot: "" },
+    { workspace: "", indexStorageRoot: "chosen-index" },
+    { workspace: "chosen-workspace", indexStorageRoot: "" },
+  ])("uses only configured locations for the worker at publication (%j)", async (locations) => {
+    const config = {
+      workspace: locations.workspace ? join(hostRoot, locations.workspace) : "",
+      indexStorageRoot: locations.indexStorageRoot ? join(hostRoot, locations.indexStorageRoot) : "",
+    };
+    const { ctx } = makeContext(hostRoot, config);
+    const plugin = await createPlugin(ctx);
+    await plugin.onPublished?.();
+    expect(localIndexerPluginInstances.at(-1)?.opts?.workspace).toBe(config.workspace || undefined);
+    expect(localIndexerPluginInstances.at(-1)?.opts?.indexStorageRoot).toBe(config.indexStorageRoot || undefined);
     await plugin.stop();
   });
 
@@ -994,7 +1014,7 @@ describe("hostPlugin createPlugin", () => {
       await writeFile(join(legacy, "fts5.sqlite-wal"), "un-checkpointed rows");
       await oldIndexHolds(await savedFolders());
       await writeFile(ledgerPath(), JSON.stringify({ attempts: 2, lastReason: "earlier" }));
-      // The worker reads a copy in its workspace, WAL included.
+      // The plugin reads a copy in its workspace, WAL included.
       legacyIndexManifestMock.mockImplementationOnce(async (sqlitePath: string) => {
         expect(sqlitePath).toBe(join(manifestCopyDir(), "fts5.sqlite"));
         expect(await readFile(sqlitePath, "utf-8")).toBe("pre-0.8.0 index");
