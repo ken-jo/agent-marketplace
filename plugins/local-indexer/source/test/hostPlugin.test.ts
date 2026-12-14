@@ -1529,7 +1529,7 @@ describe("hostPlugin createPlugin", () => {
       await plugin.stop();
     });
 
-    it("clears interrupted staging even when there is no legacy index to migrate", async () => {
+    it.each(["ready", "refused"])("clears interrupted staging before the worker is %s", async (outcome) => {
       await mkdir(manifestCopyDir(), { recursive: true });
       const stagedWal = join(manifestCopyDir(), "fts5.sqlite-wal");
       const otherFile = join(manifestCopyDir(), "unrelated");
@@ -1537,7 +1537,18 @@ describe("hostPlugin createPlugin", () => {
       await writeFile(otherFile, "keep");
       const { ctx } = makeContext(hostRoot, {}, { pluginDataDir: hostRoot });
       const plugin = await createPlugin(ctx);
-      await plugin.onPublished?.();
+      const startupError = new Error("worker admission failed");
+      localIndexerStartMock.mockImplementationOnce(async () => {
+        await expect(stat(stagedWal)).rejects.toMatchObject({ code: "ENOENT" });
+        if (outcome === "refused") throw startupError;
+      });
+      await plugin.start();
+      expect(await readFile(stagedWal, "utf-8")).toBe("interrupted copy");
+      if (outcome === "refused") {
+        await expect(plugin.onPublished?.()).rejects.toBe(startupError);
+      } else {
+        await plugin.onPublished?.();
+      }
       await expect(stat(stagedWal)).rejects.toMatchObject({ code: "ENOENT" });
       expect(await readFile(otherFile, "utf-8")).toBe("keep");
       expect(legacyIndexManifestMock).not.toHaveBeenCalled();

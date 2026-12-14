@@ -3195,6 +3195,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       started = false;
     }
     startingPromise = (async () => {
+      if (!indexMigrationPromise) await clearLegacyManifestStage();
       configuredWorkspace = await chooseConfiguredWorkspace();
       const nextWorkspace = resolve(pluginDataDir, configuredWorkspace ?? defaultWorkspaceName);
       if (nextWorkspace !== workspace) {
@@ -3315,7 +3316,6 @@ export default async function createPlugin(context: PluginRuntimeContext) {
             startupWarmupPromise = null;
           });
       }
-      if (!indexMigrationPromise) await clearLegacyManifestStage();
       startIndexMigration();
     })();
     try {
