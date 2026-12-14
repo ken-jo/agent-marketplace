@@ -3163,15 +3163,21 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       throw new Error("Local Indexer runtime is stopping or stopped");
     }
     if (started && plugin.isRunning) return;
+    await (startingPromise ?? withFoldersLock(startWithFoldersLockHeld));
+  }
+
+  // Startup can switch workspaces. Keep it serialized with folder mutations
+  // so a restart cannot redirect a read, purge, or save already in progress.
+  async function startWithFoldersLockHeld(): Promise<void> {
+    if (teardownPromise) {
+      throw new Error("Local Indexer runtime is stopping or stopped");
+    }
+    if (started && plugin.isRunning) return;
     if (started && !plugin.isRunning) {
       console.error("warn", "local_indexer.worker_restart_required", {
         reason: "started flag set but worker process is not running",
       });
       started = false;
-    }
-    if (startingPromise) {
-      await startingPromise;
-      return;
     }
     startingPromise = (async () => {
       configuredWorkspace = await chooseConfiguredWorkspace();
@@ -4418,11 +4424,11 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         if (!p.folder) throw new Error("folder 경로가 필요합니다.");
         const absPath = resolveFolderArgument(p.folder, userHome);
         return withFoldersLock(async () => {
+          await startWithFoldersLockHeld();
           let folders = await loadPersistedFolders();
           const before = folders.length;
           folders = folders.filter((f) => f !== absPath);
           if (folders.length === before) return { folders, removed: false, message: "등록되지 않은 폴더입니다." };
-          await ensureStarted();
           const purgeResult = await removeIndexedDocumentsForFolder(absPath);
           const removedStateEntries = await removeIndexedStateForFolder(absPath);
           await persistFolders(folders);

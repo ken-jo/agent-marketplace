@@ -1987,6 +1987,45 @@ describe("hostPlugin createPlugin", () => {
     ]);
   });
 
+  it("removes a folder from the workspace selected for the restarted worker", async () => {
+    const data = join(hostRoot, "plugin-data");
+    const defaultWorkspace = join(data, ".local-indexer-workspace");
+    const outside = join(hostRoot, "outside-workspace");
+    const alias = join(hostRoot, "workspace-alias");
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    const removed = join(hostRoot, "remove-me");
+    const outsideOnly = join(hostRoot, "outside-only");
+    const defaultOnly = join(hostRoot, "default-only");
+    const outsideList = JSON.stringify({ folders: [removed, outsideOnly] });
+    await mkdir(defaultWorkspace, { recursive: true });
+    await mkdir(outside);
+    await writeFile(join(outside, "folders.json"), outsideList);
+    await writeFile(join(defaultWorkspace, "folders.json"), JSON.stringify({ folders: [removed, defaultOnly] }));
+    await symlink(outside, alias, linkType);
+
+    const { ctx } = makeContext(hostRoot, { workspace: alias });
+    const plugin = await createPlugin(ctx);
+    try {
+      await plugin.onPublished?.();
+      expect(localIndexerStartMock.mock.lastCall?.[0].allowedRoots).toContain(outsideOnly);
+      await rm(alias);
+      await symlink(data, alias, linkType);
+      localIndexerPluginInstances[0].started = false;
+
+      await expect(plugin.handlers.index_folders({ action: "remove", folder: removed }))
+        .resolves.toMatchObject({ removed: true, folders: [defaultOnly] });
+      expect(localIndexerStartMock).toHaveBeenCalledTimes(2);
+      expect(localIndexerStartMock.mock.lastCall?.[0].workspace).toBeUndefined();
+      expect(setAllowedRootsMock.mock.lastCall?.[0]).toContain(defaultOnly);
+      expect(setAllowedRootsMock.mock.lastCall?.[0]).not.toContain(outsideOnly);
+      expect(JSON.parse(await readFile(join(defaultWorkspace, "folders.json"), "utf-8")))
+        .toEqual({ folders: [defaultOnly] });
+      expect(await readFile(join(outside, "folders.json"), "utf-8")).toBe(outsideList);
+    } finally {
+      await plugin.stop();
+    }
+  });
+
   it("rechecks a saved alias before publication and each worker restart", async () => {
     const data = join(hostRoot, "plugin-data");
     const outside = join(hostRoot, "outside-workspace");
