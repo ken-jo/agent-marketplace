@@ -532,6 +532,26 @@ describe("hostPlugin createPlugin", () => {
     await plugin.stop();
   });
 
+  it.each([
+    ["the historical host default", [".local-indexer-workspace"]],
+    ["the prior plugin-data default", ["plugin-data", ".local-indexer-workspace"]],
+    ["plugin data itself", ["plugin-data"]],
+    ["a plugin-data descendant", ["plugin-data", "..scratch", "workspace"]],
+  ])("uses the worker default for a saved absolute workspace at %s", async (_label, segments) => {
+    const { ctx } = makeContext(hostRoot, { workspace: join(hostRoot, ...segments) });
+    const plugin = await createPlugin(ctx);
+    await plugin.onPublished?.();
+    await plugin.onPublished?.();
+    expect(localIndexerPluginInstances.at(-1)?.opts?.workspace).toBeUndefined();
+    expect(localIndexerStartMock).toHaveBeenCalledTimes(1);
+    expect(ctx.stderr).toHaveBeenCalledWith("info", "local_indexer.workspace.using_worker_default", {
+      reason: "the saved workspace is a legacy default or lies inside plugin data",
+    });
+    expect(ctx.stderr.mock.calls.filter(([, event]) => event === "local_indexer.workspace.using_worker_default"))
+      .toHaveLength(1);
+    await plugin.stop();
+  });
+
   it("rejects publication and lazy startup after stop-before-publish", async () => {
     const { ctx } = makeContext(hostRoot);
     const plugin = await createPlugin(ctx);

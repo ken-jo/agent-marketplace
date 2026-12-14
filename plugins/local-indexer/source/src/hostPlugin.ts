@@ -779,12 +779,20 @@ export default async function createPlugin(context: PluginRuntimeContext) {
   // Resolving a relative workspace against that yields `<...>/app.asar/.local-indexer-workspace`
   // and mkdir fails with ENOTDIR. Stage 3 contract guarantees `pluginDataDir`,
   // so use it as the base for relative workspace paths.
-  // Absolute config.workspace overrides — preserved verbatim.
-  const configuredWorkspace =
+  const defaultWorkspaceName = ".local-indexer-workspace";
+  const savedWorkspace =
     typeof config.workspace === "string" && config.workspace.length > 0
       ? config.workspace
       : undefined;
-  const workspaceConfig = configuredWorkspace ?? ".local-indexer-workspace";
+  const savedWorkspacePath = resolve(pluginDataDir, savedWorkspace ?? defaultWorkspaceName);
+  const workspaceFromPluginData = relative(pluginDataDir, savedWorkspacePath);
+  const ignoreSavedWorkspace = savedWorkspace !== undefined &&
+    (relative(resolve(context.hostRoot, defaultWorkspaceName), savedWorkspacePath) === "" ||
+      (!isAbsolute(workspaceFromPluginData) && workspaceFromPluginData !== ".." &&
+        !workspaceFromPluginData.startsWith(".." + pathSep)));
+  const configuredWorkspace = ignoreSavedWorkspace ? undefined : savedWorkspace;
+  let loggedIgnoredWorkspace = false;
+  const workspaceConfig = configuredWorkspace ?? defaultWorkspaceName;
   const workspace = isAbsolute(workspaceConfig)
     ? resolve(workspaceConfig)
     : resolve(pluginDataDir, workspaceConfig);
@@ -3152,6 +3160,12 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       return;
     }
     startingPromise = (async () => {
+      if (ignoreSavedWorkspace && !loggedIgnoredWorkspace) {
+        loggedIgnoredWorkspace = true;
+        console.error("info", "local_indexer.workspace.using_worker_default", {
+          reason: "the saved workspace is a legacy default or lies inside plugin data",
+        });
+      }
       await migrateLegacyWorkspace();
       await mkdir(workspace, { recursive: true });
       await hydrateEmbeddingBootConfig();
