@@ -2118,39 +2118,33 @@ describe("hostPlugin createPlugin", () => {
     localIndexerPluginInstances[0].started = false;
     await plugin.handlers.index_scan_status();
     expect(localIndexerStartMock).toHaveBeenCalledTimes(2);
-    expect(localIndexerStartMock.mock.lastCall?.[0].workspace).toBe(join(outside, "scratch"));
+    expect(localIndexerStartMock.mock.lastCall?.[0].workspace).toBe(saved);
     expect((await stat(join(outside, "scratch"))).isDirectory()).toBe(true);
     await plugin.stop();
   });
 
-  it("keeps the resolved workspace when the saved alias retargets just before mkdir", async () => {
+  it("keeps the configured spelling for a stable workspace alias outside plugin data", async () => {
     const data = join(hostRoot, "plugin-data");
     const outside = join(hostRoot, "outside-workspace");
     const alias = join(hostRoot, "workspace-alias");
     const saved = join(alias, "scratch");
-    const selected = join(outside, "scratch");
     const linkType = process.platform === "win32" ? "junction" : "dir";
     await mkdir(outside);
     await mkdir(data);
     await symlink(outside, alias, linkType);
     const { ctx } = makeContext(hostRoot, { workspace: saved });
     const plugin = await createPlugin(ctx);
-    mkdirHook = async (path) => {
-      if (path !== selected && path !== saved) return;
-      mkdirHook = null;
-      await rm(alias);
-      await symlink(data, alias, linkType);
-    };
+    const mkdirPaths: string[] = [];
+    mkdirHook = async (path) => { mkdirPaths.push(path); };
 
     try {
       await plugin.onPublished?.();
-      expect(mkdirHook).toBeNull();
+      expect(mkdirPaths).toContain(saved);
       expect(localIndexerStartMock.mock.lastCall?.[0]).toMatchObject({
-        workspace: selected,
-        allowedRoots: expect.arrayContaining([selected]),
+        workspace: saved,
+        allowedRoots: expect.arrayContaining([saved]),
       });
-      expect((await stat(selected)).isDirectory()).toBe(true);
-      await expect(stat(join(data, "scratch"))).rejects.toMatchObject({ code: "ENOENT" });
+      expect((await stat(join(outside, "scratch"))).isDirectory()).toBe(true);
     } finally {
       await plugin.stop();
     }

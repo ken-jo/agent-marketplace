@@ -8,7 +8,7 @@
  * an incarnation ends.
  */
 import { describe, expect, it, vi } from "vitest";
-import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
@@ -240,13 +240,17 @@ describe("LocalIndexerPlugin — spawn spec", () => {
     });
   });
 
-  it("passes a user-chosen workspace with only its write grant", async () => {
+  it("passes a user-chosen workspace alias with only its write grant", async () => {
     await withTempDir("ave-li-workspace-", async (dir) => {
-      const workspace = join(dir, "chosen");
+      const outside = join(dir, "outside");
+      const alias = join(dir, "alias");
+      const workspace = join(alias, "chosen");
+      await mkdir(outside);
+      await symlink(outside, alias, process.platform === "win32" ? "junction" : "dir");
       const { spawnWorker, specs } = spawnSequence(readyWorker());
       const plugin = makePlugin(spawnWorker, { pluginDataDir: join(dir, "data") });
       await plugin.start({ workspace });
-      expect((await stat(workspace)).isDirectory()).toBe(true);
+      expect((await stat(join(outside, "chosen"))).isDirectory()).toBe(true);
       const spec = specs[0]!;
       const args = spec.args ?? [];
       expect(args[args.indexOf("--workspace") + 1]).toBe(workspace);

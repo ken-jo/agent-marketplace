@@ -829,7 +829,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
     }
     const legacyPath = resolve(context.hostRoot, savedWorkspace);
     return {
-      path: realWorkspace ?? path,
+      path,
       configured: true,
       legacyPath: legacyPath === path ? undefined : legacyPath,
     };
