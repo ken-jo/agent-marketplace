@@ -239,6 +239,22 @@ describe("LocalIndexerPlugin — spawn spec", () => {
     });
   });
 
+  it("passes a user-chosen workspace with only its write grant", async () => {
+    await withTempDir("ave-li-workspace-", async (dir) => {
+      const workspace = join(dir, "chosen");
+      const { spawnWorker, specs } = spawnSequence(readyWorker());
+      const plugin = makePlugin(spawnWorker, { workspace, pluginDataDir: join(dir, "data") });
+      await plugin.start();
+      const spec = specs[0]!;
+      const args = spec.args ?? [];
+      expect(args[args.indexOf("--workspace") + 1]).toBe(workspace);
+      expect(args).not.toContain("--index-root");
+      expect(spec.allowWritePaths).toEqual([workspace]);
+      expect(spec.stateDirectory).toBe(true);
+      await plugin.stop();
+    });
+  });
+
   it("a user-chosen indexStorageRoot is passed as --index-root and keeps its write grant", async () => {
     await withTempDir("ave-li-root-", async (root) => {
       const { spawnWorker, specs } = spawnSequence(readyWorker({}, { index_root: resolve(root), state_dir: "/state" }));
