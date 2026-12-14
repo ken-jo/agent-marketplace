@@ -327,12 +327,6 @@ export class LocalIndexerPlugin {
     const legacyCandidate = !userIndexRoot && this.options.pluginDataDir
       ? resolve(this.options.pluginDataDir, LEGACY_INDEX_DIR_NAME)
       : null;
-    const legacyStage = legacyCandidate && existsSync(resolve(legacyCandidate, "fts5.sqlite"))
-      ? resolve(legacyCandidate, "..", LEGACY_MANIFEST_STAGE_DIR)
-      : null;
-    if (legacyStage) {
-      await mkdir(legacyStage, { recursive: true });
-    }
 
     if (this.options.model) {
       args.push("--model", this.options.model);
@@ -506,7 +500,7 @@ export class LocalIndexerPlugin {
     });
     this.workerHandle = handle;
     this.workerClient.attach(handle);
-    await this.waitUntilReady(userIndexRoot, legacyStage ? legacyCandidate : null);
+    await this.waitUntilReady(userIndexRoot, legacyCandidate);
   }
 
   /** Wait for the worker's stores to open, and learn where the index lives. */

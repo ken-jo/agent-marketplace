@@ -2863,6 +2863,8 @@ export default async function createPlugin(context: PluginRuntimeContext) {
     const folderSet = await loadPersistedFolderSet();
     const folders = folderSet.source === "saved" ? [...folderSet.folders] : null;
     const copyDir = join(pluginDataDir, LEGACY_MANIFEST_STAGE_DIR);
+    // Staging is part of post-readiness migration so a filesystem error here
+    // is reported by migrateLegacyIndex and leaves the incumbent index intact.
     await mkdir(copyDir, { recursive: true });
     try {
       const copyPath = await copyLegacyIndex(legacyIndexDir, copyDir);

@@ -461,8 +461,8 @@ describe("LocalIndexerPlugin — index location", () => {
       const data = join(dir, "data");
       const legacy = join(data, LEGACY_INDEX_DIR_NAME);
       const stage = join(data, LEGACY_MANIFEST_STAGE_DIR);
-      await mkdir(stage, { recursive: true });
-      await mkdir(legacy);
+      await mkdir(legacy, { recursive: true });
+      await writeFile(stage, "staging is obstructed");
       await writeFile(join(legacy, "fts5.sqlite"), "");
       const { spawnWorker, specs } = spawnSequence(readyWorker({}, { document_count: 3 }));
       const plugin = makePlugin(async (spec) => {

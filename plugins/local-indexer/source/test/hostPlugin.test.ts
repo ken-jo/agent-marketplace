@@ -1444,6 +1444,27 @@ describe("hostPlugin createPlugin", () => {
       await plugin.stop();
     });
 
+    it("reports a blocked staging path after publication and keeps the old index", async () => {
+      const legacy = await legacyIndexFixture();
+      await writeFile(manifestCopyDir(), "staging is obstructed");
+      const { ctx, events } = makeContext(hostRoot, {}, { pluginDataDir: hostRoot });
+      const plugin = await createPlugin(ctx);
+      await expect(plugin.onPublished?.()).resolves.toBeUndefined();
+      expect(localIndexerStartMock).toHaveBeenCalledTimes(1);
+
+      const status = await settledMigration(plugin);
+      expect(status).toMatchObject({ phase: "kept-old", attempt: 1, reason: expect.stringContaining("the old index could not be read") });
+      expect(events).toContainEqual(["index.warning", expect.objectContaining({
+        kind: "index-migration",
+        path: legacy,
+        message: expect.stringContaining("이전 인덱스를 보존합니다"),
+      })]);
+      expect(legacyIndexManifestMock).not.toHaveBeenCalled();
+      expect(await readFile(join(legacy, "fts5.sqlite"), "utf-8")).toBe("pre-0.8.0 index");
+      expect(await readFile(manifestCopyDir(), "utf-8")).toBe("staging is obstructed");
+      await plugin.stop();
+    });
+
     it("keeps the old index when the old index cannot be read", async () => {
       const legacy = await legacyIndexFixture();
       await savedFolders();
