@@ -2876,7 +2876,6 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       });
       return { documents, folders };
     } finally {
-      // Keep the directory that carries the worker's read grant in place.
       await Promise.allSettled(LEGACY_INDEX_PARTS.map((name) => rm(join(copyDir, name), { force: true })));
     }
   }

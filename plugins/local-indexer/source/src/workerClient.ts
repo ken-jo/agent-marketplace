@@ -16,6 +16,8 @@
  */
 
 import type { StdioControlPluginWorker } from "@ave/plugin-contract";
+import { randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
 import type { SearchHit, DocumentRow } from "./types.js";
 import type { WorkerSearchClient, KnowledgeWorkerClient } from "./host-contracts.js";
 
@@ -32,6 +34,9 @@ export const WORKER_METHODS = {
   structure: "document_structure",
   pageContent: "page_content",
   legacyIndexManifest: "legacy_index_manifest",
+  legacySnapshotBegin: "legacy_snapshot_begin",
+  legacySnapshotChunk: "legacy_snapshot_chunk",
+  legacySnapshotDiscard: "legacy_snapshot_discard",
   searchBm25: "search_bm25",
   searchVector: "search_vector",
   searchHybrid: "search_hybrid",
@@ -360,20 +365,43 @@ export class WorkerClient implements WorkerSearchClient, KnowledgeWorkerClient {
     return rows.map((row) => this.toDocumentListing(row));
   }
 
-  /**
-   * The documents a copy of a pre-0.8.0 index held as indexed. `sqlitePath`
-   * must point to the worker's configured legacy staging copy or be inside
-   * the worker's workspace. Paged like listDocuments.
-   */
+  /** Stream the plugin-owned SQLite snapshot over stdio, then page its manifest. */
   async legacyIndexManifest(sqlitePath: string): Promise<LegacyIndexDocument[]> {
+    const snapshot_id = randomUUID();
+    try {
+      await this.call(WORKER_METHODS.legacySnapshotBegin, { snapshot_id });
+      for (const part of ["database", "wal"] as const) {
+        const path = part === "database" ? sqlitePath : sqlitePath + "-wal";
+        let offset = 0;
+        try {
+          // One 1 MiB binary chunk at a time leaves room for base64 and JSON framing.
+          for await (const bytes of createReadStream(path, { highWaterMark: 1024 * 1024 })) {
+            const chunk = bytes as Buffer;
+            await this.call(WORKER_METHODS.legacySnapshotChunk, {
+              snapshot_id, part, offset, data: chunk.toString("base64"),
+            });
+            offset += chunk.length;
+          }
+        } catch (err) {
+          if (part !== "wal" || offset !== 0 || (err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        }
+      }
+      return await this.readLegacyManifest(snapshot_id);
+    } finally {
+      // Also clean up a partial upload or a failed page. A dead worker owns its state.
+      await this.call(WORKER_METHODS.legacySnapshotDiscard, { snapshot_id }).catch(() => {});
+    }
+  }
+
+  private async readLegacyManifest(snapshot_id: string): Promise<LegacyIndexDocument[]> {
     const rows: RawLegacyIndexRow[] = [];
     let after: string | null = null;
     for (;;) {
       const page: { documents: RawLegacyIndexRow[]; next_after: string | null } = await this.call(
         WORKER_METHODS.legacyIndexManifest,
         after === null
-          ? { sqlite_path: sqlitePath, limit: DOCUMENTS_PAGE_SIZE }
-          : { sqlite_path: sqlitePath, after, limit: DOCUMENTS_PAGE_SIZE },
+          ? { snapshot_id, limit: DOCUMENTS_PAGE_SIZE }
+          : { snapshot_id, after, limit: DOCUMENTS_PAGE_SIZE },
       );
       rows.push(...page.documents);
       if (page.next_after === null) break;

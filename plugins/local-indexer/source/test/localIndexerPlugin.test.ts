@@ -8,10 +8,10 @@
  * an incarnation ends.
  */
 import { describe, expect, it, vi } from "vitest";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { flattenAgentPluginsManifest, type PluginWorkerSpec } from "@ave/plugin-contract";
 import {
   LEGACY_INDEX_DIR_NAME,
@@ -432,20 +432,48 @@ describe("LocalIndexerPlugin — worker egress requests", () => {
 });
 
 describe("LocalIndexerPlugin — index location", () => {
-  it("reports the legacy index and grants read access only to its staging copy", async () => {
+  // The parent-data branch of Ave 0.16 assertMxcDescendantOutsideParent /
+  // writableContains (aa94d8503e). Model the live parent's writable data root
+  // and the lookup targets of admitted paths, plus both lexical and target forms.
+  async function admitAgainstParentData(root: string, spec: PluginWorkerSpec): Promise<void> {
+    const forms = async (path: string) => [resolve(path), await realpath(path).catch(() => resolve(path))];
+    const strictlyUnder = (child: string, parent: string) => {
+      if (process.platform === "win32") {
+        const fold = (path: string) => win32.normalize(path).replace(/[\\/]+$/, "").toLowerCase();
+        const c = fold(child);
+        const p = fold(parent);
+        return c !== p && c.startsWith(p + "\\");
+      }
+      const rel = relative(parent, child);
+      return rel !== "" && rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
+    };
+    const parent = await forms(root);
+    const writes = (await Promise.all((spec.allowWritePaths ?? []).map(forms))).flat();
+    const grants = [...writes, ...(await Promise.all((spec.allowReadPaths ?? []).map(forms))).flat()];
+    if (parent.some((data) => grants.some((grant) => strictlyUnder(grant, data)) ||
+        writes.some((grant) => strictlyUnder(data, grant)))) {
+      throw new Error("Container path lies inside another live holder's writable root");
+    }
+  }
+
+  it("reaches readiness with a legacy index under the parent-data admission rule", async () => {
     await withTempDir("ave-li-legacy-", async (dir) => {
-      const legacy = join(dir, LEGACY_INDEX_DIR_NAME);
-      await mkdir(legacy, { recursive: true });
+      const data = join(dir, "data");
+      const legacy = join(data, LEGACY_INDEX_DIR_NAME);
+      const stage = join(data, LEGACY_MANIFEST_STAGE_DIR);
+      await mkdir(stage, { recursive: true });
+      await mkdir(legacy);
       await writeFile(join(legacy, "fts5.sqlite"), "");
       const { spawnWorker, specs } = spawnSequence(readyWorker({}, { document_count: 3 }));
-      const plugin = makePlugin(spawnWorker, { pluginDataDir: dir });
+      const plugin = makePlugin(async (spec) => {
+        await admitAgainstParentData(data, spec);
+        return spawnWorker(spec);
+      }, { pluginDataDir: data });
       await plugin.start();
-      const stage = join(dir, LEGACY_MANIFEST_STAGE_DIR);
       const spec = specs[0]!;
-      const args = spec.args ?? [];
-      expect(args[args.indexOf("--legacy-manifest-stage") + 1]).toBe(stage);
-      expect(spec.allowReadPaths).toContain(stage);
-      expect(spec.allowReadPaths).not.toContain(legacy);
+      await expect(admitAgainstParentData(data, { ...spec, allowReadPaths: [stage] }))
+        .rejects.toThrow(/inside another live holder/);
+      expect(spec.stateDirectory).toBe(true);
       expect(spec.allowWritePaths).toBeUndefined();
       expect(plugin.getIndexLocation()).toEqual({
         indexRoot: "/state/workers/local-indexer-worker/index",

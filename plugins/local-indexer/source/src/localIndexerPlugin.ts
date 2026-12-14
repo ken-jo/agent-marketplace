@@ -332,7 +332,6 @@ export class LocalIndexerPlugin {
       : null;
     if (legacyStage) {
       await mkdir(legacyStage, { recursive: true });
-      args.push("--legacy-manifest-stage", legacyStage);
     }
 
     if (this.options.model) {
@@ -449,7 +448,6 @@ export class LocalIndexerPlugin {
     // environment, not just its entry files. Keep grants within this lock's
     // runtime rather than widening to the runtime root or another plugin.
     const workerReadGrantPaths = [pythonExecutable, workerScriptPath, dirname(workerScriptPath)];
-    if (legacyStage) workerReadGrantPaths.push(legacyStage);
     const venvRoot = dirname(dirname(pythonExecutable));
     if (dirname(venvRoot) !== venvRoot && /[\\/]venv$/.test(venvRoot)) {
       workerReadGrantPaths.push(venvRoot, resolve(venvRoot, "../python"));

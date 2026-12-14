@@ -8,9 +8,11 @@ writes to stdout must be a JSON-RPC frame; its logs must be on stderr.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import queue
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -146,6 +148,30 @@ def test_the_real_worker_speaks_stdio_control_v1(worker: WorkerProcess, tmp_path
     assert info["index_root"] == str(worker.state_dir / "index")
     assert info["document_count"] == 0
 
+    old = tmp_path / "plugin-data" / "fts5.sqlite"
+    old.parent.mkdir()
+    snapshot = {"snapshot_id": "stdio-test"}
+    writer = sqlite3.connect(old)
+    try:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("CREATE TABLE documents(doc_id TEXT PRIMARY KEY, path TEXT, mtime_ms INT, status TEXT)")
+        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        writer.execute("INSERT INTO documents VALUES('legacy-doc', ?, 1, 'indexed')", (str(first),))
+        writer.commit()
+        worker.call("legacy_snapshot_begin", snapshot)
+        for part, path in (("database", old), ("wal", old.with_name("fts5.sqlite-wal"))):
+            worker.call("legacy_snapshot_chunk", {
+                **snapshot, "part": part, "offset": 0, "data": base64.b64encode(path.read_bytes()).decode(),
+            })
+    finally:
+        writer.close()
+    legacy = worker.call("legacy_index_manifest", snapshot)
+    assert [doc["doc_id"] for doc in legacy["documents"]] == ["legacy-doc"]
+    assert legacy["next_after"] is None
+    worker.call("legacy_snapshot_discard", snapshot)
+    assert not list(worker.state_dir.glob("legacy-manifest-*"))
+
     worker.call("runtime_allowed_roots", {"roots": [str(docs)]})
     assert worker.call("indexer_set_embedding_egress", {"enabled": True}) == {"embeddingEgress": True}
 
@@ -164,6 +190,7 @@ def test_the_real_worker_speaks_stdio_control_v1(worker: WorkerProcess, tmp_path
     docs_listed = worker.call("documents_list")
     assert docs_listed["next_after"] is None
     assert [Path(d["path"]).name for d in docs_listed["documents"]] == ["budget.md"]
+    assert [doc["path"] for doc in docs_listed["documents"]] == [doc["path"] for doc in legacy["documents"]]
     hits = worker.call("search_bm25", {"query": "예산", "topK": 5})
     assert hits and hits[0]["doc_name"] == "budget.md"
 

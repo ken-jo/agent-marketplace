@@ -18,8 +18,8 @@ Methods the plugin calls
     indexer_caption_image          caption one image
     documents_list / document_get / documents_delete
     document_structure / page_content
-    legacy_index_manifest          read a copy of a pre-0.8.0 index: which
-                                   documents it held, and which had vectors
+    legacy_snapshot_*              receive a SQLite snapshot in worker state
+    legacy_index_manifest          page the snapshot's indexed documents
     search_bm25 / search_vector / search_hybrid
     metrics
     worker_shutdown                drop the egress flag and close the stores
@@ -43,19 +43,19 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import functools
 import hashlib
 import json
 import logging
 import os
 import re
-import shutil
 import sqlite3
 import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional
 
 # Validate page expressions with a ReDoS-safe character class.
 # Allowed examples: "5", "5-7", "5,7,9", "5-7,10,12-14". Max length 200.
@@ -391,8 +391,17 @@ class DocumentsListRequest(BaseModel):
     limit: int = Field(DOCUMENTS_PAGE_MAX, ge=1, le=DOCUMENTS_PAGE_MAX)
 
 
-class LegacyManifestRequest(BaseModel):
-    sqlite_path: str = Field(..., min_length=1, max_length=4096)
+class LegacySnapshotRequest(BaseModel):
+    snapshot_id: str = Field(..., min_length=1, max_length=64)
+
+
+class LegacySnapshotChunk(LegacySnapshotRequest):
+    part: Literal["database", "wal"]
+    offset: int = Field(..., ge=0)
+    data: str = Field(..., min_length=4, max_length=1_398_104)
+
+
+class LegacyManifestRequest(LegacySnapshotRequest):
     after: Optional[str] = Field(None, max_length=512)
     limit: int = Field(DOCUMENTS_PAGE_MAX, ge=1, le=DOCUMENTS_PAGE_MAX)
 
@@ -414,15 +423,6 @@ def _budgeted_page(rows: List[Dict[str, Any]], limit: int, frame_bytes_max: int,
         used += size
     more = len(page) < len(rows) or len(rows) == limit
     return {"rows": page, "next_after": page[-1][key] if more and page else None}
-
-
-def _is_within(child: str, parent: str) -> bool:
-    child_real = os.path.realpath(child)
-    parent_real = os.path.realpath(parent)
-    try:
-        return os.path.commonpath([child_real, parent_real]) == parent_real
-    except ValueError:
-        return False
 
 
 def read_legacy_manifest_page(sqlite_path: str, after: Optional[str], limit: int) -> List[Dict[str, Any]]:
@@ -511,12 +511,10 @@ class AppState:
         search: Any,
         runtime_info: Dict[str, Any],
         openai_api_key: str = "",
-        legacy_manifest_stage: str = "",
     ) -> None:
         self.indexer = indexer
         self.search = search
         self.runtime_info = runtime_info
-        self.legacy_manifest_stage = legacy_manifest_stage
         # Used only by the direct (non-relayed) caption fallback; kept out of
         # runtime_info, which the plugin reads.
         self.openai_api_key = openai_api_key
@@ -608,6 +606,9 @@ METHOD_NAMES = (
     "document_structure",
     "page_content",
     "legacy_index_manifest",
+    "legacy_snapshot_begin",
+    "legacy_snapshot_chunk",
+    "legacy_snapshot_discard",
     "search_bm25",
     "search_vector",
     "search_hybrid",
@@ -682,63 +683,74 @@ def build_handlers(state: AppState, *, egress_relay: Optional[Any] = None) -> Di
         return {"documents": cut["rows"], "next_after": cut["next_after"]}
 
     manifest_snapshot: Optional[tempfile.TemporaryDirectory] = None
+    snapshot_id: Optional[str] = None
+    snapshot_reading = False
 
-    def read_staged_manifest(req: LegacyManifestRequest, staged: Path) -> Dict[str, Any]:
-        nonlocal manifest_snapshot
+    def discard_snapshot(request_id: Optional[str]) -> None:
+        nonlocal manifest_snapshot, snapshot_id
+        if manifest_snapshot is not None and request_id == snapshot_id:
+            manifest_snapshot.cleanup()
+            manifest_snapshot = None
+            snapshot_id = None
 
-        def cleanup() -> None:
-            nonlocal manifest_snapshot
-            if manifest_snapshot is not None:
-                manifest_snapshot.cleanup()
-                manifest_snapshot = None
+    def begin_snapshot(req: LegacySnapshotRequest) -> None:
+        nonlocal manifest_snapshot, snapshot_id, snapshot_reading
+        state_dir = state.runtime_info.get("state_dir")
+        if not state_dir:
+            raise RequestError(SERVER_ERROR, "legacy manifest recovery requires a worker state directory")
+        discard_snapshot(snapshot_id)
+        manifest_snapshot = tempfile.TemporaryDirectory(prefix="legacy-manifest-", dir=state_dir)
+        snapshot_id = req.snapshot_id
+        snapshot_reading = False
 
-        try:
-            if req.after is None:
-                cleanup()
-                state_dir = state.runtime_info.get("state_dir")
-                if not state_dir:
-                    raise ValueError("legacy manifest recovery requires a worker state directory")
-                manifest_snapshot = tempfile.TemporaryDirectory(prefix="legacy-manifest-", dir=state_dir)
-                # Rebuild the SHM in private writable state, even when the
-                # staging directory has a WAL but no SHM. Never open staging
-                # with SQLite or grant the worker write access to it.
-                for part in (staged, staged.with_name(staged.name + "-wal")):
-                    try:
-                        if part.is_symlink():
-                            raise ValueError("legacy manifest staging files must not be symlinks")
-                        shutil.copyfile(part, Path(manifest_snapshot.name) / part.name)
-                    except FileNotFoundError:
-                        if part == staged:
-                            raise
-            if manifest_snapshot is None:
-                raise ValueError("legacy manifest paging must start at the first page")
-            copy = Path(manifest_snapshot.name) / staged.name
-            rows = read_legacy_manifest_page(str(copy), req.after, req.limit)
-            page = manifest_page(rows, req.limit)
-            if page["next_after"] is None:
-                cleanup()
-            return page
-        except (OSError, sqlite3.DatabaseError, ValueError):
-            cleanup()
-            raise
+    def snapshot_path(request_id: str, filename: str) -> Path:
+        if manifest_snapshot is None or request_id != snapshot_id:
+            raise RequestError(INVALID_PARAMS, "legacy snapshot is not active")
+        return Path(manifest_snapshot.name) / filename
 
-    def manifest_page(rows: List[Dict[str, Any]], limit: int) -> Dict[str, Any]:
-        cut = _budgeted_page(rows, limit, state.frame_bytes_max(), "doc_id")
+    def write_snapshot_chunk(req: LegacySnapshotChunk) -> None:
+        filename = "fts5.sqlite" if req.part == "database" else "fts5.sqlite-wal"
+        target = snapshot_path(req.snapshot_id, filename)
+        if snapshot_reading:
+            raise RequestError(INVALID_PARAMS, "legacy snapshot is already being read")
+        data = base64.b64decode(req.data, validate=True)
+        if len(data) > 1024 * 1024:
+            raise RequestError(INVALID_PARAMS, "legacy snapshot chunk is too large")
+        with target.open("ab") as part:
+            if part.tell() != req.offset:
+                raise RequestError(INVALID_PARAMS, "legacy snapshot chunk offset does not match")
+            part.write(data)
+
+    def read_snapshot(req: LegacyManifestRequest) -> Dict[str, Any]:
+        nonlocal snapshot_reading
+        path = snapshot_path(req.snapshot_id, "fts5.sqlite")
+        if not snapshot_reading and req.after:
+            raise RequestError(INVALID_PARAMS, "legacy manifest paging must start at the first page")
+        if not path.is_file():
+            raise RequestError(INVALID_PARAMS, "legacy snapshot database is missing")
+        snapshot_reading = True
+        rows = read_legacy_manifest_page(str(path), req.after, req.limit)
+        cut = _budgeted_page(rows, req.limit, state.frame_bytes_max(), "doc_id")
         return {"documents": cut["rows"], "next_after": cut["next_after"]}
+
+    async def legacy_snapshot_begin(params: Any) -> None:
+        await _exclusive(state, begin_snapshot, _validated(LegacySnapshotRequest, params))
+
+    async def legacy_snapshot_chunk(params: Any) -> None:
+        req = _validated(LegacySnapshotChunk, params)
+        try:
+            await _exclusive(state, write_snapshot_chunk, req)
+        except ValueError as exc:
+            raise RequestError(INVALID_PARAMS, str(exc)) from None
+
+    async def legacy_snapshot_discard(params: Any) -> None:
+        req = _validated(LegacySnapshotRequest, params)
+        await _exclusive(state, discard_snapshot, req.snapshot_id)
 
     async def legacy_index_manifest(params: Any) -> Dict[str, Any]:
         req = _validated(LegacyManifestRequest, params)
-        staged = Path(state.legacy_manifest_stage) / "fts5.sqlite"
         try:
-            if state.legacy_manifest_stage and Path(os.path.abspath(req.sqlite_path)) == staged:
-                return await _exclusive(state, read_staged_manifest, req, staged)
-            workspace = str(state.runtime_info.get("workspace") or "")
-            if not workspace or not _is_within(req.sqlite_path, workspace):
-                raise RequestError(INVALID_PARAMS, "sqlite_path must be inside the worker workspace or be the configured staging copy")
-            if not os.path.isfile(req.sqlite_path):
-                raise RequestError(NOT_FOUND, f"no index copy at {req.sqlite_path}")
-            rows = await _blocking(read_legacy_manifest_page, req.sqlite_path, req.after, req.limit)
-            return manifest_page(rows, req.limit)
+            return await _exclusive(state, read_snapshot, req)
         except (OSError, sqlite3.DatabaseError, ValueError) as exc:
             raise RequestError(SERVER_ERROR, f"the old index could not be read: {exc}") from None
 
@@ -868,6 +880,9 @@ def build_handlers(state: AppState, *, egress_relay: Optional[Any] = None) -> Di
         "document_structure": document_structure,
         "page_content": page_content,
         "legacy_index_manifest": legacy_index_manifest,
+        "legacy_snapshot_begin": legacy_snapshot_begin,
+        "legacy_snapshot_chunk": legacy_snapshot_chunk,
+        "legacy_snapshot_discard": legacy_snapshot_discard,
         "search_bm25": _search("bm25", "search_bm25"),
         "search_vector": _search("vector", "search_vector"),
         "search_hybrid": _search("hybrid", "search_hybrid_internal"),
@@ -918,7 +933,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # two stores directly (tests and manual runs).
     parser.add_argument("--index-root", default="")
     parser.add_argument("--workspace", default="")
-    parser.add_argument("--legacy-manifest-stage", default="")
     parser.add_argument("--sqlite", default="")
     parser.add_argument("--lance", default="")
     parser.add_argument("--model", default="gpt-4o-mini")
@@ -1073,7 +1087,6 @@ def build_state(args: argparse.Namespace, storage: Dict[str, str], egress_relay:
     )
     return AppState(
         indexer=indexer, search=search, runtime_info=_build_runtime_info(args, storage),
-        legacy_manifest_stage=args.legacy_manifest_stage,
     )
 
 

@@ -4,6 +4,8 @@
  */
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WorkerControlError } from "@ave/plugin-contract";
 import {
@@ -220,7 +222,18 @@ describe("WorkerClient.listDocuments paging", () => {
 });
 
 describe("WorkerClient.legacyIndexManifest", () => {
-  it("pages through the old index's documents and maps them", async () => {
+  async function withSnapshot(run: (sqlitePath: string) => Promise<void>): Promise<void> {
+    const dir = await mkdtemp(join(tmpdir(), "ave-li-snapshot-"));
+    try {
+      const sqlitePath = join(dir, "fts5.sqlite");
+      await writeFile(sqlitePath, Buffer.alloc(1024 * 1024 + 1, 0xab));
+      await run(sqlitePath);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("uploads bounded SQLite and WAL chunks, pages the manifest and discards the snapshot", async () => {
     const all = Array.from({ length: 2_500 }, (_v, i) => ({
       doc_id: `old-${String(i).padStart(5, "0")}`,
       path: `/docs/${i}.md`,
@@ -229,33 +242,57 @@ describe("WorkerClient.legacyIndexManifest", () => {
       content_hash: null,
       had_vectors: i % 2 === 0,
     }));
+    let snapshotId: string;
+    const chunks: Array<{ part: string; offset: number; bytes: Buffer }> = [];
     const { client, worker } = attached({
+      legacy_snapshot_begin: (params) => { snapshotId = (params as { snapshot_id: string }).snapshot_id; },
+      legacy_snapshot_chunk: (params) => {
+        const chunk = params as { snapshot_id: string; part: string; offset: number; data: string };
+        expect(chunk.snapshot_id).toBe(snapshotId);
+        chunks.push({ part: chunk.part, offset: chunk.offset, bytes: Buffer.from(chunk.data, "base64") });
+      },
+      legacy_snapshot_discard: (params) => { expect(params).toEqual({ snapshot_id: snapshotId }); },
       legacy_index_manifest: (params) => {
-        const { sqlite_path, after, limit } = params as { sqlite_path: string; after?: string; limit: number };
-        expect(sqlite_path).toBe("/ws/.legacy-index-manifest/fts5.sqlite");
+        const { snapshot_id, after, limit } = params as { snapshot_id: string; after?: string; limit: number };
+        expect(snapshot_id).toBe(snapshotId);
         const start = after ? all.findIndex((d) => d.doc_id === after) + 1 : 0;
         const page = all.slice(start, start + limit);
         return { documents: page, next_after: page.length === limit ? page.at(-1)!.doc_id : null };
       },
     });
-    const docs = await client.legacyIndexManifest("/ws/.legacy-index-manifest/fts5.sqlite");
-    expect(docs).toHaveLength(all.length);
-    expect(docs[1]).toEqual({
-      docId: "old-00001", path: "/docs/1.md", mtimeMs: 1_700_000_000_001,
-      contentState: null, contentHash: null, hadVectors: false,
+    await withSnapshot(async (sqlitePath) => {
+      await writeFile(sqlitePath + "-wal", "committed WAL");
+      const docs = await client.legacyIndexManifest(sqlitePath);
+      expect(docs).toHaveLength(all.length);
+      expect(docs[1]).toEqual({
+        docId: "old-00001", path: "/docs/1.md", mtimeMs: 1_700_000_000_001,
+        contentState: null, contentHash: null, hadVectors: false,
+      });
+      expect(docs.filter((d) => d.hadVectors)).toHaveLength(1_250);
     });
-    expect(docs.filter((d) => d.hadVectors)).toHaveLength(1_250);
+    expect(chunks).toEqual([
+      { part: "database", offset: 0, bytes: Buffer.alloc(1024 * 1024, 0xab) },
+      { part: "database", offset: 1024 * 1024, bytes: Buffer.from([0xab]) },
+      { part: "wal", offset: 0, bytes: Buffer.from("committed WAL") },
+    ]);
     expect(worker.callsOf("legacy_index_manifest")).toHaveLength(3);
+    expect(worker.callsOf("legacy_snapshot_discard")).toHaveLength(1);
   });
 
   it("fails clearly when the cursor does not advance", async () => {
-    const { client } = attached({
+    const { client, worker } = attached({
+      legacy_snapshot_begin: () => null,
+      legacy_snapshot_chunk: () => null,
+      legacy_snapshot_discard: () => null,
       legacy_index_manifest: () => ({
         documents: [{ doc_id: "a", path: "/a", mtime_ms: 1, content_state: null, content_hash: null, had_vectors: false }],
         next_after: "a",
       }),
     });
-    await expect(client.legacyIndexManifest("/ws/x")).rejects.toThrow(/cursor did not advance/);
+    await withSnapshot(async (sqlitePath) => {
+      await expect(client.legacyIndexManifest(sqlitePath)).rejects.toThrow(/cursor did not advance/);
+    });
+    expect(worker.callsOf("legacy_snapshot_discard")).toHaveLength(1);
   });
 });
 
