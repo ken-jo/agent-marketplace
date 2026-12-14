@@ -123,11 +123,16 @@ vi.mock("node:fs", async (importOriginal) => {
 });
 let statfsOverride: ((path: string) => { bavail: number; bsize: number }) | null = null;
 let statSizeOverride: ((path: string, size: number) => number) | null = null;
+let mkdirHook: ((path: string) => Promise<void>) | null = null;
 let lstatHook: ((path: string, real: any) => any) | null = null;
 vi.mock("node:fs/promises", async (importOriginal) => {
   const real = await importOriginal<typeof import("node:fs/promises")>();
   return {
     ...real,
+    mkdir: async (path: string, options?: Parameters<typeof real.mkdir>[1]) => {
+      if (mkdirHook) await mkdirHook(path);
+      return real.mkdir(path, options);
+    },
     statfs: async (path: string, opts?: any) => (statfsOverride ? statfsOverride(path) : real.statfs(path, opts)),
     stat: async (path: string) => {
       const st = await real.stat(path);
@@ -452,6 +457,7 @@ describe("hostPlugin createPlugin", () => {
     statfsOverride = null;
     statSizeOverride = null;
     lstatHook = null;
+    mkdirHook = null;
     prePopulateCacheMock.mockClear();
     prePopulateCacheFromStateMock.mockClear();
     reconcileMock.mockClear();
@@ -2057,12 +2063,11 @@ describe("hostPlugin createPlugin", () => {
     const linkType = process.platform === "win32" ? "junction" : "dir";
     const removed = join(hostRoot, "remove-me");
     const outsideOnly = join(hostRoot, "outside-only");
-    const defaultOnly = join(hostRoot, "default-only");
     const outsideList = JSON.stringify({ folders: [removed, outsideOnly] });
     await mkdir(defaultWorkspace, { recursive: true });
     await mkdir(outside);
     await writeFile(join(outside, "folders.json"), outsideList);
-    await writeFile(join(defaultWorkspace, "folders.json"), JSON.stringify({ folders: [removed, defaultOnly] }));
+    await writeFile(join(defaultWorkspace, "folders.json"), JSON.stringify({ folders: [removed] }));
     await symlink(outside, alias, linkType);
 
     const { ctx } = makeContext(hostRoot, { workspace: alias });
@@ -2075,13 +2080,15 @@ describe("hostPlugin createPlugin", () => {
       localIndexerPluginInstances[0].started = false;
 
       await expect(plugin.handlers.index_folders({ action: "remove", folder: removed }))
-        .resolves.toMatchObject({ removed: true, folders: [defaultOnly] });
+        .resolves.toMatchObject({ removed: true, folders: [] });
       expect(localIndexerStartMock).toHaveBeenCalledTimes(2);
       expect(localIndexerStartMock.mock.lastCall?.[0].workspace).toBeUndefined();
-      expect(setAllowedRootsMock.mock.lastCall?.[0]).toContain(defaultOnly);
+      expect(localIndexerStartMock.mock.lastCall?.[0].allowedRoots).toContain(removed);
+      expect(setAllowedRootsMock.mock.lastCall?.[0]).toBeDefined();
+      expect(setAllowedRootsMock.mock.lastCall?.[0]).not.toContain(removed);
       expect(setAllowedRootsMock.mock.lastCall?.[0]).not.toContain(outsideOnly);
       expect(JSON.parse(await readFile(join(defaultWorkspace, "folders.json"), "utf-8")))
-        .toEqual({ folders: [defaultOnly] });
+        .toEqual({ folders: [] });
       expect(await readFile(join(outside, "folders.json"), "utf-8")).toBe(outsideList);
     } finally {
       await plugin.stop();
@@ -2111,9 +2118,42 @@ describe("hostPlugin createPlugin", () => {
     localIndexerPluginInstances[0].started = false;
     await plugin.handlers.index_scan_status();
     expect(localIndexerStartMock).toHaveBeenCalledTimes(2);
-    expect(localIndexerStartMock.mock.lastCall?.[0].workspace).toBe(saved);
+    expect(localIndexerStartMock.mock.lastCall?.[0].workspace).toBe(join(outside, "scratch"));
     expect((await stat(join(outside, "scratch"))).isDirectory()).toBe(true);
     await plugin.stop();
+  });
+
+  it("keeps the resolved workspace when the saved alias retargets just before mkdir", async () => {
+    const data = join(hostRoot, "plugin-data");
+    const outside = join(hostRoot, "outside-workspace");
+    const alias = join(hostRoot, "workspace-alias");
+    const saved = join(alias, "scratch");
+    const selected = join(outside, "scratch");
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    await mkdir(outside);
+    await mkdir(data);
+    await symlink(outside, alias, linkType);
+    const { ctx } = makeContext(hostRoot, { workspace: saved });
+    const plugin = await createPlugin(ctx);
+    mkdirHook = async (path) => {
+      if (path !== selected && path !== saved) return;
+      mkdirHook = null;
+      await rm(alias);
+      await symlink(data, alias, linkType);
+    };
+
+    try {
+      await plugin.onPublished?.();
+      expect(mkdirHook).toBeNull();
+      expect(localIndexerStartMock.mock.lastCall?.[0]).toMatchObject({
+        workspace: selected,
+        allowedRoots: expect.arrayContaining([selected]),
+      });
+      expect((await stat(selected)).isDirectory()).toBe(true);
+      await expect(stat(join(data, "scratch"))).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await plugin.stop();
+    }
   });
 
   it("shows image-only folders as images_disabled while image captioning is off", async () => {

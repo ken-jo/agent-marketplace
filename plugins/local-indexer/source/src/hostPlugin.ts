@@ -753,12 +753,6 @@ function workspaceIsInside(root: string, workspace: string): boolean {
   return !isAbsolute(fromRoot) && fromRoot !== ".." && !fromRoot.startsWith(".." + pathSep);
 }
 
-async function shouldIgnoreSavedWorkspace(pluginDataDir: string, workspace: string, legacyDefault: string): Promise<boolean> {
-  if (relative(legacyDefault, workspace) === "" || workspaceIsInside(pluginDataDir, workspace)) return true;
-  const [realData, realWorkspace] = await Promise.all([workspaceRealpath(resolve(pluginDataDir)), workspaceRealpath(workspace)]);
-  return realData !== null && realWorkspace !== null && workspaceIsInside(realData, realWorkspace);
-}
-
 export default async function createPlugin(context: PluginRuntimeContext) {
   // Host contract: `pluginDataDir` is guaranteed by `PluginRuntimeContext`.
   // We assert at runtime so a host build that violates the contract fails
@@ -808,17 +802,40 @@ export default async function createPlugin(context: PluginRuntimeContext) {
     typeof config.workspace === "string" && config.workspace.length > 0
       ? config.workspace
       : undefined;
-  async function chooseConfiguredWorkspace(): Promise<string | undefined> {
-    if (savedWorkspace === undefined || await shouldIgnoreSavedWorkspace(
-      pluginDataDir,
-      resolve(pluginDataDir, savedWorkspace),
-      resolve(context.hostRoot, defaultWorkspaceName),
-    )) return undefined;
-    return savedWorkspace;
+  type WorkspaceSelection = {
+    readonly path: string;
+    readonly configured: boolean;
+    readonly legacyPath?: string;
+  };
+  const historicalWorkspace = resolve(context.hostRoot, defaultWorkspaceName);
+  const defaultWorkspace: WorkspaceSelection = {
+    path: resolve(pluginDataDir, defaultWorkspaceName),
+    configured: false,
+    legacyPath: historicalWorkspace,
+  };
+
+  async function chooseWorkspace(): Promise<WorkspaceSelection> {
+    if (savedWorkspace === undefined) return defaultWorkspace;
+    const path = resolve(pluginDataDir, savedWorkspace);
+    if (relative(historicalWorkspace, path) === "" || workspaceIsInside(pluginDataDir, path)) {
+      return defaultWorkspace;
+    }
+    const [realData, realWorkspace] = await Promise.all([
+      workspaceRealpath(resolve(pluginDataDir)),
+      workspaceRealpath(path),
+    ]);
+    if (realData !== null && realWorkspace !== null && workspaceIsInside(realData, realWorkspace)) {
+      return defaultWorkspace;
+    }
+    const legacyPath = resolve(context.hostRoot, savedWorkspace);
+    return {
+      path: realWorkspace ?? path,
+      configured: true,
+      legacyPath: legacyPath === path ? undefined : legacyPath,
+    };
   }
-  let configuredWorkspace = await chooseConfiguredWorkspace();
+  let workspaceSelection = await chooseWorkspace();
   let loggedIgnoredWorkspace = false;
-  let workspace = resolve(pluginDataDir, configuredWorkspace ?? defaultWorkspaceName);
 
   // Migration probe: warn (and rename if target absent) when existing users have
   // indexed data under the old hostRoot-based path. The probe is deliberately
@@ -826,8 +843,8 @@ export default async function createPlugin(context: PluginRuntimeContext) {
   // hidden replacement candidate and must not mutate the incumbent's durable
   // workspace before that candidate owns the active generation pointer.
   async function migrateLegacyWorkspace(): Promise<void> {
-    const legacyWorkspace = resolve(context.hostRoot, configuredWorkspace ?? defaultWorkspaceName);
-    if (legacyWorkspace === workspace) return;
+    const { legacyPath: legacyWorkspace, path: workspace } = workspaceSelection;
+    if (legacyWorkspace === undefined || legacyWorkspace === workspace) return;
     try {
       const legacyExists = await stat(legacyWorkspace).then(() => true, () => false);
       const targetExists = await stat(workspace).then(() => true, () => false);
@@ -1322,9 +1339,9 @@ export default async function createPlugin(context: PluginRuntimeContext) {
     return result;
   };
 
-  let foldersConfigPath = join(workspace, "folders.json");
+  let foldersConfigPath = join(workspaceSelection.path, "folders.json");
   const indexStateStores = [
-    new IndexState(join(workspace, "index-state.json")),
+    new IndexState(join(workspaceSelection.path, "index-state.json")),
     new IndexState(scopedStatePath),
   ];
   // Include saved folders in the initial worker roots before warmup sync.
@@ -1342,7 +1359,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       // Startup will also load persisted folders for the watcher.
     }
     return Array.from(new Set([
-      workspace, context.hostRoot, ...scanFolders, ...savedFolders, ...allowedUncRoots, aveHome,
+      workspaceSelection.path, context.hostRoot, ...scanFolders, ...savedFolders, ...allowedUncRoots, aveHome,
     ]));
   }
 
@@ -1980,7 +1997,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
   }
 
   async function persistFolders(folders: string[]): Promise<void> {
-    await mkdir(workspace, { recursive: true });
+    await mkdir(workspaceSelection.path, { recursive: true });
     // 원자적 쓰기 — tmp 파일에 먼저 기록한 뒤 rename 으로 swap.
     // 직접 `writeFile(foldersConfigPath, …)` 로 덮어쓰면 mid-write 크래시
     // 시 파일이 truncate / partial write 상태로 남아 다음 부팅에 파싱
@@ -2485,7 +2502,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
     }
     const roots = Array.from(
       new Set([
-        workspace,
+        workspaceSelection.path,
         context.hostRoot,
         ...resolvedFolders,
         aveHome,
@@ -3122,7 +3139,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       if (warmup) await warmup;
       await migrateLegacyIndex({
         location,
-        workspace,
+        workspace: workspaceSelection.path,
         loadManifest: () => loadLegacyManifest(location.legacyIndexDir!),
         discardManifest: () => rm(indexMigrationManifestPath, { force: true }),
         runFullScan: async (status) => {
@@ -3196,22 +3213,21 @@ export default async function createPlugin(context: PluginRuntimeContext) {
     }
     startingPromise = (async () => {
       if (!indexMigrationPromise) await clearLegacyManifestStage();
-      configuredWorkspace = await chooseConfiguredWorkspace();
-      const nextWorkspace = resolve(pluginDataDir, configuredWorkspace ?? defaultWorkspaceName);
-      if (nextWorkspace !== workspace) {
-        workspace = nextWorkspace;
-        foldersConfigPath = join(workspace, "folders.json");
-        indexStateStores[0] = new IndexState(join(workspace, "index-state.json"));
+      const selection = await chooseWorkspace();
+      if (selection.path !== workspaceSelection.path) {
+        foldersConfigPath = join(selection.path, "folders.json");
+        indexStateStores[0] = new IndexState(join(selection.path, "index-state.json"));
       }
+      workspaceSelection = selection;
       const allowedRoots = await startupAllowedRoots();
-      if (savedWorkspace !== undefined && configuredWorkspace === undefined && !loggedIgnoredWorkspace) {
+      if (savedWorkspace !== undefined && !selection.configured && !loggedIgnoredWorkspace) {
         loggedIgnoredWorkspace = true;
         console.error("info", "local_indexer.workspace.using_worker_default", {
           reason: "the saved workspace is a legacy default or lies inside plugin data",
         });
       }
       await migrateLegacyWorkspace();
-      await mkdir(workspace, { recursive: true });
+      await mkdir(selection.path, { recursive: true });
       await hydrateEmbeddingBootConfig();
       // Prime image-embedding settings from sidecar BEFORE building the
       // auto-indexer / spawning the worker — so the saved toggle survives
@@ -3224,7 +3240,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       const folders = await loadPersistedFolders();
       await rebuildIndexer(folders);
       await plugin.start({
-        workspace: configuredWorkspace === undefined ? undefined : workspace,
+        workspace: selection.configured ? selection.path : undefined,
         allowedRoots,
       });
       // Push the saved settings to the worker so a restart never reverts
