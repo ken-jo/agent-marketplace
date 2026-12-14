@@ -329,6 +329,29 @@ describe("LocalIndexerPlugin — spawn spec", () => {
     });
   });
 
+  it("leaves the worker runtime environment to Ave and sends only indexer settings", async () => {
+    vi.stubEnv("PATH", "/launcher-path");
+    vi.stubEnv("SYSTEMROOT", "C:\\Windows");
+    try {
+      await withTempDir("ave-li-spawn-env-", async (dir) => {
+        const { spawnWorker, specs } = spawnSequence(readyWorker());
+        const plugin = makePlugin(spawnWorker, { pluginDataDir: dir });
+        await plugin.start();
+        try {
+          // The exact set excludes all host-reserved keys, including Windows casing variants.
+          expect(specs[0]!.env).toEqual({
+            PYTHONDONTWRITEBYTECODE: "1",
+            HF_HUB_DISABLE_TELEMETRY: "1",
+          });
+        } finally {
+          await plugin.stop();
+        }
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("puts no API key in the spawn env or args, even with one configured", async () => {
     await withTempDir("ave-li-nokey-", async (dir) => {
       const { spawnWorker, specs } = spawnSequence(readyWorker());

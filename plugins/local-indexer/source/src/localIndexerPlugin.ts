@@ -394,26 +394,9 @@ export class LocalIndexerPlugin {
       args.push("--max-chunks-per-doc", String(Math.floor(this.options.maxChunksPerDoc)));
     }
 
-    // Whitelist-only env — avoid leaking arbitrary host env vars into the
-    // Python subprocess. Only OS-essential variables are propagated. No
-    // credential is ever placed here: the worker holds none.
-    const allowedEnvKeys = new Set<string>([
-      "PATH",
-      "HOME",
-      "USERPROFILE",
-      "LANG",
-      "LC_ALL",
-      "TMPDIR",
-      "TEMP",
-      "TMP",
-      "SYSTEMROOT",
-      "NODE_ENV",
-    ]);
+    // Ave supplies the runtime environment and reserves launcher keys such as
+    // PATH and SYSTEMROOT. Pass only settings specific to this worker.
     const env: NodeJS.ProcessEnv = {};
-    for (const key of allowedEnvKeys) {
-      const value = process.env[key];
-      if (value !== undefined) env[key] = value;
-    }
     // Never let the worker cache bytecode next to its scripts. Python writes
     // `__pycache__/*.pyc` beside imported `.py` files by default — i.e. into the
     // plugin's own `dist/worker/`, which is signed install payload, not a
