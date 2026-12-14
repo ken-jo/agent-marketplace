@@ -3195,7 +3195,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       throw new Error("Local Indexer runtime is stopping or stopped");
     }
     if (started && plugin.isRunning) return;
-    await (startingPromise ?? withFoldersLock(startWithFoldersLockHeld));
+    await (startingPromise ?? withFoldersLock(() => startWithFoldersLockHeld()));
   }
 
   function applyWorkspaceSelection(selection: WorkspaceSelection): void {
