@@ -8,13 +8,14 @@
  * an incarnation ends.
  */
 import { describe, expect, it, vi } from "vitest";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { flattenAgentPluginsManifest, type PluginWorkerSpec } from "@ave/plugin-contract";
 import {
   LEGACY_INDEX_DIR_NAME,
+  LEGACY_MANIFEST_STAGE_DIR,
   LOCAL_INDEXER_WORKER_ID,
   LocalIndexerPlugin,
 } from "../src/localIndexerPlugin";
@@ -229,14 +230,33 @@ describe("LocalIndexerPlugin — spawn spec", () => {
       expect(spec.workerId).toMatch(/^[a-z0-9][a-z0-9-]*$/);
       expect(spec.control).toBe("stdio-control-v1");
       expect(spec.stateDirectory).toBe(true);
-      const workspace = resolve(dir, ".local-indexer-workspace");
-      expect(spec.allowWritePaths).toEqual([workspace]);
-      expect(spec.args).toEqual(expect.arrayContaining(["--workspace", workspace]));
+      expect(spec.allowWritePaths).toBeUndefined();
       // The index is the worker's state directory; nothing names a location for it.
-      for (const flag of ["--index-root", "--sqlite", "--lance", "--port", "--uds", "--host", "--egress-broker-url"]) {
+      for (const flag of ["--workspace", "--index-root", "--sqlite", "--lance", "--port", "--uds", "--host", "--egress-broker-url"]) {
         expect(spec.args, flag).not.toContain(flag);
       }
       expect(JSON.stringify(spec)).not.toMatch(/token|socket|127\.0\.0\.1/i);
+      await plugin.stop();
+    });
+  });
+
+  it("passes a user-chosen workspace alias with only its write grant", async () => {
+    await withTempDir("ave-li-workspace-", async (dir) => {
+      const outside = join(dir, "outside");
+      const alias = join(dir, "alias");
+      const workspace = join(alias, "chosen");
+      await mkdir(outside);
+      await symlink(outside, alias, process.platform === "win32" ? "junction" : "dir");
+      const { spawnWorker, specs } = spawnSequence(readyWorker());
+      const plugin = makePlugin(spawnWorker, { pluginDataDir: join(dir, "data") });
+      await plugin.start({ workspace });
+      expect((await stat(join(outside, "chosen"))).isDirectory()).toBe(true);
+      const spec = specs[0]!;
+      const args = spec.args ?? [];
+      expect(args[args.indexOf("--workspace") + 1]).toBe(workspace);
+      expect(args).not.toContain("--index-root");
+      expect(spec.allowWritePaths).toEqual([workspace]);
+      expect(spec.stateDirectory).toBe(true);
       await plugin.stop();
     });
   });
@@ -307,6 +327,29 @@ describe("LocalIndexerPlugin — spawn spec", () => {
       expect(spec.env?.CURL_CA_BUNDLE).toBe(corpCaPath);
       await plugin.stop();
     });
+  });
+
+  it("leaves the worker runtime environment to Ave and sends only indexer settings", async () => {
+    vi.stubEnv("PATH", "/launcher-path");
+    vi.stubEnv("SYSTEMROOT", "C:\\Windows");
+    try {
+      await withTempDir("ave-li-spawn-env-", async (dir) => {
+        const { spawnWorker, specs } = spawnSequence(readyWorker());
+        const plugin = makePlugin(spawnWorker, { pluginDataDir: dir });
+        await plugin.start();
+        try {
+          // The exact set excludes all host-reserved keys, including Windows casing variants.
+          expect(specs[0]!.env).toEqual({
+            PYTHONDONTWRITEBYTECODE: "1",
+            HF_HUB_DISABLE_TELEMETRY: "1",
+          });
+        } finally {
+          await plugin.stop();
+        }
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("puts no API key in the spawn env or args, even with one configured", async () => {
@@ -417,13 +460,49 @@ describe("LocalIndexerPlugin — worker egress requests", () => {
 });
 
 describe("LocalIndexerPlugin — index location", () => {
-  it("reports the pre-0.8.0 index directory when it still holds an index", async () => {
+  // The parent-data branch of Ave 0.16 assertMxcDescendantOutsideParent /
+  // writableContains (aa94d8503e). Model the live parent's writable data root
+  // and the lookup targets of admitted paths, plus both lexical and target forms.
+  async function admitAgainstParentData(root: string, spec: PluginWorkerSpec): Promise<void> {
+    const forms = async (path: string) => [resolve(path), await realpath(path).catch(() => resolve(path))];
+    const strictlyUnder = (child: string, parent: string) => {
+      if (process.platform === "win32") {
+        const fold = (path: string) => win32.normalize(path).replace(/[\\/]+$/, "").toLowerCase();
+        const c = fold(child);
+        const p = fold(parent);
+        return c !== p && c.startsWith(p + "\\");
+      }
+      const rel = relative(parent, child);
+      return rel !== "" && rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
+    };
+    const parent = await forms(root);
+    const writes = (await Promise.all((spec.allowWritePaths ?? []).map(forms))).flat();
+    const grants = [...writes, ...(await Promise.all((spec.allowReadPaths ?? []).map(forms))).flat()];
+    if (parent.some((data) => grants.some((grant) => strictlyUnder(grant, data)) ||
+        writes.some((grant) => strictlyUnder(data, grant)))) {
+      throw new Error("Container path lies inside another live holder's writable root");
+    }
+  }
+
+  it("reaches readiness with a legacy index under the parent-data admission rule", async () => {
     await withTempDir("ave-li-legacy-", async (dir) => {
-      const legacy = join(dir, LEGACY_INDEX_DIR_NAME);
+      const data = join(dir, "data");
+      const legacy = join(data, LEGACY_INDEX_DIR_NAME);
+      const stage = join(data, LEGACY_MANIFEST_STAGE_DIR);
       await mkdir(legacy, { recursive: true });
+      await writeFile(stage, "staging is obstructed");
       await writeFile(join(legacy, "fts5.sqlite"), "");
-      const plugin = makePlugin(spawnSequence(readyWorker({}, { document_count: 3 })).spawnWorker, { pluginDataDir: dir });
+      const { spawnWorker, specs } = spawnSequence(readyWorker({}, { document_count: 3 }));
+      const plugin = makePlugin(async (spec) => {
+        await admitAgainstParentData(data, spec);
+        return spawnWorker(spec);
+      }, { pluginDataDir: data });
       await plugin.start();
+      const spec = specs[0]!;
+      await expect(admitAgainstParentData(data, { ...spec, allowReadPaths: [stage] }))
+        .rejects.toThrow(/inside another live holder/);
+      expect(spec.stateDirectory).toBe(true);
+      expect(spec.allowWritePaths).toBeUndefined();
       expect(plugin.getIndexLocation()).toEqual({
         indexRoot: "/state/workers/local-indexer-worker/index",
         documentCount: 3,

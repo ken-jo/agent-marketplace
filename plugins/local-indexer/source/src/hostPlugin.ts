@@ -1,6 +1,7 @@
-import { copyFile, lstat, mkdir, opendir, readFile, readdir, realpath, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
+import { lstat, mkdir, opendir, readFile, readdir, realpath, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { ChangeStream } from "./changeStream.js";
-import { existsSync, readFileSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, readFileSync } from "node:fs";
+import { pipeline } from "node:stream/promises";
 import { randomUUID } from "node:crypto";
 import { basename, dirname, extname, isAbsolute, join, posix as posixPath, relative, resolve, sep as pathSep, win32 as win32Path } from "node:path";
 import { platform as osPlatform, tmpdir as osTmpdir } from "node:os";
@@ -70,8 +71,8 @@ import {
   maybeProposeRescanRoutine,
   RESCAN_LEDGER_FILENAME,
 } from "./rescanSuggestion.js";
-import { LocalIndexerPlugin } from "./localIndexerPlugin.js";
-import { errorLogFields, isTransientIndexFailure, WorkerIndexFailure } from "./workerClient.js";
+import { LEGACY_MANIFEST_STAGE_DIR, LocalIndexerPlugin } from "./localIndexerPlugin.js";
+import { assertLegacySnapshotSize, errorLogFields, isTransientIndexFailure, WorkerIndexFailure } from "./workerClient.js";
 import {
   MigrationDeferred,
   migrateLegacyIndex,
@@ -735,6 +736,23 @@ export async function expandDroppedPaths(
   return { files, roots, blocked };
 }
 
+async function workspaceRealpath(path: string): Promise<string | null> {
+  try {
+    return await realpath(path);
+  } catch (err) {
+    // A new workspace can be below an existing directory alias.
+    const parent = dirname(path);
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT" || parent === path) return null;
+    const realParent = await workspaceRealpath(parent);
+    return realParent === null ? null : join(realParent, basename(path));
+  }
+}
+
+function workspaceIsInside(root: string, workspace: string): boolean {
+  const fromRoot = relative(root, workspace);
+  return !isAbsolute(fromRoot) && fromRoot !== ".." && !fromRoot.startsWith(".." + pathSep);
+}
+
 export default async function createPlugin(context: PluginRuntimeContext) {
   // Host contract: `pluginDataDir` is guaranteed by `PluginRuntimeContext`.
   // We assert at runtime so a host build that violates the contract fails
@@ -779,23 +797,54 @@ export default async function createPlugin(context: PluginRuntimeContext) {
   // Resolving a relative workspace against that yields `<...>/app.asar/.local-indexer-workspace`
   // and mkdir fails with ENOTDIR. Stage 3 contract guarantees `pluginDataDir`,
   // so use it as the base for relative workspace paths.
-  // Absolute config.workspace overrides — preserved verbatim.
-  const workspaceConfig =
+  const defaultWorkspaceName = ".local-indexer-workspace";
+  const savedWorkspace =
     typeof config.workspace === "string" && config.workspace.length > 0
       ? config.workspace
-      : ".local-indexer-workspace";
-  const workspace = isAbsolute(workspaceConfig)
-    ? resolve(workspaceConfig)
-    : resolve(pluginDataDir, workspaceConfig);
+      : undefined;
+  type WorkspaceSelection = {
+    readonly path: string;
+    readonly configured: boolean;
+    readonly legacyPath?: string;
+  };
+  const historicalWorkspace = resolve(context.hostRoot, defaultWorkspaceName);
+  const defaultWorkspace: WorkspaceSelection = {
+    path: resolve(pluginDataDir, defaultWorkspaceName),
+    configured: false,
+    legacyPath: historicalWorkspace,
+  };
+
+  async function chooseWorkspace(): Promise<WorkspaceSelection> {
+    if (savedWorkspace === undefined) return defaultWorkspace;
+    const path = resolve(pluginDataDir, savedWorkspace);
+    if (relative(historicalWorkspace, path) === "" || workspaceIsInside(pluginDataDir, path)) {
+      return defaultWorkspace;
+    }
+    const [realData, realWorkspace] = await Promise.all([
+      workspaceRealpath(resolve(pluginDataDir)),
+      workspaceRealpath(path),
+    ]);
+    if (realData !== null && realWorkspace !== null && workspaceIsInside(realData, realWorkspace)) {
+      return defaultWorkspace;
+    }
+    const legacyPath = resolve(context.hostRoot, savedWorkspace);
+    return {
+      path,
+      configured: true,
+      legacyPath: legacyPath === path ? undefined : legacyPath,
+    };
+  }
+  let workspaceSelection = await chooseWorkspace();
+  let loggedIgnoredWorkspace = false;
 
   // Migration probe: warn (and rename if target absent) when existing users have
   // indexed data under the old hostRoot-based path. The probe is deliberately
   // deferred to post-publication startup: createPlugin/start may run for a
   // hidden replacement candidate and must not mutate the incumbent's durable
   // workspace before that candidate owns the active generation pointer.
-  const legacyWorkspace = resolve(context.hostRoot, workspaceConfig);
   async function migrateLegacyWorkspace(): Promise<void> {
-    if (legacyWorkspace === workspace) return;
+    const { legacyPath: legacyWorkspace, path: workspace } = workspaceSelection;
+    if (legacyWorkspace === undefined || legacyWorkspace === workspace) return;
     try {
       const legacyExists = await stat(legacyWorkspace).then(() => true, () => false);
       const targetExists = await stat(workspace).then(() => true, () => false);
@@ -1290,46 +1339,29 @@ export default async function createPlugin(context: PluginRuntimeContext) {
     return result;
   };
 
-  // ─── persisted folders 사전 로드 ───────────────────────────
-  // ensureStarted가 그 이후에 다시 loadPersistedFolders를 호출하지만, plugin
-  // spawn 시점의 allowedRoots에 사용자 추가 폴더를 포함시키려면 createPlugin
-  // 시점에서 미리 로드해야 한다. 그렇지 않으면 사용자가 추가한 folder
-  // (예: ~/Downloads) 의 파일이 worker에서 422로 거부됨.
-  const foldersConfigPath = join(workspace, "folders.json");
+  let foldersConfigPath = join(workspaceSelection.path, "folders.json");
   const indexStateStores = [
-    new IndexState(join(workspace, "index-state.json")),
+    new IndexState(join(workspaceSelection.path, "index-state.json")),
     new IndexState(scopedStatePath),
   ];
-  let earlyPersistedFolders: string[] = [];
-  try {
-    if (existsSync(foldersConfigPath)) {
-      const raw = await readFile(foldersConfigPath, "utf-8");
-      const parsed = JSON.parse(raw) as { folders?: string[] };
-      if (Array.isArray(parsed.folders)) {
-        earlyPersistedFolders = parsed.folders.map((f: string) => resolve(f));
+  // Include saved folders in the initial worker roots before warmup sync.
+  async function startupAllowedRoots(): Promise<string[]> {
+    let savedFolders: string[] = [];
+    try {
+      if (existsSync(foldersConfigPath)) {
+        const raw = await readFile(foldersConfigPath, "utf-8");
+        const parsed = JSON.parse(raw) as { folders?: string[] };
+        if (Array.isArray(parsed.folders)) {
+          savedFolders = parsed.folders.map((f: string) => resolve(f));
+        }
       }
+    } catch {
+      // Startup will also load persisted folders for the watcher.
     }
-  } catch {
-    /* parse 실패 시 빈 list — ensureStarted의 loadPersistedFolders가 다시 시도 */
+    return Array.from(new Set([
+      workspaceSelection.path, context.hostRoot, ...scanFolders, ...savedFolders, ...allowedUncRoots, aveHome,
+    ]));
   }
-
-  // worker `_validate_file_path_within_roots` 가 422로 거부하지 않도록
-  // host가 single source of truth로 indexing 허용 root list를 명시.
-  // workspace + scan folders + persisted folders + hostRoot + ~/.ave 합집합.
-  const allowedRoots = Array.from(
-    new Set([
-      workspace,
-      context.hostRoot,
-      ...scanFolders,
-      ...earlyPersistedFolders,
-      // User-allow-listed UNC prefixes. The worker uses `os.path.commonpath`
-      // for the root check, which on Windows correctly treats UNC strings
-      // as path-comparable. Each entry has already been validated by
-      // normalizeUncRoot above.
-      ...allowedUncRoots,
-      aveHome,
-    ]),
-  );
 
   // configSchema-declared values take precedence; fall back to legacy config blob,
   // then environment variables. `apiKey` has `format: "secret"` so the host
@@ -1685,12 +1717,10 @@ export default async function createPlugin(context: PluginRuntimeContext) {
   const corpCaPath = existsSync(corpCaPemPath) ? corpCaPemPath : null;
 
   const plugin = new LocalIndexerPlugin({
-    workspace,
     pluginDataDir: context.pluginDataDir,
-    indexStorageRoot: typeof config.indexStorageRoot === "string" ? config.indexStorageRoot : process.env.LOCAL_INDEXER_ROOT,
+    indexStorageRoot: (typeof config.indexStorageRoot === "string" ? config.indexStorageRoot : process.env.LOCAL_INDEXER_ROOT) || undefined,
     apiKey: embeddingApiKey,
     pythonExecutable,
-    allowedRoots,
     spawnWorker,
     embeddingModel,
     embeddingProvider,
@@ -1967,7 +1997,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
   }
 
   async function persistFolders(folders: string[]): Promise<void> {
-    await mkdir(workspace, { recursive: true });
+    await mkdir(workspaceSelection.path, { recursive: true });
     // 원자적 쓰기 — tmp 파일에 먼저 기록한 뒤 rename 으로 swap.
     // 직접 `writeFile(foldersConfigPath, …)` 로 덮어쓰면 mid-write 크래시
     // 시 파일이 truncate / partial write 상태로 남아 다음 부팅에 파싱
@@ -2472,7 +2502,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
     }
     const roots = Array.from(
       new Set([
-        workspace,
+        workspaceSelection.path,
         context.hostRoot,
         ...resolvedFolders,
         aveHome,
@@ -2802,6 +2832,12 @@ export default async function createPlugin(context: PluginRuntimeContext) {
   // vectors), read once and kept beside the old directory so a retry, or a
   // start after the user moved files, measures against the same list.
   const indexMigrationManifestPath = join(pluginDataDir, "index-migration-manifest.json");
+  const legacyManifestStageDir = join(pluginDataDir, LEGACY_MANIFEST_STAGE_DIR);
+
+  async function clearLegacyManifestStage(): Promise<void> {
+    if (!(await lstat(legacyManifestStageDir).catch(() => null))?.isDirectory()) return;
+    await Promise.allSettled(LEGACY_INDEX_PARTS.map((name) => rm(join(legacyManifestStageDir, name), { force: true })));
+  }
 
   async function loadLegacyManifest(legacyIndexDir: string): Promise<LegacyManifest> {
     try {
@@ -2830,17 +2866,13 @@ export default async function createPlugin(context: PluginRuntimeContext) {
     // folder missing from a later list was removed by the user.
     const folderSet = await loadPersistedFolderSet();
     const folders = folderSet.source === "saved" ? [...folderSet.folders] : null;
-    const copyDir = join(workspace, ".legacy-index-manifest");
-    await rm(copyDir, { recursive: true, force: true });
-    await mkdir(copyDir, { recursive: true });
+    // Staging is part of post-readiness migration so a filesystem error here
+    // is reported by migrateLegacyIndex and leaves the incumbent index intact.
+    await mkdir(legacyManifestStageDir, { recursive: true });
     try {
-      const copyPath = await copyLegacyIndex(legacyIndexDir, copyDir);
+      const copyPath = await copyLegacyIndex(legacyIndexDir, legacyManifestStageDir);
       const rows = await workerClient.legacyIndexManifest(copyPath);
-      const documents: LegacyManifestDocument[] = rows.map((row) => ({
-        path: row.path,
-        mtimeMs: row.mtimeMs,
-        hadVectors: row.hadVectors,
-      }));
+      const documents = rows.map(({ path, mtimeMs, hadVectors }) => ({ path, mtimeMs, hadVectors }));
       await writeFile(indexMigrationManifestPath, JSON.stringify({ version: 2, documents, folders }), "utf-8");
       console.error("info", "local_indexer.index_migration.manifest", {
         documents: documents.length,
@@ -2849,30 +2881,34 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       });
       return { documents, folders };
     } finally {
-      await rm(copyDir, { recursive: true, force: true }).catch(() => {});
+      await clearLegacyManifestStage();
     }
   }
 
   const LEGACY_INDEX_PARTS = ["fts5.sqlite", "fts5.sqlite-wal", "fts5.sqlite-shm"] as const;
   const LEGACY_COPY_TRIES = 3;
-  // Free space kept beyond the copy itself.
+  // Free space kept beyond the staging and worker copies.
   const LEGACY_COPY_HEADROOM = 64 * 1024 * 1024;
 
   /** Size and mtime of each part of the old index (absent parts included). */
-  async function legacyIndexShape(dir: string): Promise<{ key: string; bytes: number }> {
+  async function legacyIndexShape(dir: string) {
     const parts: string[] = [];
+    const sizes = new Map<(typeof LEGACY_INDEX_PARTS)[number], number>();
     let bytes = 0;
+    let transferBytes = 0;
     for (const name of LEGACY_INDEX_PARTS) {
       try {
         const st = await stat(join(dir, name));
         parts.push(`${name}:${st.size}:${st.mtimeMs}`);
+        sizes.set(name, st.size);
         bytes += st.size;
+        if (name !== "fts5.sqlite-shm") transferBytes += st.size;
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
         parts.push(`${name}:absent`);
       }
     }
-    return { key: parts.join("|"), bytes };
+    return { key: parts.join("|"), sizes, bytes, transferBytes };
   }
 
   /**
@@ -2937,7 +2973,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
   }
 
   /**
-   * Copy the old index (main file, -wal, -shm) into the worker's workspace as
+   * Copy the old index (main file, -wal, -shm) into the plugin's workspace as
    * one consistent set. A checkpoint between copying the main file and the
    * -wal would lose rows silently, so every part's size and mtime must be the
    * same before and after the copy; otherwise it is retried, and after
@@ -2947,22 +2983,37 @@ export default async function createPlugin(context: PluginRuntimeContext) {
   async function copyLegacyIndex(legacyIndexDir: string, copyDir: string): Promise<string> {
     const copyPath = join(copyDir, "fts5.sqlite");
     for (let attempt = 1; attempt <= LEGACY_COPY_TRIES; attempt += 1) {
+      for (const name of LEGACY_INDEX_PARTS) {
+        await rm(join(copyDir, name), { force: true });
+      }
       const before = await legacyIndexShape(legacyIndexDir);
       const space = await statfs(copyDir);
       const free = Number(space.bavail) * Number(space.bsize);
-      if (free < before.bytes + LEGACY_COPY_HEADROOM) {
+      const copyBytes = before.bytes + before.transferBytes;
+      assertLegacySnapshotSize(before.transferBytes);
+      if (free < copyBytes + LEGACY_COPY_HEADROOM) {
         throw new MigrationDeferred(
           "no-space",
-          `not enough free disk space to read the old index (${before.bytes} bytes to copy, ${free} free)`,
+          `not enough free disk space to read the old index (${copyBytes} bytes for both copies, ${free} free)`,
         );
       }
+      let complete = before.sizes.has("fts5.sqlite");
       try {
-        for (const name of LEGACY_INDEX_PARTS) {
-          await rm(join(copyDir, name), { force: true });
+        for (const [name, size] of before.sizes) {
+          const destination = join(copyDir, name);
+          if (size === 0) {
+            await writeFile(destination, "", { flag: "wx" });
+            continue;
+          }
+          // Each part can use only its share of the space approved above.
+          // The shape check below detects growth past this inclusive end.
+          const source = createReadStream(join(legacyIndexDir, name), { end: size - 1 });
           try {
-            await copyFile(join(legacyIndexDir, name), join(copyDir, name));
+            await pipeline(source, createWriteStream(destination, { flags: "wx" }));
+            if (source.bytesRead !== size) complete = false;
           } catch (err) {
-            if ((err as NodeJS.ErrnoException).code !== "ENOENT" || name === "fts5.sqlite") throw err;
+            if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+            complete = false;
           }
         }
       } catch (err) {
@@ -2972,7 +3023,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         throw err;
       }
       const after = await legacyIndexShape(legacyIndexDir);
-      if (after.key === before.key) return copyPath;
+      if (complete && after.key === before.key) return copyPath;
       console.error("warn", "local_indexer.index_migration.copy_torn", { attempt });
     }
     throw new MigrationDeferred(
@@ -3088,7 +3139,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       if (warmup) await warmup;
       await migrateLegacyIndex({
         location,
-        workspace,
+        workspace: workspaceSelection.path,
         loadManifest: () => loadLegacyManifest(location.legacyIndexDir!),
         discardManifest: () => rm(indexMigrationManifestPath, { force: true }),
         runFullScan: async (status) => {
@@ -3144,19 +3195,43 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       throw new Error("Local Indexer runtime is stopping or stopped");
     }
     if (started && plugin.isRunning) return;
+    await (startingPromise ?? withFoldersLock(() => startWithFoldersLockHeld()));
+  }
+
+  function applyWorkspaceSelection(selection: WorkspaceSelection): void {
+    if (selection.path !== workspaceSelection.path) {
+      foldersConfigPath = join(selection.path, "folders.json");
+      indexStateStores[0] = new IndexState(join(selection.path, "index-state.json"));
+    }
+    workspaceSelection = selection;
+  }
+
+  // Startup can switch workspaces. Keep it serialized with folder mutations
+  // so a restart cannot redirect a read, purge, or save already in progress.
+  async function startWithFoldersLockHeld(selectedWorkspace?: WorkspaceSelection): Promise<void> {
+    if (teardownPromise) {
+      throw new Error("Local Indexer runtime is stopping or stopped");
+    }
+    if (started && plugin.isRunning) return;
     if (started && !plugin.isRunning) {
       console.error("warn", "local_indexer.worker_restart_required", {
         reason: "started flag set but worker process is not running",
       });
       started = false;
     }
-    if (startingPromise) {
-      await startingPromise;
-      return;
-    }
     startingPromise = (async () => {
+      if (!indexMigrationPromise) await clearLegacyManifestStage();
+      const selection = selectedWorkspace ?? await chooseWorkspace();
+      applyWorkspaceSelection(selection);
+      const allowedRoots = await startupAllowedRoots();
+      if (savedWorkspace !== undefined && !selection.configured && !loggedIgnoredWorkspace) {
+        loggedIgnoredWorkspace = true;
+        console.error("info", "local_indexer.workspace.using_worker_default", {
+          reason: "the saved workspace is a legacy default or lies inside plugin data",
+        });
+      }
       await migrateLegacyWorkspace();
-      await mkdir(workspace, { recursive: true });
+      await mkdir(selection.path, { recursive: true });
       await hydrateEmbeddingBootConfig();
       // Prime image-embedding settings from sidecar BEFORE building the
       // auto-indexer / spawning the worker — so the saved toggle survives
@@ -3168,7 +3243,10 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       // 영속화된 폴더 로드
       const folders = await loadPersistedFolders();
       await rebuildIndexer(folders);
-      await plugin.start();
+      await plugin.start({
+        workspace: selection.configured ? selection.path : undefined,
+        allowedRoots,
+      });
       // Push the saved settings to the worker so a restart never reverts
       // the toggle. Failure is logged but does not abort startup —
       // captioning is opt-in and BM25/text indexing still works without it.
@@ -4381,11 +4459,14 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         if (!p.folder) throw new Error("folder 경로가 필요합니다.");
         const absPath = resolveFolderArgument(p.folder, userHome);
         return withFoldersLock(async () => {
-          let folders = await loadPersistedFolders();
-          const before = folders.length;
-          folders = folders.filter((f) => f !== absPath);
-          if (folders.length === before) return { folders, removed: false, message: "등록되지 않은 폴더입니다." };
-          await ensureStarted();
+          const selection = started && plugin.isRunning ? workspaceSelection : await chooseWorkspace();
+          applyWorkspaceSelection(selection);
+          const registered = await loadPersistedFolders();
+          if (!registered.includes(absPath)) {
+            return { folders: registered, removed: false, message: "등록되지 않은 폴더입니다." };
+          }
+          await startWithFoldersLockHeld(selection);
+          const folders = registered.filter((f) => f !== absPath);
           const purgeResult = await removeIndexedDocumentsForFolder(absPath);
           const removedStateEntries = await removeIndexedStateForFolder(absPath);
           await persistFolders(folders);

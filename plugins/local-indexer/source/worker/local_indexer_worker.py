@@ -18,8 +18,8 @@ Methods the plugin calls
     indexer_caption_image          caption one image
     documents_list / document_get / documents_delete
     document_structure / page_content
-    legacy_index_manifest          read a copy of a pre-0.8.0 index: which
-                                   documents it held, and which had vectors
+    legacy_snapshot_*              receive a SQLite snapshot in worker state
+    legacy_index_manifest          page the snapshot's indexed documents
     search_bm25 / search_vector / search_hybrid
     metrics
     worker_shutdown                drop the egress flag and close the stores
@@ -43,17 +43,21 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import functools
 import hashlib
 import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
+import stat
 import sys
+import tempfile
 import time
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional
 
 # Validate page expressions with a ReDoS-safe character class.
 # Allowed examples: "5", "5-7", "5,7,9", "5-7,10,12-14". Max length 200.
@@ -62,6 +66,29 @@ _PAGES_RE = re.compile(r"^[\d,\-\s]{1,200}$")
 # The host names the worker's private state directory here
 # (PluginWorkerSpec.stateDirectory).
 WORKER_STATE_DIR_ENV = "AVE_WORKER_STATE_DIR"
+LEGACY_SNAPSHOT_CHUNK_BYTES = 1024 * 1024
+# Keep the byte limit in sync with workerClient.ts. Allow one chunk for the
+# uneven split between the SQLite and WAL files.
+LEGACY_SNAPSHOT_MAX_BYTES = 512 * LEGACY_SNAPSHOT_CHUNK_BYTES
+LEGACY_SNAPSHOT_MAX_CHUNKS = 513
+LEGACY_SNAPSHOT_DIR_PREFIX = "legacy-manifest-"
+
+
+def reclaim_legacy_snapshots(state_dir: str) -> None:
+    if not state_dir:
+        return
+    try:
+        for path in Path(state_dir).glob(f"{LEGACY_SNAPSHOT_DIR_PREFIX}*"):
+            try:
+                info = path.lstat()
+                # Skip symlinks and Windows junctions, even with a matching name.
+                if (stat.S_ISDIR(info.st_mode) and not
+                        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                    shutil.rmtree(path)
+            except OSError as exc:
+                _warning("legacy_snapshot.reclaim_failed", error=str(exc))
+    except OSError as exc:
+        _warning("legacy_snapshot.reclaim_failed", error=str(exc))
 
 # Ensure the worker directory is importable whether launched from the
 # repository root or from inside the extraResources bundle.
@@ -389,8 +416,17 @@ class DocumentsListRequest(BaseModel):
     limit: int = Field(DOCUMENTS_PAGE_MAX, ge=1, le=DOCUMENTS_PAGE_MAX)
 
 
-class LegacyManifestRequest(BaseModel):
-    sqlite_path: str = Field(..., min_length=1, max_length=4096)
+class LegacySnapshotRequest(BaseModel):
+    snapshot_id: str = Field(..., min_length=1, max_length=64)
+
+
+class LegacySnapshotChunk(LegacySnapshotRequest):
+    part: Literal["database", "wal"]
+    offset: int = Field(..., ge=0)
+    data: str = Field(..., min_length=4, max_length=1_398_104)
+
+
+class LegacyManifestRequest(LegacySnapshotRequest):
     after: Optional[str] = Field(None, max_length=512)
     limit: int = Field(DOCUMENTS_PAGE_MAX, ge=1, le=DOCUMENTS_PAGE_MAX)
 
@@ -412,15 +448,6 @@ def _budgeted_page(rows: List[Dict[str, Any]], limit: int, frame_bytes_max: int,
         used += size
     more = len(page) < len(rows) or len(rows) == limit
     return {"rows": page, "next_after": page[-1][key] if more and page else None}
-
-
-def _is_within(child: str, parent: str) -> bool:
-    child_real = os.path.realpath(child)
-    parent_real = os.path.realpath(parent)
-    try:
-        return os.path.commonpath([child_real, parent_real]) == parent_real
-    except ValueError:
-        return False
 
 
 def read_legacy_manifest_page(sqlite_path: str, after: Optional[str], limit: int) -> List[Dict[str, Any]]:
@@ -520,6 +547,7 @@ class AppState:
         self.lock = asyncio.Lock()
         self.started_at = time.time()
         self.storage_closed = False
+        self.legacy_snapshot: Optional[tempfile.TemporaryDirectory] = None
         # The frame limit the host announced (serve() points this at the
         # peer once the hello is answered); answers that grow with the index
         # are paged to stay inside it.
@@ -531,6 +559,11 @@ class AppState:
             "search_vector": 0,
             "search_hybrid": 0,
         }
+
+    def close_legacy_snapshot(self) -> None:
+        if self.legacy_snapshot is not None:
+            self.legacy_snapshot.cleanup()
+            self.legacy_snapshot = None
 
     def close_storage(self) -> None:
         if self.storage_closed:
@@ -604,6 +637,9 @@ METHOD_NAMES = (
     "document_structure",
     "page_content",
     "legacy_index_manifest",
+    "legacy_snapshot_begin",
+    "legacy_snapshot_chunk",
+    "legacy_snapshot_discard",
     "search_bm25",
     "search_vector",
     "search_hybrid",
@@ -677,21 +713,88 @@ def build_handlers(state: AppState, *, egress_relay: Optional[Any] = None) -> Di
         cut = _budgeted_page(rows, req.limit, state.frame_bytes_max(), "doc_id")
         return {"documents": cut["rows"], "next_after": cut["next_after"]}
 
-    async def legacy_index_manifest(params: Any) -> Dict[str, Any]:
-        # Read-only over a copy the plugin placed in the workspace; the worker
-        # never reads the old index directory itself. Paged like documents_list.
-        req = _validated(LegacyManifestRequest, params)
-        workspace = str(state.runtime_info.get("workspace") or "")
-        if not workspace or not _is_within(req.sqlite_path, workspace):
-            raise RequestError(INVALID_PARAMS, "sqlite_path must be inside the worker workspace")
-        if not os.path.isfile(req.sqlite_path):
-            raise RequestError(NOT_FOUND, f"no index copy at {req.sqlite_path}")
-        try:
-            rows = await _blocking(read_legacy_manifest_page, req.sqlite_path, req.after, req.limit)
-        except (sqlite3.DatabaseError, ValueError) as exc:
-            raise RequestError(SERVER_ERROR, f"the old index could not be read: {exc}") from None
+    snapshot_id: Optional[str] = None
+    snapshot_reading = False
+    snapshot_bytes = 0
+    snapshot_chunks = 0
+
+    def discard_snapshot(request_id: Optional[str]) -> None:
+        nonlocal snapshot_id
+        if request_id == snapshot_id:
+            state.close_legacy_snapshot()
+            snapshot_id = None
+
+    def begin_snapshot(req: LegacySnapshotRequest) -> None:
+        nonlocal snapshot_id, snapshot_reading
+        nonlocal snapshot_bytes, snapshot_chunks
+        state_dir = state.runtime_info.get("state_dir")
+        if not state_dir:
+            raise RequestError(SERVER_ERROR, "legacy manifest recovery requires a worker state directory")
+        discard_snapshot(snapshot_id)
+        state.legacy_snapshot = tempfile.TemporaryDirectory(prefix=LEGACY_SNAPSHOT_DIR_PREFIX, dir=state_dir)
+        snapshot_id = req.snapshot_id
+        snapshot_reading = False
+        snapshot_bytes = 0
+        snapshot_chunks = 0
+
+    def snapshot_path(request_id: str, filename: str) -> Path:
+        if state.legacy_snapshot is None or request_id != snapshot_id:
+            raise RequestError(INVALID_PARAMS, "legacy snapshot is not active")
+        return Path(state.legacy_snapshot.name) / filename
+
+    def write_snapshot_chunk(req: LegacySnapshotChunk) -> None:
+        nonlocal snapshot_bytes, snapshot_chunks
+        filename = "fts5.sqlite" if req.part == "database" else "fts5.sqlite-wal"
+        target = snapshot_path(req.snapshot_id, filename)
+        if snapshot_reading:
+            raise RequestError(INVALID_PARAMS, "legacy snapshot is already being read")
+        data = base64.b64decode(req.data, validate=True)
+        if (len(data) > LEGACY_SNAPSHOT_CHUNK_BYTES or
+                snapshot_bytes + len(data) > LEGACY_SNAPSHOT_MAX_BYTES):
+            discard_snapshot(req.snapshot_id)
+            raise RequestError(INVALID_PARAMS, "legacy snapshot byte limit exceeded")
+        if snapshot_chunks >= LEGACY_SNAPSHOT_MAX_CHUNKS:
+            discard_snapshot(req.snapshot_id)
+            raise RequestError(INVALID_PARAMS, "legacy snapshot chunk limit exceeded")
+        with target.open("ab") as part:
+            if part.tell() != req.offset:
+                raise RequestError(INVALID_PARAMS, "legacy snapshot chunk offset does not match")
+            part.write(data)
+        snapshot_bytes += len(data)
+        snapshot_chunks += 1
+
+    def read_snapshot(req: LegacyManifestRequest) -> Dict[str, Any]:
+        nonlocal snapshot_reading
+        path = snapshot_path(req.snapshot_id, "fts5.sqlite")
+        if not snapshot_reading and req.after:
+            raise RequestError(INVALID_PARAMS, "legacy manifest paging must start at the first page")
+        if not path.is_file():
+            raise RequestError(INVALID_PARAMS, "legacy snapshot database is missing")
+        snapshot_reading = True
+        rows = read_legacy_manifest_page(str(path), req.after, req.limit)
         cut = _budgeted_page(rows, req.limit, state.frame_bytes_max(), "doc_id")
         return {"documents": cut["rows"], "next_after": cut["next_after"]}
+
+    async def legacy_snapshot_begin(params: Any) -> None:
+        await _exclusive(state, begin_snapshot, _validated(LegacySnapshotRequest, params))
+
+    async def legacy_snapshot_chunk(params: Any) -> None:
+        req = _validated(LegacySnapshotChunk, params)
+        try:
+            await _exclusive(state, write_snapshot_chunk, req)
+        except ValueError as exc:
+            raise RequestError(INVALID_PARAMS, str(exc)) from None
+
+    async def legacy_snapshot_discard(params: Any) -> None:
+        req = _validated(LegacySnapshotRequest, params)
+        await _exclusive(state, discard_snapshot, req.snapshot_id)
+
+    async def legacy_index_manifest(params: Any) -> Dict[str, Any]:
+        req = _validated(LegacyManifestRequest, params)
+        try:
+            return await _exclusive(state, read_snapshot, req)
+        except (OSError, sqlite3.DatabaseError, ValueError) as exc:
+            raise RequestError(SERVER_ERROR, f"the old index could not be read: {exc}") from None
 
     async def document_get(params: Any) -> Dict[str, Any]:
         req = _validated(DocIdRequest, params)
@@ -804,6 +907,7 @@ def build_handlers(state: AppState, *, egress_relay: Optional[Any] = None) -> Di
         state.search.set_embedding_egress(False)
         state.openai_api_key = ""
         async with state.lock:
+            await asyncio.to_thread(discard_snapshot, snapshot_id)
             await asyncio.to_thread(state.close_storage)
         return {"bye": True}
 
@@ -819,6 +923,9 @@ def build_handlers(state: AppState, *, egress_relay: Optional[Any] = None) -> Di
         "document_structure": document_structure,
         "page_content": page_content,
         "legacy_index_manifest": legacy_index_manifest,
+        "legacy_snapshot_begin": legacy_snapshot_begin,
+        "legacy_snapshot_chunk": legacy_snapshot_chunk,
+        "legacy_snapshot_discard": legacy_snapshot_discard,
         "search_bm25": _search("bm25", "search_bm25"),
         "search_vector": _search("vector", "search_vector"),
         "search_hybrid": _search("hybrid", "search_hybrid_internal"),
@@ -1021,7 +1128,9 @@ def build_state(args: argparse.Namespace, storage: Dict[str, str], egress_relay:
         embedding_api_version=args.embedding_api_version,
         egress_relay=egress_relay,
     )
-    return AppState(indexer=indexer, search=search, runtime_info=_build_runtime_info(args, storage))
+    return AppState(
+        indexer=indexer, search=search, runtime_info=_build_runtime_info(args, storage),
+    )
 
 
 async def serve(
@@ -1060,6 +1169,7 @@ async def serve(
 
     storage = resolve_storage(args, env)
     try:
+        await asyncio.to_thread(reclaim_legacy_snapshots, storage["state_dir"])
         state = await asyncio.to_thread(state_factory, args, storage, relay)
     except Exception as exc:
         holder["error"] = str(exc)
@@ -1083,6 +1193,12 @@ async def serve(
         await asyncio.wait_for(close_stores(), close_timeout_s)
     except Exception as exc:  # pragma: no cover - a wedged store
         _warning("shutdown.storage_close_timeout", error=str(exc))
+    finally:
+        # Explicit even if a wedged store exceeded the close deadline.
+        try:
+            state.close_legacy_snapshot()
+        except OSError as exc:
+            _warning("shutdown.legacy_snapshot_close_failed", error=str(exc))
     peer.flush()
     return 0
 

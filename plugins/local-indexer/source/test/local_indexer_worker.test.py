@@ -250,6 +250,7 @@ def test_index_defaults_to_the_worker_state_directory(tmp_path: Path) -> None:
     assert storage["index_root"] == str(tmp_path / "index")
     assert storage["sqlite"] == str(tmp_path / "index" / "fts5.sqlite")
     assert storage["lance"] == str(tmp_path / "index" / "vectors.lance")
+    assert storage["workspace"] == str(tmp_path / "index" / "workspace")
     assert storage["state_dir"] == str(tmp_path)
 
 
@@ -480,22 +481,37 @@ class _Vectors:
         pass
 
 
-def _manifest_handlers(workspace: Path) -> Dict[str, Any]:
-    state = w.AppState(indexer=FakeIndexer(), search=FakeSearch(), runtime_info={"workspace": str(workspace)})
+def _manifest_handlers(state_dir: Path) -> Dict[str, Any]:
+    state_dir.mkdir()
+    state = w.AppState(indexer=FakeIndexer(), search=FakeSearch(), runtime_info={"state_dir": str(state_dir)})
     return w.build_handlers(state)
 
 
-def _copy_index(src: Path, workspace: Path) -> Path:
-    """What the plugin does: copy fts5.sqlite and its -wal/-shm into the workspace."""
-    import shutil
+def _upload_index(handlers: Dict[str, Any], src: Path) -> Dict[str, str]:
+    import base64
 
-    dest_dir = workspace / ".legacy-index-manifest"
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    for suffix in ("", "-wal", "-shm"):
-        part = Path(f"{src}{suffix}")
-        if part.exists():
-            shutil.copyfile(part, dest_dir / f"fts5.sqlite{suffix}")
-    return dest_dir / "fts5.sqlite"
+    snapshot = {"snapshot_id": "legacy-test"}
+    _call(handlers, "legacy_snapshot_begin", snapshot)
+    for part, suffix in (("database", ""), ("wal", "-wal")):
+        path = Path(f"{src}{suffix}")
+        if path.exists():
+            with path.open("rb") as stream:
+                offset = 0
+                while chunk := stream.read(4096):
+                    _call(handlers, "legacy_snapshot_chunk", {
+                        **snapshot, "part": part, "offset": offset, "data": base64.b64encode(chunk).decode(),
+                    })
+                    offset += len(chunk)
+    return snapshot
+
+
+def _manifest_page(src: Path, state_dir: Path) -> Dict[str, Any]:
+    handlers = _manifest_handlers(state_dir)
+    snapshot = _upload_index(handlers, src)
+    try:
+        return _call(handlers, "legacy_index_manifest", snapshot)
+    finally:
+        _call(handlers, "legacy_snapshot_discard", snapshot)
 
 
 def test_legacy_manifest_reads_an_index_the_indexer_wrote(tmp_path: Path) -> None:
@@ -521,8 +537,7 @@ def test_legacy_manifest_reads_an_index_the_indexer_wrote(tmp_path: Path) -> Non
     old.close()
 
     workspace = tmp_path / "workspace"
-    copy = _copy_index(tmp_path / "old" / "fts5.sqlite", workspace)
-    page = _call(_manifest_handlers(workspace), "legacy_index_manifest", {"sqlite_path": str(copy)})
+    page = _manifest_page(tmp_path / "old" / "fts5.sqlite", workspace)
     rows = {Path(r["path"]).name: r for r in page["documents"]}
     # Only what the old index held as indexed; a failed file had nothing to lose.
     assert sorted(rows) == ["with-vectors.md", "without-vectors.md"]
@@ -555,7 +570,7 @@ def test_legacy_manifest_reads_an_old_schema_without_the_later_columns(tmp_path:
     conn.commit()
     conn.close()
     workspace = tmp_path / "workspace"
-    page = _call(_manifest_handlers(workspace), "legacy_index_manifest", {"sqlite_path": str(_copy_index(src, workspace))})
+    page = _manifest_page(src, workspace)
     assert page["documents"] == [
         {"doc_id": "d1", "path": "/legacy/a.md", "mtime_ms": 111, "content_state": None,
          "content_hash": None, "had_vectors": False},
@@ -586,7 +601,7 @@ def test_legacy_manifest_takes_vectors_from_embeddings_meta_without_content_stat
     conn.commit()
     conn.close()
     workspace = tmp_path / "workspace"
-    page = _call(_manifest_handlers(workspace), "legacy_index_manifest", {"sqlite_path": str(_copy_index(src, workspace))})
+    page = _manifest_page(src, workspace)
     assert {r["doc_id"]: r["had_vectors"] for r in page["documents"]} == {"d1": True, "d2": False}
 
 
@@ -609,57 +624,86 @@ def test_legacy_manifest_keeps_rows_the_wal_has_not_checkpointed(tmp_path: Path)
     )
     writer.commit()
     try:
-        workspace = tmp_path / "workspace"
-        copy = _copy_index(src, workspace)  # copied while the rows are only in the -wal
-        assert Path(f"{copy}-wal").stat().st_size > 0
-        # Control: an immutable open of the same copy cannot see them.
-        immutable = sqlite3.connect(f"file:{copy}?immutable=1", uri=True)
+        wal = Path(f"{src}-wal")
+        main_before = src.read_bytes()
+        wal_before = wal.read_bytes()
+        assert wal_before
+        # Control: an immutable open ignores the WAL and cannot see the rows.
+        immutable = sqlite3.connect(f"file:{src.as_posix()}?immutable=1", uri=True)
         try:
             assert immutable.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == 0
         finally:
             immutable.close()
-        page = _call(_manifest_handlers(workspace), "legacy_index_manifest", {"sqlite_path": str(copy)})
-        assert [r["doc_id"] for r in page["documents"]] == [f"d{i}" for i in range(5)]
+        state_dir = tmp_path / "worker-state"
+        handlers = _manifest_handlers(state_dir)
+        snapshot = _upload_index(handlers, src)
+        rows = []
+        params = {**snapshot, "limit": 2}
+        while True:
+            page = _call(handlers, "legacy_index_manifest", params)
+            rows.extend(r["doc_id"] for r in page["documents"])
+            if page["next_after"] is None:
+                break
+            params["after"] = page["next_after"]
+        _call(handlers, "legacy_snapshot_discard", snapshot)
+        assert rows == [f"d{i}" for i in range(5)]
+        assert src.read_bytes() == main_before
+        assert wal.read_bytes() == wal_before
+        assert list(state_dir.iterdir()) == []
     finally:
         writer.close()
 
 
-def test_legacy_manifest_pages_and_refuses_paths_outside_the_workspace(tmp_path: Path) -> None:
-    rows = [(f"doc-{i:04d}", f"/docs/{i:04d}.md", f"{i:04d}.md") for i in range(25)]
-    indexer = _bulk_indexer(tmp_path / "old", rows)
-    indexer.close()
-    workspace = tmp_path / "workspace"
-    copy = _copy_index(Path(indexer.sqlite_path), workspace)
-    handlers = _manifest_handlers(workspace)
-    seen: List[str] = []
-    after = None
-    while True:
-        params: Dict[str, Any] = {"sqlite_path": str(copy), "limit": 10}
-        if after is not None:
-            params["after"] = after
-        page = _call(handlers, "legacy_index_manifest", params)
-        seen.extend(r["doc_id"] for r in page["documents"])
-        if page["next_after"] is None:
-            break
-        after = page["next_after"]
-    assert seen == [r[0] for r in rows]
+def test_legacy_snapshot_rejects_inactive_ids_invalid_parts_and_out_of_order_chunks(tmp_path: Path) -> None:
+    handlers = _manifest_handlers(tmp_path / "state")
+    snapshot = {"snapshot_id": "active"}
+    _call(handlers, "legacy_snapshot_begin", snapshot)
+    chunk = {**snapshot, "part": "database", "offset": 0, "data": "YWJj"}
+    for params in (
+        {**chunk, "snapshot_id": "other"},
+        {**chunk, "part": "../some-file"},
+        {**chunk, "offset": 3},
+        {**chunk, "data": "!!!!"},
+    ):
+        with pytest.raises(sc.RequestError) as refused:
+            _call(handlers, "legacy_snapshot_chunk", params)
+        assert refused.value.code == sc.INVALID_PARAMS
+    _call(handlers, "legacy_snapshot_chunk", chunk)
+    with pytest.raises(sc.RequestError) as replay:
+        _call(handlers, "legacy_snapshot_chunk", chunk)
+    assert replay.value.code == sc.INVALID_PARAMS
+    _call(handlers, "legacy_snapshot_discard", snapshot)
+    with pytest.raises(sc.RequestError) as expired:
+        _call(handlers, "legacy_index_manifest", snapshot)
+    assert expired.value.code == sc.INVALID_PARAMS
+    assert list((tmp_path / "state").iterdir()) == []
 
-    with pytest.raises(sc.RequestError) as outside:
-        _call(handlers, "legacy_index_manifest", {"sqlite_path": indexer.sqlite_path})
-    assert outside.value.code == sc.INVALID_PARAMS
-    with pytest.raises(sc.RequestError) as escaped:
-        _call(handlers, "legacy_index_manifest", {"sqlite_path": str(workspace / ".." / "old" / "fts5.sqlite")})
-    assert escaped.value.code == sc.INVALID_PARAMS
-    with pytest.raises(sc.RequestError) as missing:
-        _call(handlers, "legacy_index_manifest", {"sqlite_path": str(workspace / "nope.sqlite")})
-    assert missing.value.code == sc.NOT_FOUND
-    (workspace / "garbage.sqlite").write_bytes(b"\x00" * 4096)
-    with pytest.raises(sc.RequestError) as garbage:
-        _call(handlers, "legacy_index_manifest", {"sqlite_path": str(workspace / "garbage.sqlite")})
-    assert garbage.value.code == sc.SERVER_ERROR
-    no_workspace = w.build_handlers(w.AppState(indexer=FakeIndexer(), search=FakeSearch(), runtime_info={}))
-    with pytest.raises(sc.RequestError):
-        _call(no_workspace, "legacy_index_manifest", {"sqlite_path": str(copy)})
+
+@pytest.mark.parametrize("limit", ["byte", "chunk"])
+def test_legacy_snapshot_limits_apply_across_database_and_wal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str
+) -> None:
+    if limit == "byte":
+        monkeypatch.setattr(w, "LEGACY_SNAPSHOT_MAX_BYTES", 6)
+    else:
+        monkeypatch.setattr(w, "LEGACY_SNAPSHOT_MAX_CHUNKS", 2)
+    state_dir = tmp_path / "state"
+    handlers = _manifest_handlers(state_dir)
+    snapshot = {"snapshot_id": "bounded"}
+    _call(handlers, "legacy_snapshot_begin", snapshot)
+    chunk = {**snapshot, "data": "YWJj"}
+    _call(handlers, "legacy_snapshot_chunk", {**chunk, "part": "database", "offset": 0})
+    _call(handlers, "legacy_snapshot_chunk", {**chunk, "part": "wal", "offset": 0})
+    with pytest.raises(sc.RequestError, match=f"{limit} limit exceeded") as refused:
+        _call(handlers, "legacy_snapshot_chunk", {**chunk, "part": "wal", "offset": 3})
+    assert refused.value.code == sc.INVALID_PARAMS
+    assert list(state_dir.iterdir()) == []
+    with pytest.raises(sc.RequestError, match="snapshot is not active"):
+        _call(handlers, "legacy_index_manifest", snapshot)
+
+    _call(handlers, "legacy_snapshot_begin", snapshot)
+    _call(handlers, "legacy_snapshot_chunk", {**chunk, "part": "database", "offset": 0})
+    _call(handlers, "legacy_snapshot_discard", snapshot)
 
 
 def test_an_unparseable_file_is_a_failed_result_not_a_fault(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -800,6 +844,6 @@ def test_legacy_manifest_refuses_a_copy_that_fails_its_integrity_check(tmp_path:
     reader.close()
     workspace = tmp_path / "workspace"
     with pytest.raises(sc.RequestError) as excinfo:
-        _call(_manifest_handlers(workspace), "legacy_index_manifest", {"sqlite_path": str(_copy_index(src, workspace))})
+        _manifest_page(src, workspace)
     assert excinfo.value.code == sc.SERVER_ERROR
     assert "integrity check" in excinfo.value.message

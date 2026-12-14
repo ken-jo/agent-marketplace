@@ -8,9 +8,11 @@ writes to stdout must be a JSON-RPC frame; its logs must be on stderr.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import queue
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -28,7 +30,7 @@ import kiwipiepy  # noqa: E402,F401  -- in the shipped lock; the worker tokenize
 class WorkerProcess:
     def __init__(self, tmp_path: Path) -> None:
         self.state_dir = tmp_path / "state"
-        self.state_dir.mkdir()
+        self.state_dir.mkdir(exist_ok=True)
         env = {
             key: value
             for key, value in os.environ.items()
@@ -101,6 +103,21 @@ class WorkerProcess:
         assert "result" in frame, frame
         return frame["result"]
 
+    def hello(self) -> Dict[str, Any]:
+        self.send({"id": 0, "method": "$/ai.agent-connector.ave/hello",
+                   "params": {"protocol": "ave-worker-stdio-control", "versions": ["1"], "frameBytesMax": 16777216}})
+        return self.recv()
+
+    def interruptible_upload(self) -> Path:
+        snapshot = {"snapshot_id": "partial"}
+        self.call("legacy_snapshot_begin", snapshot)
+        self.call("legacy_snapshot_chunk", {
+            **snapshot, "part": "database", "offset": 0, "data": "YWJj",
+        })
+        [stage] = self.state_dir.glob("legacy-manifest-*")
+        assert (stage / "fts5.sqlite").read_bytes() == b"abc"
+        return stage
+
 
 def embedding_answer(params: Dict[str, Any]) -> Dict[str, Any]:
     body = json.loads(params["body"])
@@ -119,15 +136,22 @@ def embedding_answer(params: Dict[str, Any]) -> Dict[str, Any]:
 
 
 @pytest.fixture
-def worker(tmp_path: Path) -> Any:
-    process = WorkerProcess(tmp_path)
-    yield process
-    if process.proc.poll() is None:
-        process.proc.kill()
-        process.proc.wait(10)
+def start_worker(tmp_path: Path) -> Any:
+    processes = []
+
+    def start() -> WorkerProcess:
+        process = WorkerProcess(tmp_path)
+        processes.append(process)
+        return process
+
+    yield start
+    for process in processes:
+        if process.proc.poll() is None:
+            process.proc.kill()
+            process.proc.wait(10)
 
 
-def test_the_real_worker_speaks_stdio_control_v1(worker: WorkerProcess, tmp_path: Path) -> None:
+def test_the_real_worker_speaks_stdio_control_v1(start_worker: Any, tmp_path: Path) -> None:
     docs = tmp_path / "docs"
     docs.mkdir()
     first = docs / "budget.md"
@@ -136,15 +160,55 @@ def test_the_real_worker_speaks_stdio_control_v1(worker: WorkerProcess, tmp_path
     second.write_text("# 출장 규정\n\n출장비는 영수증으로 정산한다.\n", encoding="utf-8")
 
     # The hello is answered first, before anything else is written.
-    worker.send({"id": 0, "method": "$/ai.agent-connector.ave/hello",
-                 "params": {"protocol": "ave-worker-stdio-control", "versions": ["1"], "frameBytesMax": 16777216}})
-    assert worker.recv() == {"jsonrpc": "2.0", "id": 0,
+    worker = start_worker()
+    assert worker.hello() == {"jsonrpc": "2.0", "id": 0,
                              "result": {"protocol": "ave-worker-stdio-control", "version": "1"}}
 
     assert worker.call("worker_health")["status"] == "ok"
     info = worker.call("runtime_info")
     assert info["index_root"] == str(worker.state_dir / "index")
     assert info["document_count"] == 0
+
+    old = tmp_path / "plugin-data" / "fts5.sqlite"
+    old.parent.mkdir()
+    snapshot = {"snapshot_id": "stdio-test"}
+    writer = sqlite3.connect(old)
+    try:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("CREATE TABLE documents(doc_id TEXT PRIMARY KEY, path TEXT, mtime_ms INT, status TEXT)")
+        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        writer.execute("INSERT INTO documents VALUES('legacy-doc', ?, 1, 'indexed')", (str(first),))
+        writer.commit()
+        wal = old.with_name("fts5.sqlite-wal")
+        original = (old.read_bytes(), wal.read_bytes())
+        abandoned = worker.interruptible_upload()
+        worker.proc.kill()
+        worker.proc.wait(10)
+        assert abandoned.is_dir()
+
+        unrelated = worker.state_dir / "other-state"
+        unrelated.mkdir()
+        (unrelated / "legacy-manifest-nested").mkdir()
+        worker = start_worker()
+        worker.hello()
+        assert worker.call("worker_health")["status"] == "ok"
+        assert not abandoned.exists()
+        assert (unrelated / "legacy-manifest-nested").is_dir()
+        assert (old.read_bytes(), wal.read_bytes()) == original
+
+        worker.call("legacy_snapshot_begin", snapshot)
+        for part, path in (("database", old), ("wal", wal)):
+            worker.call("legacy_snapshot_chunk", {
+                **snapshot, "part": part, "offset": 0, "data": base64.b64encode(path.read_bytes()).decode(),
+            })
+    finally:
+        writer.close()
+    legacy = worker.call("legacy_index_manifest", snapshot)
+    assert [doc["doc_id"] for doc in legacy["documents"]] == ["legacy-doc"]
+    assert legacy["next_after"] is None
+    worker.call("legacy_snapshot_discard", snapshot)
+    assert not list(worker.state_dir.glob("legacy-manifest-*"))
 
     worker.call("runtime_allowed_roots", {"roots": [str(docs)]})
     assert worker.call("indexer_set_embedding_egress", {"enabled": True}) == {"embeddingEgress": True}
@@ -164,6 +228,7 @@ def test_the_real_worker_speaks_stdio_control_v1(worker: WorkerProcess, tmp_path
     docs_listed = worker.call("documents_list")
     assert docs_listed["next_after"] is None
     assert [Path(d["path"]).name for d in docs_listed["documents"]] == ["budget.md"]
+    assert [doc["path"] for doc in docs_listed["documents"]] == [doc["path"] for doc in legacy["documents"]]
     hits = worker.call("search_bm25", {"query": "예산", "topK": 5})
     assert hits and hits[0]["doc_name"] == "budget.md"
 
@@ -182,9 +247,11 @@ def test_the_real_worker_speaks_stdio_control_v1(worker: WorkerProcess, tmp_path
     assert bad["error"]["code"] == -32602
 
     # stdin EOF ends the worker.
+    stage = worker.interruptible_upload()
     assert worker.proc.stdin is not None
     worker.proc.stdin.close()
     assert worker.proc.wait(30) == 0
+    assert not stage.exists()
     assert worker.frames.get(timeout=5) is None  # nothing after the last answer
 
     assert worker.non_frames == [], worker.non_frames
@@ -193,11 +260,12 @@ def test_the_real_worker_speaks_stdio_control_v1(worker: WorkerProcess, tmp_path
     assert '"reason": "stdin-eof"' in log
 
 
-def test_shutdown_notification_ends_the_worker(worker: WorkerProcess) -> None:
-    worker.send({"id": 0, "method": "$/ai.agent-connector.ave/hello",
-                 "params": {"protocol": "ave-worker-stdio-control", "versions": ["1"], "frameBytesMax": 16777216}})
-    worker.recv()
+def test_shutdown_notification_ends_the_worker(start_worker: Any) -> None:
+    worker = start_worker()
+    worker.hello()
+    stage = worker.interruptible_upload()
     assert worker.call("worker_shutdown") == {"bye": True}
+    assert not stage.exists()
     worker.send({"method": "$/ai.agent-connector.ave/shutdown"})
     assert worker.proc.wait(30) == 0
     assert worker.non_frames == []

@@ -16,8 +16,22 @@
  */
 
 import type { StdioControlPluginWorker } from "@ave/plugin-contract";
+import { randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { stat } from "node:fs/promises";
 import type { SearchHit, DocumentRow } from "./types.js";
 import type { WorkerSearchClient, KnowledgeWorkerClient } from "./host-contracts.js";
+
+const LEGACY_SNAPSHOT_CHUNK_BYTES = 1024 * 1024;
+// Keep in sync with the worker's cumulative limit. A split across SQLite and
+// WAL can use one more chunk than an evenly divided upload of the same size.
+export const LEGACY_SNAPSHOT_MAX_BYTES = 512 * LEGACY_SNAPSHOT_CHUNK_BYTES;
+
+export function assertLegacySnapshotSize(bytes: number): void {
+  if (bytes > LEGACY_SNAPSHOT_MAX_BYTES) {
+    throw new Error(`legacy snapshot exceeds the ${LEGACY_SNAPSHOT_MAX_BYTES}-byte transfer limit`);
+  }
+}
 
 /** The worker methods this client calls (worker stdio control v1 request names). */
 export const WORKER_METHODS = {
@@ -32,6 +46,9 @@ export const WORKER_METHODS = {
   structure: "document_structure",
   pageContent: "page_content",
   legacyIndexManifest: "legacy_index_manifest",
+  legacySnapshotBegin: "legacy_snapshot_begin",
+  legacySnapshotChunk: "legacy_snapshot_chunk",
+  legacySnapshotDiscard: "legacy_snapshot_discard",
   searchBm25: "search_bm25",
   searchVector: "search_vector",
   searchHybrid: "search_hybrid",
@@ -360,19 +377,49 @@ export class WorkerClient implements WorkerSearchClient, KnowledgeWorkerClient {
     return rows.map((row) => this.toDocumentListing(row));
   }
 
-  /**
-   * The documents a copy of a pre-0.8.0 index held as indexed. `sqlitePath`
-   * must be inside the worker's workspace. Paged like listDocuments.
-   */
+  /** Stream the plugin-owned SQLite snapshot over stdio, then page its manifest. */
   async legacyIndexManifest(sqlitePath: string): Promise<LegacyIndexDocument[]> {
+    const database = await stat(sqlitePath);
+    const wal = await stat(sqlitePath + "-wal").catch((err: NodeJS.ErrnoException) => {
+      if (err.code !== "ENOENT") throw err;
+      return null;
+    });
+    assertLegacySnapshotSize(database.size + (wal?.size ?? 0));
+    const snapshot_id = randomUUID();
+    try {
+      await this.call(WORKER_METHODS.legacySnapshotBegin, { snapshot_id });
+      for (const part of ["database", "wal"] as const) {
+        const path = part === "database" ? sqlitePath : sqlitePath + "-wal";
+        let offset = 0;
+        try {
+          // One 1 MiB binary chunk at a time leaves room for base64 and JSON framing.
+          for await (const bytes of createReadStream(path, { highWaterMark: LEGACY_SNAPSHOT_CHUNK_BYTES })) {
+            const chunk = bytes as Buffer;
+            await this.call(WORKER_METHODS.legacySnapshotChunk, {
+              snapshot_id, part, offset, data: chunk.toString("base64"),
+            });
+            offset += chunk.length;
+          }
+        } catch (err) {
+          if (part !== "wal" || offset !== 0 || (err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        }
+      }
+      return await this.readLegacyManifest(snapshot_id);
+    } finally {
+      // Also clean up a partial upload or a failed page. A dead worker owns its state.
+      await this.call(WORKER_METHODS.legacySnapshotDiscard, { snapshot_id }).catch(() => {});
+    }
+  }
+
+  private async readLegacyManifest(snapshot_id: string): Promise<LegacyIndexDocument[]> {
     const rows: RawLegacyIndexRow[] = [];
     let after: string | null = null;
     for (;;) {
       const page: { documents: RawLegacyIndexRow[]; next_after: string | null } = await this.call(
         WORKER_METHODS.legacyIndexManifest,
         after === null
-          ? { sqlite_path: sqlitePath, limit: DOCUMENTS_PAGE_SIZE }
-          : { sqlite_path: sqlitePath, after, limit: DOCUMENTS_PAGE_SIZE },
+          ? { snapshot_id, limit: DOCUMENTS_PAGE_SIZE }
+          : { snapshot_id, after, limit: DOCUMENTS_PAGE_SIZE },
       );
       rows.push(...page.documents);
       if (page.next_after === null) break;

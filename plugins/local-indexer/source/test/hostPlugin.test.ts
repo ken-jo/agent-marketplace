@@ -1,6 +1,7 @@
 import { ChangeStream } from "../src/changeStream.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { appendFileSync, existsSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import type { EgressChannel } from "../src/egressBroker.js";
@@ -8,7 +9,7 @@ import type { EgressChannel } from "../src/egressBroker.js";
 const removeDocumentMock = vi.fn(async (_docId) => {});
 const indexDocumentMock = vi.fn(async (filePath) => `doc:${filePath}`);
 const invalidateImageEntriesMock = vi.fn(() => 0);
-const localIndexerStartMock = vi.fn(async () => {});
+const localIndexerStartMock = vi.fn(async (_locations: { workspace?: string; allowedRoots?: string[] }) => {});
 const localIndexerStopMock = vi.fn(async () => {});
 const folderAutoIndexerEnsureWatchingMock = vi.fn(async () => {});
 const folderAutoIndexerStopMock = vi.fn(async () => {});
@@ -27,7 +28,7 @@ let mockScanTotalIndexed = 5;
 let mockUnreadableFolders: string[] = [];
 // Files the mocked walk saw per folder; null = 2 in every scanned folder.
 let mockWalkedByFolder: Record<string, number> | null = null;
-// What the mocked worker reads from the copy of a pre-0.8.0 index.
+// What the manifest reader finds in the copy of a pre-0.8.0 index.
 let mockLegacyManifest: Array<{
   docId: string; path: string; mtimeMs: number; contentState: string | null; contentHash: string | null; hadVectors: boolean;
 }> = [];
@@ -102,18 +103,42 @@ const getStructureMock = vi.fn(async (_docId) => ({
 const pickFoldersMock = vi.fn(async () => ({ canceled: false, folders: [] as string[] }));
 
 // Hooks into the copy of a pre-0.8.0 index (torn copies, a full disk).
-let copyFileHook: ((src: string, dst: string) => void | Promise<void>) | null = null;
+let readStreamHook: ((src: string) => void) | null = null;
+vi.mock("node:fs", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...real,
+    createReadStream: (src: string, options: { end: number }) => {
+      const stream = real.createReadStream(src, options);
+      stream.once("open", () => {
+        try {
+          readStreamHook?.(src);
+        } catch (err) {
+          stream.destroy(err as Error);
+        }
+      });
+      return stream;
+    },
+  };
+});
 let statfsOverride: ((path: string) => { bavail: number; bsize: number }) | null = null;
+let statSizeOverride: ((path: string, size: number) => number) | null = null;
+let mkdirHook: ((path: string) => Promise<void>) | null = null;
 let lstatHook: ((path: string, real: any) => any) | null = null;
 vi.mock("node:fs/promises", async (importOriginal) => {
   const real = await importOriginal<typeof import("node:fs/promises")>();
   return {
     ...real,
-    copyFile: async (src: string, dst: string, mode?: number) => {
-      if (copyFileHook) await copyFileHook(src, dst);
-      return real.copyFile(src, dst, mode);
+    mkdir: async (path: string, options?: Parameters<typeof real.mkdir>[1]) => {
+      if (mkdirHook) await mkdirHook(path);
+      return real.mkdir(path, options);
     },
     statfs: async (path: string, opts?: any) => (statfsOverride ? statfsOverride(path) : real.statfs(path, opts)),
+    stat: async (path: string) => {
+      const st = await real.stat(path);
+      if (statSizeOverride) st.size = statSizeOverride(path, st.size);
+      return st;
+    },
     lstat: async (path: string, opts?: any) => {
       const st = await real.lstat(path, opts);
       return lstatHook ? lstatHook(path, st) : st;
@@ -259,7 +284,7 @@ vi.mock("../src/folderIndexer.js", () => {
   return { FolderAutoIndexer };
 });
 
-vi.mock("../src/localIndexerPlugin.js", () => {
+vi.mock("../src/localIndexerPlugin.js", async (importOriginal) => {
   class LocalIndexerPlugin {
     opts;
     started = false;
@@ -270,6 +295,7 @@ vi.mock("../src/localIndexerPlugin.js", () => {
     get isRunning() { return this.started; }
     getWorkerClient() {
       return {
+        legacyIndexManifest: legacyIndexManifestMock,
         searchBm25: searchBm25Mock,
         searchVector: searchVectorMock,
         searchHybrid: searchHybridMock,
@@ -283,7 +309,6 @@ vi.mock("../src/localIndexerPlugin.js", () => {
         reconcile: reconcileMock,
         reindex: reindexMock,
         indexDocument: (filePath: string) => indexDocumentMock(filePath),
-        legacyIndexManifest: legacyIndexManifestMock,
         captionImage: async () => ({
           filePath: "",
           caption: "",
@@ -294,9 +319,9 @@ vi.mock("../src/localIndexerPlugin.js", () => {
         }),
       };
     }
-    async start() {
+    async start(locations: { workspace?: string; allowedRoots?: string[] }) {
       try {
-        await localIndexerStartMock();
+        await localIndexerStartMock(locations);
         this.started = true;
       } catch (err) {
         // Match the production core plugin contract: partial startup is
@@ -321,7 +346,10 @@ vi.mock("../src/localIndexerPlugin.js", () => {
     async getDocumentStructure() { return { sections: [] }; }
     async getPageContent() { return []; }
   }
-  return { LocalIndexerPlugin };
+  return {
+    ...await importOriginal<typeof import("../src/localIndexerPlugin.js")>(),
+    LocalIndexerPlugin,
+  };
 });
 
 import createPlugin, { MAX_PREVIEW_ENTRIES } from "../src/hostPlugin.js";
@@ -425,9 +453,11 @@ describe("hostPlugin createPlugin", () => {
     mockWalkedByFolder = null;
     mockLegacyManifest = [];
     legacyIndexManifestMock.mockClear();
-    copyFileHook = null;
+    readStreamHook = null;
     statfsOverride = null;
+    statSizeOverride = null;
     lstatHook = null;
+    mkdirHook = null;
     prePopulateCacheMock.mockClear();
     prePopulateCacheFromStateMock.mockClear();
     reconcileMock.mockClear();
@@ -509,6 +539,64 @@ describe("hostPlugin createPlugin", () => {
     await Promise.all([plugin.onPublished?.(), plugin.onPublished?.()]);
 
     expect(localIndexerStartMock).toHaveBeenCalledTimes(1);
+    await plugin.stop();
+  });
+
+  it.each([
+    { workspace: "", indexStorageRoot: "" },
+    { workspace: "", indexStorageRoot: "chosen-index" },
+    { workspace: "chosen-workspace", indexStorageRoot: "" },
+  ])("uses only configured locations for the worker at publication (%j)", async (locations) => {
+    const config = {
+      workspace: locations.workspace ? join(hostRoot, locations.workspace) : "",
+      indexStorageRoot: locations.indexStorageRoot ? join(hostRoot, locations.indexStorageRoot) : "",
+    };
+    const { ctx } = makeContext(hostRoot, config);
+    const plugin = await createPlugin(ctx);
+    await plugin.onPublished?.();
+    expect(localIndexerStartMock.mock.lastCall?.[0].workspace).toBe(config.workspace || undefined);
+    expect(localIndexerPluginInstances.at(-1)?.opts?.indexStorageRoot).toBe(config.indexStorageRoot || undefined);
+    await plugin.stop();
+  });
+
+  it.each([
+    ["the historical host default", [".local-indexer-workspace"]],
+    ["the prior plugin-data default", ["plugin-data", ".local-indexer-workspace"]],
+    ["plugin data itself", ["plugin-data"]],
+    ["a plugin-data descendant", ["plugin-data", "..scratch", "workspace"]],
+  ])("uses the worker default for a saved absolute workspace at %s", async (_label, segments) => {
+    const { ctx } = makeContext(hostRoot, { workspace: join(hostRoot, ...segments) });
+    const plugin = await createPlugin(ctx);
+    await plugin.onPublished?.();
+    await plugin.onPublished?.();
+    expect(localIndexerStartMock.mock.lastCall?.[0].workspace).toBeUndefined();
+    expect(localIndexerStartMock).toHaveBeenCalledTimes(1);
+    expect(ctx.stderr).toHaveBeenCalledWith("info", "local_indexer.workspace.using_worker_default", {
+      reason: "the saved workspace is a legacy default or lies inside plugin data",
+    });
+    expect(ctx.stderr.mock.calls.filter(([, event]) => event === "local_indexer.workspace.using_worker_default"))
+      .toHaveLength(1);
+    await plugin.stop();
+  });
+
+  it.each([
+    ["outside-to-inside", ["workspace-alias"], ["actual-data", "saved"]],
+    ["inside-to-outside", ["actual-data", "workspace-alias"], ["outside", "saved"]],
+  ])("uses the worker default with an %s directory alias", async (_label, aliasSegments, targetSegments) => {
+    const pluginDataDir = join(hostRoot, "plugin-data");
+    const actualDataDir = join(hostRoot, "actual-data");
+    const alias = join(hostRoot, ...aliasSegments);
+    const target = join(hostRoot, ...targetSegments);
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    await mkdir(actualDataDir, { recursive: true });
+    await mkdir(target, { recursive: true });
+    await symlink(actualDataDir, pluginDataDir, linkType);
+    await symlink(target, alias, linkType);
+    const saved = _label === "inside-to-outside" ? join(pluginDataDir, "workspace-alias") : alias;
+    const { ctx } = makeContext(hostRoot, { workspace: saved });
+    const plugin = await createPlugin(ctx);
+    await plugin.onPublished?.();
+    expect(localIndexerStartMock.mock.lastCall?.[0].workspace).toBeUndefined();
     await plugin.stop();
   });
 
@@ -972,7 +1060,7 @@ describe("hostPlugin createPlugin", () => {
 
     const ledgerPath = () => join(hostRoot, "index-migration-attempts.json");
     const manifestPath = () => join(hostRoot, "index-migration-manifest.json");
-    const manifestCopyDir = () => join(hostRoot, ".local-indexer-workspace", ".legacy-index-manifest");
+    const manifestCopyDir = () => join(hostRoot, ".legacy-index-manifest");
 
     async function settledMigration(plugin: any) {
       let status: any;
@@ -994,7 +1082,7 @@ describe("hostPlugin createPlugin", () => {
       await writeFile(join(legacy, "fts5.sqlite-wal"), "un-checkpointed rows");
       await oldIndexHolds(await savedFolders());
       await writeFile(ledgerPath(), JSON.stringify({ attempts: 2, lastReason: "earlier" }));
-      // The worker reads a copy in its workspace, WAL included.
+      // The worker reads a staged copy, WAL included.
       legacyIndexManifestMock.mockImplementationOnce(async (sqlitePath: string) => {
         expect(sqlitePath).toBe(join(manifestCopyDir(), "fts5.sqlite"));
         expect(await readFile(sqlitePath, "utf-8")).toBe("pre-0.8.0 index");
@@ -1019,7 +1107,8 @@ describe("hostPlugin createPlugin", () => {
       await expect(stat(legacy)).rejects.toMatchObject({ code: "ENOENT" });
       await expect(stat(ledgerPath())).rejects.toMatchObject({ code: "ENOENT" });
       await expect(stat(manifestPath())).rejects.toMatchObject({ code: "ENOENT" });
-      await expect(stat(manifestCopyDir())).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(stat(join(manifestCopyDir(), "fts5.sqlite-wal"))).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(stat(join(manifestCopyDir(), "fts5.sqlite"))).rejects.toMatchObject({ code: "ENOENT" });
       const notices = migrationNotices(events);
       expect(notices).toHaveLength(2);
       expect(notices[0]).toMatch(/전체 재인덱싱/);
@@ -1053,7 +1142,7 @@ describe("hostPlugin createPlugin", () => {
       const saved = JSON.parse(await readFile(manifestPath(), "utf-8"));
       expect(saved).toMatchObject({ version: 2, folders: [docs] });
       expect(saved.documents.map((d: any) => d.path)).toEqual(mockLegacyManifest.map((d) => d.path));
-      await expect(stat(manifestCopyDir())).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(stat(join(manifestCopyDir(), "fts5.sqlite"))).rejects.toMatchObject({ code: "ENOENT" });
       await plugin.stop();
 
       // The next start measures against the saved manifest, without reading the old index again.
@@ -1172,11 +1261,11 @@ describe("hostPlugin createPlugin", () => {
       await writeFile(join(legacy, "fts5.sqlite-wal"), "wal v1");
       await oldIndexHolds(await savedFolders());
       let torn = 0;
-      copyFileHook = async (src) => {
+      readStreamHook = (src) => {
         // A checkpoint lands after the main file was copied, once.
         if (src.endsWith("fts5.sqlite-wal") && torn === 0) {
           torn += 1;
-          await writeFile(join(legacy, "fts5.sqlite-wal"), "wal v2, longer");
+          writeFileSync(join(legacy, "fts5.sqlite-wal"), "wal v2, longer");
         }
       };
       legacyIndexManifestMock.mockImplementationOnce(async (sqlitePath: string) => {
@@ -1192,13 +1281,50 @@ describe("hostPlugin createPlugin", () => {
       await plugin.stop();
     });
 
+    it("caps staging writes when the WAL grows past the disk budget during copy", async () => {
+      const legacy = await legacyIndexFixture();
+      const database = join(legacy, "fts5.sqlite");
+      const wal = `${database}-wal`;
+      const stagedWal = join(manifestCopyDir(), "fts5.sqlite-wal");
+      const oldDatabase = await readFile(database, "utf-8");
+      const oldWal = "committed WAL";
+      await writeFile(wal, oldWal);
+      await oldIndexHolds(await savedFolders());
+      const stagingBudget = Buffer.byteLength(oldDatabase) + Buffer.byteLength(oldWal);
+      statfsOverride = () => ({ bavail: 64 * 1024 * 1024 + 2 * stagingBudget, bsize: 1 });
+      readStreamHook = (src) => {
+        if (src === wal) appendFileSync(wal, " plus a new transaction");
+      };
+      const stagedSizes: number[] = [];
+      statSizeOverride = (path, size) => {
+        if (path === wal && existsSync(stagedWal)) {
+          stagedSizes.push(statSync(stagedWal).size + statSync(join(manifestCopyDir(), "fts5.sqlite")).size);
+        }
+        return size;
+      };
+
+      const { ctx } = makeContext(hostRoot, {}, { pluginDataDir: hostRoot });
+      const plugin = await createPlugin(ctx);
+      try {
+        await plugin.onPublished?.();
+        expect(await settledMigration(plugin)).toMatchObject({ phase: "kept-old", deferred: "no-space" });
+        expect(stagedSizes).toEqual([stagingBudget]);
+        expect(legacyIndexManifestMock).not.toHaveBeenCalled();
+        expect(await readFile(database, "utf-8")).toBe(oldDatabase);
+        expect(await readFile(wal, "utf-8")).toBe(oldWal + " plus a new transaction");
+        await expect(stat(stagedWal)).rejects.toMatchObject({ code: "ENOENT" });
+      } finally {
+        await plugin.stop();
+      }
+    });
+
     it("an old index that keeps changing while copied waits for the next start, without using an attempt", async () => {
       const legacy = await legacyIndexFixture();
       await writeFile(join(legacy, "fts5.sqlite-wal"), "wal");
       await oldIndexHolds(await savedFolders());
       let n = 0;
-      copyFileHook = async (src) => {
-        if (src.endsWith("fts5.sqlite-wal")) await writeFile(join(legacy, "fts5.sqlite-wal"), `wal ${"x".repeat(++n)}`);
+      readStreamHook = (src) => {
+        if (src.endsWith("fts5.sqlite-wal")) writeFileSync(join(legacy, "fts5.sqlite-wal"), `wal ${"x".repeat(++n)}`);
       };
       const { ctx, events } = makeContext(hostRoot, {}, { pluginDataDir: hostRoot });
       const plugin = await createPlugin(ctx);
@@ -1218,13 +1344,19 @@ describe("hostPlugin createPlugin", () => {
       for (const setup of [
         () => { statfsOverride = () => ({ bavail: 10, bsize: 4096 }); },
         () => {
-          copyFileHook = async () => { throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" }); };
+          // The stage alone fits with headroom, but the worker copy does not.
+          statfsOverride = () => ({ bavail: 68 * 1024 * 1024, bsize: 1 });
+          statSizeOverride = (path, size) => path.endsWith("fts5.sqlite") ? 3 * 1024 * 1024 : size;
+        },
+        () => {
+          readStreamHook = () => { throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" }); };
         },
       ]) {
         const legacy = await legacyIndexFixture();
         await oldIndexHolds(await savedFolders());
-        copyFileHook = null;
+        readStreamHook = null;
         statfsOverride = null;
+        statSizeOverride = null;
         setup();
         const { ctx, events } = makeContext(hostRoot, {}, { pluginDataDir: hostRoot });
         const plugin = await createPlugin(ctx);
@@ -1236,6 +1368,27 @@ describe("hostPlugin createPlugin", () => {
         expect((await stat(join(legacy, "fts5.sqlite"))).isFile()).toBe(true);
         await plugin.stop();
       }
+    });
+
+    it("keeps an oversized SQLite and WAL snapshot before copying or streaming it", async () => {
+      const legacy = await legacyIndexFixture();
+      const wal = join(legacy, "fts5.sqlite-wal");
+      await writeFile(wal, "committed WAL");
+      await oldIndexHolds(await savedFolders());
+      statSizeOverride = (path, size) => path === wal ? 512 * 1024 * 1024 : size;
+      const copied = vi.fn();
+      readStreamHook = copied;
+      const { ctx } = makeContext(hostRoot, {}, { pluginDataDir: hostRoot });
+      const plugin = await createPlugin(ctx);
+      await plugin.onPublished?.();
+      expect(await settledMigration(plugin)).toMatchObject({
+        phase: "kept-old", reason: expect.stringContaining("transfer limit"),
+      });
+      expect(copied).not.toHaveBeenCalled();
+      expect(legacyIndexManifestMock).not.toHaveBeenCalled();
+      expect((await stat(join(legacy, "fts5.sqlite"))).isFile()).toBe(true);
+      expect(await readFile(wal, "utf-8")).toBe("committed WAL");
+      await plugin.stop();
     });
 
     it("keeps the old vectors when the host refuses the embedding lease (embedding state unknown)", async () => {
@@ -1382,6 +1535,53 @@ describe("hostPlugin createPlugin", () => {
       await plugin.stop();
     });
 
+    it.each(["ready", "refused"])("clears interrupted staging before the worker is %s", async (outcome) => {
+      await mkdir(manifestCopyDir(), { recursive: true });
+      const stagedWal = join(manifestCopyDir(), "fts5.sqlite-wal");
+      const otherFile = join(manifestCopyDir(), "unrelated");
+      await writeFile(stagedWal, "interrupted copy");
+      await writeFile(otherFile, "keep");
+      const { ctx } = makeContext(hostRoot, {}, { pluginDataDir: hostRoot });
+      const plugin = await createPlugin(ctx);
+      const startupError = new Error("worker admission failed");
+      localIndexerStartMock.mockImplementationOnce(async () => {
+        await expect(stat(stagedWal)).rejects.toMatchObject({ code: "ENOENT" });
+        if (outcome === "refused") throw startupError;
+      });
+      await plugin.start();
+      expect(await readFile(stagedWal, "utf-8")).toBe("interrupted copy");
+      if (outcome === "refused") {
+        await expect(plugin.onPublished?.()).rejects.toBe(startupError);
+      } else {
+        await plugin.onPublished?.();
+      }
+      await expect(stat(stagedWal)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await readFile(otherFile, "utf-8")).toBe("keep");
+      expect(legacyIndexManifestMock).not.toHaveBeenCalled();
+      await plugin.stop();
+    });
+
+    it("reports a blocked staging path after publication and keeps the old index", async () => {
+      const legacy = await legacyIndexFixture();
+      await writeFile(manifestCopyDir(), "staging is obstructed");
+      const { ctx, events } = makeContext(hostRoot, {}, { pluginDataDir: hostRoot });
+      const plugin = await createPlugin(ctx);
+      await expect(plugin.onPublished?.()).resolves.toBeUndefined();
+      expect(localIndexerStartMock).toHaveBeenCalledTimes(1);
+
+      const status = await settledMigration(plugin);
+      expect(status).toMatchObject({ phase: "kept-old", attempt: 1, reason: expect.stringContaining("the old index could not be read") });
+      expect(events).toContainEqual(["index.warning", expect.objectContaining({
+        kind: "index-migration",
+        path: legacy,
+        message: expect.stringContaining("이전 인덱스를 보존합니다"),
+      })]);
+      expect(legacyIndexManifestMock).not.toHaveBeenCalled();
+      expect(await readFile(join(legacy, "fts5.sqlite"), "utf-8")).toBe("pre-0.8.0 index");
+      expect(await readFile(manifestCopyDir(), "utf-8")).toBe("staging is obstructed");
+      await plugin.stop();
+    });
+
     it("keeps the old index when the old index cannot be read", async () => {
       const legacy = await legacyIndexFixture();
       await savedFolders();
@@ -1403,7 +1603,7 @@ describe("hostPlugin createPlugin", () => {
       expect(keptLog?.reason).toBe("the old index could not be read: Error (SQLITE_CORRUPT)");
       expect(JSON.stringify(keptLog)).not.toContain(hostRoot);
       expect((await stat(join(legacy, "fts5.sqlite"))).isFile()).toBe(true);
-      await expect(stat(manifestCopyDir())).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(stat(join(manifestCopyDir(), "fts5.sqlite"))).rejects.toMatchObject({ code: "ENOENT" });
       await plugin.stop();
     });
 
@@ -1853,6 +2053,118 @@ describe("hostPlugin createPlugin", () => {
       "warn:local_indexer.worker_restart_required",
       { reason: "started flag set but worker process is not running" },
     ]);
+  });
+
+  it("returns a no-op for an unregistered folder when worker startup would fail", async () => {
+    const { ctx } = makeContext(hostRoot);
+    const plugin = await createPlugin(ctx);
+    try {
+      await localIndexerStartMock.withImplementation(
+        async () => { throw new Error("worker offline"); },
+        async () => {
+          await expect(plugin.handlers.index_folders({ action: "remove", folder: join(hostRoot, "missing") }))
+            .resolves.toMatchObject({ removed: false });
+          expect(localIndexerStartMock).not.toHaveBeenCalled();
+        },
+      );
+    } finally {
+      await plugin.stop();
+    }
+  });
+
+  it("removes a folder from the workspace selected for the restarted worker", async () => {
+    const data = join(hostRoot, "plugin-data");
+    const defaultWorkspace = join(data, ".local-indexer-workspace");
+    const outside = join(hostRoot, "outside-workspace");
+    const alias = join(hostRoot, "workspace-alias");
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    const removed = join(hostRoot, "remove-me");
+    const outsideOnly = join(hostRoot, "outside-only");
+    const outsideList = JSON.stringify({ folders: [outsideOnly] });
+    await mkdir(defaultWorkspace, { recursive: true });
+    await mkdir(outside);
+    await writeFile(join(outside, "folders.json"), outsideList);
+    await writeFile(join(defaultWorkspace, "folders.json"), JSON.stringify({ folders: [removed] }));
+    await symlink(outside, alias, linkType);
+
+    const { ctx } = makeContext(hostRoot, { workspace: alias });
+    const plugin = await createPlugin(ctx);
+    try {
+      await plugin.onPublished?.();
+      expect(localIndexerStartMock.mock.lastCall?.[0].allowedRoots).toContain(outsideOnly);
+      await rm(alias);
+      await symlink(data, alias, linkType);
+      localIndexerPluginInstances[0].started = false;
+
+      await expect(plugin.handlers.index_folders({ action: "remove", folder: removed }))
+        .resolves.toMatchObject({ removed: true, folders: [] });
+      expect(localIndexerStartMock).toHaveBeenCalledTimes(2);
+      expect(localIndexerStartMock.mock.lastCall?.[0].workspace).toBeUndefined();
+      expect(localIndexerStartMock.mock.lastCall?.[0].allowedRoots).toContain(removed);
+      expect(setAllowedRootsMock.mock.lastCall?.[0]).toBeDefined();
+      expect(setAllowedRootsMock.mock.lastCall?.[0]).not.toContain(removed);
+      expect(setAllowedRootsMock.mock.lastCall?.[0]).not.toContain(outsideOnly);
+      expect(JSON.parse(await readFile(join(defaultWorkspace, "folders.json"), "utf-8")))
+        .toEqual({ folders: [] });
+      expect(await readFile(join(outside, "folders.json"), "utf-8")).toBe(outsideList);
+    } finally {
+      await plugin.stop();
+    }
+  });
+
+  it("rechecks a saved alias before publication and each worker restart", async () => {
+    const data = join(hostRoot, "plugin-data");
+    const outside = join(hostRoot, "outside-workspace");
+    const alias = join(hostRoot, "workspace-alias");
+    const saved = join(alias, "scratch");
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    await mkdir(outside, { recursive: true });
+    await mkdir(data, { recursive: true });
+    await symlink(outside, alias, linkType);
+    const { ctx } = makeContext(hostRoot, { workspace: saved });
+    const plugin = await createPlugin(ctx);
+    await rm(alias);
+    await symlink(data, alias, linkType);
+
+    await plugin.onPublished?.();
+    expect(localIndexerStartMock.mock.lastCall?.[0].workspace).toBeUndefined();
+    await expect(stat(join(data, "scratch"))).rejects.toMatchObject({ code: "ENOENT" });
+
+    await rm(alias);
+    await symlink(outside, alias, linkType);
+    localIndexerPluginInstances[0].started = false;
+    await plugin.handlers.index_scan_status();
+    expect(localIndexerStartMock).toHaveBeenCalledTimes(2);
+    expect(localIndexerStartMock.mock.lastCall?.[0].workspace).toBe(saved);
+    expect((await stat(join(outside, "scratch"))).isDirectory()).toBe(true);
+    await plugin.stop();
+  });
+
+  it("keeps the configured spelling for a stable workspace alias outside plugin data", async () => {
+    const data = join(hostRoot, "plugin-data");
+    const outside = join(hostRoot, "outside-workspace");
+    const alias = join(hostRoot, "workspace-alias");
+    const saved = join(alias, "scratch");
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    await mkdir(outside);
+    await mkdir(data);
+    await symlink(outside, alias, linkType);
+    const { ctx } = makeContext(hostRoot, { workspace: saved });
+    const plugin = await createPlugin(ctx);
+    const mkdirPaths: string[] = [];
+    mkdirHook = async (path) => { mkdirPaths.push(path); };
+
+    try {
+      await plugin.onPublished?.();
+      expect(mkdirPaths).toContain(saved);
+      expect(localIndexerStartMock.mock.lastCall?.[0]).toMatchObject({
+        workspace: saved,
+        allowedRoots: expect.arrayContaining([saved]),
+      });
+      expect((await stat(join(outside, "scratch"))).isDirectory()).toBe(true);
+    } finally {
+      await plugin.stop();
+    }
   });
 
   it("shows image-only folders as images_disabled while image captioning is off", async () => {

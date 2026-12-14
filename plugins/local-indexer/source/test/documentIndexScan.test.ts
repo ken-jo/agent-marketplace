@@ -73,7 +73,7 @@ vi.mock("../src/folderIndexer.js", () => {
 const indexDocumentMock = vi.fn(async (_fp: string, _mode: string) => "doc-id-1");
 const setAllowedRootsMock = vi.fn(async (roots: string[]) => ({ roots, count: roots.length }));
 
-vi.mock("../src/localIndexerPlugin.js", () => {
+vi.mock("../src/localIndexerPlugin.js", async (importOriginal) => {
   class LocalIndexerPlugin {
     constructor(_opts: any) {}
     getWorkerClient() {
@@ -90,7 +90,7 @@ vi.mock("../src/localIndexerPlugin.js", () => {
     getIndexLocation() { return null; }
     async listDocuments() { return []; }
   }
-  return { LocalIndexerPlugin };
+  return { ...await importOriginal<typeof import("../src/localIndexerPlugin.js")>(), LocalIndexerPlugin };
 });
 
 import createPlugin from "../src/hostPlugin.js";

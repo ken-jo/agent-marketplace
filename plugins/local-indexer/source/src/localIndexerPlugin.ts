@@ -24,6 +24,7 @@ export const LOCAL_INDEXER_WORKER_ID = "local-indexer-worker";
 
 /** Where versions before 0.8.0 kept the index, inside the plugin's own data directory. */
 export const LEGACY_INDEX_DIR_NAME = "index";
+export const LEGACY_MANIFEST_STAGE_DIR = ".legacy-index-manifest";
 
 const DEFAULT_OPENAI_MODEL = "text-embedding-3-small";
 const OPENAI_MODEL_PREFIXES = ["text-embedding-"];
@@ -135,13 +136,13 @@ export class LocalIndexerPlugin {
     if (line) this.options.onWorkerStderr?.(line);
   }
 
-  async start(): Promise<void> {
+  async start(locations: Pick<LocalIndexerWorkerOptions, "workspace" | "allowedRoots"> = this.options): Promise<void> {
     if (this.workerHandle) return;
     if (this.startingPromise) {
       await this.startingPromise;
       return;
     }
-    this.startingPromise = this.startInternal();
+    this.startingPromise = this.startInternal(locations);
     try {
       await this.startingPromise;
     } catch (err) {
@@ -249,7 +250,7 @@ export class LocalIndexerPlugin {
     return (await this.workerClient.getPageContent(docId, pages)) as unknown as PageContentItem[];
   }
 
-  private async startInternal(): Promise<void> {
+  private async startInternal(locations: Pick<LocalIndexerWorkerOptions, "workspace" | "allowedRoots">): Promise<void> {
     // Worker is bundled into `dist/worker/` by `scripts/copy-worker.mjs` (build
     // step). The marketplace publish artifact only ships `dist/` + `plugin.json`,
     // so the sibling `worker/` directory used during local dev does not exist
@@ -272,7 +273,7 @@ export class LocalIndexerPlugin {
     // worker's AVE_WORKER_STATE_DIR (spec `stateDirectory: true`). Only the
     // worker can write there. A user-chosen `indexStorageRoot` replaces it and
     // keeps its own write grant (manifest sandbox.write userChosenDirectory).
-    // The scratch workspace stays in the plugin's data directory.
+    // The worker defaults its scratch workspace to <index root>/workspace.
     if (!this.options.pluginDataDir && !this.options.indexStorageRoot) {
       throw new Error(
         "[ave-local-indexer] indexStorageRoot or pluginDataDir is required; " +
@@ -280,17 +281,14 @@ export class LocalIndexerPlugin {
       );
     }
     const userIndexRoot = this.options.indexStorageRoot ? resolve(this.options.indexStorageRoot) : null;
-    const workspace = this.options.workspace
-      ?? (userIndexRoot
-        ? resolve(userIndexRoot, "workspace")
-        : resolve(this.options.pluginDataDir!, ".local-indexer-workspace"));
+    const workspace = locations.workspace || (userIndexRoot && resolve(userIndexRoot, "workspace"));
     if (typeof this.options.spawnWorker !== "function") {
       throw new Error(
         "[ave-local-indexer] requires a host with the spawnWorker capability. Please update Ave.",
       );
     }
     if (userIndexRoot) await mkdir(userIndexRoot, { recursive: true });
-    await mkdir(workspace, { recursive: true });
+    if (workspace) await mkdir(workspace, { recursive: true });
 
     // ── Plugin-mediated egress ────────────────────────────────────────────
     // The worker asks THIS plugin for every provider call (egress_embedding /
@@ -318,8 +316,17 @@ export class LocalIndexerPlugin {
       },
     });
 
-    const args: string[] = [workerScriptPath, "--workspace", workspace];
+    const args = [workerScriptPath];
+    const allowWritePaths: string[] = [];
+    if (userIndexRoot) allowWritePaths.push(userIndexRoot);
+    if (workspace) {
+      args.push("--workspace", workspace);
+      allowWritePaths.push(workspace);
+    }
     if (userIndexRoot) args.push("--index-root", userIndexRoot);
+    const legacyCandidate = !userIndexRoot && this.options.pluginDataDir
+      ? resolve(this.options.pluginDataDir, LEGACY_INDEX_DIR_NAME)
+      : null;
 
     if (this.options.model) {
       args.push("--model", this.options.model);
@@ -387,26 +394,9 @@ export class LocalIndexerPlugin {
       args.push("--max-chunks-per-doc", String(Math.floor(this.options.maxChunksPerDoc)));
     }
 
-    // Whitelist-only env — avoid leaking arbitrary host env vars into the
-    // Python subprocess. Only OS-essential variables are propagated. No
-    // credential is ever placed here: the worker holds none.
-    const allowedEnvKeys = new Set<string>([
-      "PATH",
-      "HOME",
-      "USERPROFILE",
-      "LANG",
-      "LC_ALL",
-      "TMPDIR",
-      "TEMP",
-      "TMP",
-      "SYSTEMROOT",
-      "NODE_ENV",
-    ]);
+    // Ave supplies the runtime environment and reserves launcher keys such as
+    // PATH and SYSTEMROOT. Pass only settings specific to this worker.
     const env: NodeJS.ProcessEnv = {};
-    for (const key of allowedEnvKeys) {
-      const value = process.env[key];
-      if (value !== undefined) env[key] = value;
-    }
     // Never let the worker cache bytecode next to its scripts. Python writes
     // `__pycache__/*.pyc` beside imported `.py` files by default — i.e. into the
     // plugin's own `dist/worker/`, which is signed install payload, not a
@@ -421,8 +411,8 @@ export class LocalIndexerPlugin {
     // 미지정 시 worker default (~/Documents, ~/Desktop, ~/.ave)를 그대로 사용.
     // host(hostPlugin)는 single source of truth로서 scan folders + workspace +
     // ~/.ave 등 indexing 대상이 될 모든 경로를 명시한다.
-    if (this.options.allowedRoots && this.options.allowedRoots.length > 0) {
-      env.AVE_INDEX_ALLOWED_ROOTS = this.options.allowedRoots.join(pathDelimiter);
+    if (locations.allowedRoots && locations.allowedRoots.length > 0) {
+      env.AVE_INDEX_ALLOWED_ROOTS = locations.allowedRoots.join(pathDelimiter);
     }
 
     // §17 C1: corp-ca-loader가 ~/.ave/certs/corp-ca.pem을 생성했으면
@@ -454,7 +444,7 @@ export class LocalIndexerPlugin {
       args,
       env,
       allowReadPaths: workerReadGrantPaths,
-      allowWritePaths: userIndexRoot ? [userIndexRoot, workspace] : [workspace],
+      ...(allowWritePaths.length > 0 ? { allowWritePaths } : {}),
       control: "stdio-control-v1",
       stateDirectory: true,
     });
@@ -493,11 +483,11 @@ export class LocalIndexerPlugin {
     });
     this.workerHandle = handle;
     this.workerClient.attach(handle);
-    await this.waitUntilReady(userIndexRoot);
+    await this.waitUntilReady(userIndexRoot, legacyCandidate);
   }
 
   /** Wait for the worker's stores to open, and learn where the index lives. */
-  private async waitUntilReady(userIndexRoot: string | null): Promise<void> {
+  private async waitUntilReady(userIndexRoot: string | null, legacyCandidate: string | null): Promise<void> {
     let info: WorkerRuntimeInfo;
     try {
       info = await this.workerClient.runtimeInfo({ signal: AbortSignal.timeout(this.options.startupTimeoutMs) });
@@ -509,9 +499,6 @@ export class LocalIndexerPlugin {
         `Local Indexer worker failed to become ready within ${this.options.startupTimeoutMs}ms: ${(err as Error).message}`,
       );
     }
-    const legacyCandidate = !userIndexRoot && this.options.pluginDataDir
-      ? resolve(this.options.pluginDataDir, LEGACY_INDEX_DIR_NAME)
-      : null;
     const legacyIndexDir = legacyCandidate
       && resolve(info.index_root) !== legacyCandidate
       && existsSync(resolve(legacyCandidate, "fts5.sqlite"))

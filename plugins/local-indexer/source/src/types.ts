@@ -24,11 +24,10 @@ export interface LocalIndexerWorkerOptions {
   workspace?: string;
   /**
    * Plugin-scoped data directory supplied by the host via
-   * `PluginRuntimeContext.pluginDataDir`. The worker's scratch workspace
-   * defaults to `<pluginDataDir>/.local-indexer-workspace`; the index itself
-   * lives in the worker's host-made state directory, not here. Before 0.8.0
-   * the index was `<pluginDataDir>/index/`, which an upgrade rebuilds from and
-   * then removes.
+   * `PluginRuntimeContext.pluginDataDir`. The worker defaults to storing its
+   * index and scratch workspace in its host-made state directory. Before
+   * 0.8.0 the index was `<pluginDataDir>/index/`, which an upgrade rebuilds
+   * from and then removes.
    */
   pluginDataDir?: string;
   apiKey?: string;
