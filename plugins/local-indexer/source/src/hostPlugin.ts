@@ -735,6 +735,29 @@ export async function expandDroppedPaths(
   return { files, roots, blocked };
 }
 
+async function workspaceRealpath(path: string): Promise<string | null> {
+  try {
+    return await realpath(path);
+  } catch (err) {
+    // A new workspace can be below an existing directory alias.
+    const parent = dirname(path);
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT" || parent === path) return null;
+    const realParent = await workspaceRealpath(parent);
+    return realParent === null ? null : join(realParent, basename(path));
+  }
+}
+
+function workspaceIsInside(root: string, workspace: string): boolean {
+  const fromRoot = relative(root, workspace);
+  return !isAbsolute(fromRoot) && fromRoot !== ".." && !fromRoot.startsWith(".." + pathSep);
+}
+
+async function shouldIgnoreSavedWorkspace(pluginDataDir: string, workspace: string, legacyDefault: string): Promise<boolean> {
+  if (relative(legacyDefault, workspace) === "" || workspaceIsInside(pluginDataDir, workspace)) return true;
+  const [realData, realWorkspace] = await Promise.all([workspaceRealpath(resolve(pluginDataDir)), workspaceRealpath(workspace)]);
+  return realData !== null && realWorkspace !== null && workspaceIsInside(realData, realWorkspace);
+}
+
 export default async function createPlugin(context: PluginRuntimeContext) {
   // Host contract: `pluginDataDir` is guaranteed by `PluginRuntimeContext`.
   // We assert at runtime so a host build that violates the contract fails
@@ -784,12 +807,12 @@ export default async function createPlugin(context: PluginRuntimeContext) {
     typeof config.workspace === "string" && config.workspace.length > 0
       ? config.workspace
       : undefined;
-  const savedWorkspacePath = resolve(pluginDataDir, savedWorkspace ?? defaultWorkspaceName);
-  const workspaceFromPluginData = relative(pluginDataDir, savedWorkspacePath);
   const ignoreSavedWorkspace = savedWorkspace !== undefined &&
-    (relative(resolve(context.hostRoot, defaultWorkspaceName), savedWorkspacePath) === "" ||
-      (!isAbsolute(workspaceFromPluginData) && workspaceFromPluginData !== ".." &&
-        !workspaceFromPluginData.startsWith(".." + pathSep)));
+    await shouldIgnoreSavedWorkspace(
+      pluginDataDir,
+      resolve(pluginDataDir, savedWorkspace),
+      resolve(context.hostRoot, defaultWorkspaceName),
+    );
   const configuredWorkspace = ignoreSavedWorkspace ? undefined : savedWorkspace;
   let loggedIgnoredWorkspace = false;
   const workspaceConfig = configuredWorkspace ?? defaultWorkspaceName;

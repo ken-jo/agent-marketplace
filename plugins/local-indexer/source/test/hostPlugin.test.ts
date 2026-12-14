@@ -1,6 +1,6 @@
 import { ChangeStream } from "../src/changeStream.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import type { EgressChannel } from "../src/egressBroker.js";
@@ -549,6 +549,27 @@ describe("hostPlugin createPlugin", () => {
     });
     expect(ctx.stderr.mock.calls.filter(([, event]) => event === "local_indexer.workspace.using_worker_default"))
       .toHaveLength(1);
+    await plugin.stop();
+  });
+
+  it.each([
+    ["outside-to-inside", ["workspace-alias"], ["actual-data", "saved"]],
+    ["inside-to-outside", ["actual-data", "workspace-alias"], ["outside", "saved"]],
+  ])("uses the worker default with an %s directory alias", async (_label, aliasSegments, targetSegments) => {
+    const pluginDataDir = join(hostRoot, "plugin-data");
+    const actualDataDir = join(hostRoot, "actual-data");
+    const alias = join(hostRoot, ...aliasSegments);
+    const target = join(hostRoot, ...targetSegments);
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    await mkdir(actualDataDir, { recursive: true });
+    await mkdir(target, { recursive: true });
+    await symlink(actualDataDir, pluginDataDir, linkType);
+    await symlink(target, alias, linkType);
+    const saved = _label === "inside-to-outside" ? join(pluginDataDir, "workspace-alias") : alias;
+    const { ctx } = makeContext(hostRoot, { workspace: saved });
+    const plugin = await createPlugin(ctx);
+    await plugin.onPublished?.();
+    expect(localIndexerPluginInstances.at(-1)?.opts?.workspace).toBeUndefined();
     await plugin.stop();
   });
 
