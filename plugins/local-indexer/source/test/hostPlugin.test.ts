@@ -2055,6 +2055,23 @@ describe("hostPlugin createPlugin", () => {
     ]);
   });
 
+  it("returns a no-op for an unregistered folder when worker startup would fail", async () => {
+    const { ctx } = makeContext(hostRoot);
+    const plugin = await createPlugin(ctx);
+    try {
+      await localIndexerStartMock.withImplementation(
+        async () => { throw new Error("worker offline"); },
+        async () => {
+          await expect(plugin.handlers.index_folders({ action: "remove", folder: join(hostRoot, "missing") }))
+            .resolves.toMatchObject({ removed: false });
+          expect(localIndexerStartMock).not.toHaveBeenCalled();
+        },
+      );
+    } finally {
+      await plugin.stop();
+    }
+  });
+
   it("removes a folder from the workspace selected for the restarted worker", async () => {
     const data = join(hostRoot, "plugin-data");
     const defaultWorkspace = join(data, ".local-indexer-workspace");
@@ -2063,7 +2080,7 @@ describe("hostPlugin createPlugin", () => {
     const linkType = process.platform === "win32" ? "junction" : "dir";
     const removed = join(hostRoot, "remove-me");
     const outsideOnly = join(hostRoot, "outside-only");
-    const outsideList = JSON.stringify({ folders: [removed, outsideOnly] });
+    const outsideList = JSON.stringify({ folders: [outsideOnly] });
     await mkdir(defaultWorkspace, { recursive: true });
     await mkdir(outside);
     await writeFile(join(outside, "folders.json"), outsideList);

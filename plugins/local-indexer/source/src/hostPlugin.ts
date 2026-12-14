@@ -3198,9 +3198,17 @@ export default async function createPlugin(context: PluginRuntimeContext) {
     await (startingPromise ?? withFoldersLock(startWithFoldersLockHeld));
   }
 
+  function applyWorkspaceSelection(selection: WorkspaceSelection): void {
+    if (selection.path !== workspaceSelection.path) {
+      foldersConfigPath = join(selection.path, "folders.json");
+      indexStateStores[0] = new IndexState(join(selection.path, "index-state.json"));
+    }
+    workspaceSelection = selection;
+  }
+
   // Startup can switch workspaces. Keep it serialized with folder mutations
   // so a restart cannot redirect a read, purge, or save already in progress.
-  async function startWithFoldersLockHeld(): Promise<void> {
+  async function startWithFoldersLockHeld(selectedWorkspace?: WorkspaceSelection): Promise<void> {
     if (teardownPromise) {
       throw new Error("Local Indexer runtime is stopping or stopped");
     }
@@ -3213,12 +3221,8 @@ export default async function createPlugin(context: PluginRuntimeContext) {
     }
     startingPromise = (async () => {
       if (!indexMigrationPromise) await clearLegacyManifestStage();
-      const selection = await chooseWorkspace();
-      if (selection.path !== workspaceSelection.path) {
-        foldersConfigPath = join(selection.path, "folders.json");
-        indexStateStores[0] = new IndexState(join(selection.path, "index-state.json"));
-      }
-      workspaceSelection = selection;
+      const selection = selectedWorkspace ?? await chooseWorkspace();
+      applyWorkspaceSelection(selection);
       const allowedRoots = await startupAllowedRoots();
       if (savedWorkspace !== undefined && !selection.configured && !loggedIgnoredWorkspace) {
         loggedIgnoredWorkspace = true;
@@ -4455,11 +4459,14 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         if (!p.folder) throw new Error("folder 경로가 필요합니다.");
         const absPath = resolveFolderArgument(p.folder, userHome);
         return withFoldersLock(async () => {
-          await startWithFoldersLockHeld();
-          let folders = await loadPersistedFolders();
-          const before = folders.length;
-          folders = folders.filter((f) => f !== absPath);
-          if (folders.length === before) return { folders, removed: false, message: "등록되지 않은 폴더입니다." };
+          const selection = started && plugin.isRunning ? workspaceSelection : await chooseWorkspace();
+          applyWorkspaceSelection(selection);
+          const registered = await loadPersistedFolders();
+          if (!registered.includes(absPath)) {
+            return { folders: registered, removed: false, message: "등록되지 않은 폴더입니다." };
+          }
+          await startWithFoldersLockHeld(selection);
+          const folders = registered.filter((f) => f !== absPath);
           const purgeResult = await removeIndexedDocumentsForFolder(absPath);
           const removedStateEntries = await removeIndexedStateForFolder(absPath);
           await persistFolders(folders);
