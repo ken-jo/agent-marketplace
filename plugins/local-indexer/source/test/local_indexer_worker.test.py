@@ -876,6 +876,47 @@ def test_restricted_embedded_image_source_denial_preserves_document_and_captions
         indexer.close()
 
 
+def test_restricted_image_cache_mkdir_denial_allows_text_indexing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    indexer = _plain_indexer(tmp_path)
+    path = tmp_path.resolve() / "readable.docx"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("word/media/image.png", b"fixture image")
+    monkeypatch.setattr(w, "_ALLOWED_ROOTS_RUNTIME", None)
+    monkeypatch.setattr(w, "_RESTRICTED_ROOTS_RUNTIME", False)
+    text = "Readable document text"
+    cache_root = Path(indexer.workspace) / "image_cache"
+    mkdir = Path.mkdir
+    cache_attempts: list[Path] = []
+
+    def parse_text(source: str) -> Any:
+        Path(source).read_bytes()
+        return [(1, text)], 1
+
+    def deny_cache_mkdir(directory: Path, *args: Any, **kwargs: Any) -> None:
+        if directory.parent == cache_root:
+            cache_attempts.append(directory)
+            raise PermissionError(errno.EACCES, "Cache directory write denied", str(directory))
+        mkdir(directory, *args, **kwargs)
+
+    state = w.AppState(indexer=indexer, search=FakeSearch(), runtime_info={})
+    handlers = w.build_handlers(state)
+    try:
+        _call(handlers, "runtime_allowed_roots", {"roots": [str(path.parent)], "restricted": True})
+        _call(handlers, "indexer_set_image_captioning", {"enabled": True})
+        monkeypatch.setattr(indexer, "_parse_docx", parse_text)
+        monkeypatch.setattr(Path, "mkdir", deny_cache_mkdir)
+        result = _call(handlers, "indexer_reindex", {"file_path": str(path)})
+        assert len(cache_attempts) == 1
+        assert result["status"] == "indexed"
+        with closing(sqlite3.connect(indexer.sqlite_path)) as conn:
+            chunks = conn.execute("SELECT raw_text FROM chunks WHERE doc_id = ?", (result["doc_id"],)).fetchall()
+        assert chunks == [(text,)]
+    finally:
+        indexer.close()
+
+
 @pytest.mark.skipif(sys.platform == "win32" or getattr(os, "getuid", lambda: 1)() == 0, reason="needs POSIX permissions")
 def test_a_file_that_cannot_be_read_now_is_a_read_failure_that_may_pass(tmp_path: Path) -> None:
     indexer = _plain_indexer(tmp_path)

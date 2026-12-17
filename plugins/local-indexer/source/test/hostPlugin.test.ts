@@ -634,6 +634,57 @@ describe("hostPlugin createPlugin", () => {
     }
   });
 
+  it.runIf(process.platform === "win32")("uses saved counts when the worker disconnects during a folder walk, then lists exact counts after restart", async () => {
+    const approved = join(fixtureUserHome(hostRoot), "Approved");
+    const indexed = join(approved, "indexed.md");
+    const pending = join(approved, "pending.md");
+    const workspace = join(hostRoot, "plugin-data", ".local-indexer-workspace");
+    await mkdir(approved, { recursive: true });
+    await writeFile(indexed, "# indexed");
+    await writeFile(pending, "# pending");
+    await mkdir(workspace, { recursive: true });
+    const mtimeMs = (await stat(indexed)).mtimeMs;
+    await writeFile(join(workspace, "index-state.json"), JSON.stringify({
+      version: 1,
+      entries: { [indexed]: { docId: "d1", mtimeMs, chunkHash: "mtime-only", indexedAt: "2025-01-01T00:00:00Z" } },
+    }));
+    const indexedDoc = { ...mockDocuments[0]!, path: indexed };
+    mockDocuments = [indexedDoc];
+    const { ctx } = makeContext(hostRoot, { scanFolders: [approved] });
+    ctx.hostApi.listApprovedDirectoryReads.mockResolvedValue([approved]);
+    const plugin = await createPlugin(ctx);
+    try {
+      await plugin.onPublished();
+      const worker = localIndexerPluginInstances.at(-1)!;
+      isReparsePointMock.mockImplementation(async (path) => path === approved);
+      await expect(plugin.handlers.index_folders()).resolves.toMatchObject({
+        summaries: [{ folder: approved, status: "read_refused", code: "plugin-read-root-reparse" }],
+      });
+
+      mockDocuments = [];
+      isReparsePointMock.mockImplementation(async (path) => {
+        if (path !== pending) return false;
+        worker.started = false;
+        throw new WorkerCallError("Worker exited", "worker-incarnation-ended");
+      });
+      await expect(plugin.handlers.index_folders()).resolves.toMatchObject({
+        folders: [approved],
+        summaries: [{ folder: approved, totalFiles: 1, indexedFiles: 1, pendingFiles: 0, approximate: true }],
+      });
+      expect(localIndexerStartMock).toHaveBeenCalledTimes(1);
+
+      isReparsePointMock.mockResolvedValue(false);
+      mockDocuments = [indexedDoc];
+      await expect(plugin.handlers.index_folders()).resolves.toMatchObject({
+        folders: [approved],
+        summaries: [{ folder: approved, totalFiles: 2, indexedFiles: 1, newFiles: 1, pendingFiles: 1 }],
+      });
+      expect(localIndexerStartMock).toHaveBeenCalledTimes(2);
+    } finally {
+      await plugin.stop();
+    }
+  });
+
   it("seeds only granted DB rows and state entries at startup and rebuild", async () => {
     const approved = join(fixtureUserHome(hostRoot), "Approved");
     const next = join(fixtureUserHome(hostRoot), "Next");

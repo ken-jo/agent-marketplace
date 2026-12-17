@@ -58,7 +58,10 @@ _HASH_BITS = 32
 def _doc_cache_dir(workspace: str, source_path: str) -> Path:
     h = hashlib.sha256(source_path.encode("utf-8")).hexdigest()[:_HASH_BITS]
     out = Path(workspace) / "image_cache" / h
-    out.mkdir(parents=True, exist_ok=True)
+    try:
+        out.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ImageCacheError(str(exc)) from exc
     return out
 
 
@@ -293,8 +296,8 @@ def extract_images(
         return []
     if not is_file:
         return []
-    cache_dir = _doc_cache_dir(workspace, path)
     try:
+        cache_dir = _doc_cache_dir(workspace, path)
         if doc_type == "pptx":
             return _extract_pptx(path, cache_dir)
         if doc_type == "pdf":

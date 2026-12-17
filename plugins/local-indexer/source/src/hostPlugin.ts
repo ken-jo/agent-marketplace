@@ -4380,6 +4380,13 @@ export default async function createPlugin(context: PluginRuntimeContext) {
             } catch (err) {
               const refusal = asFolderIoRefusal(err);
               if (!refusal) throw err;
+              const cause = refusal.cause;
+              if (
+                refusal.code === "plugin-read-root-unverified" && cause instanceof WorkerCallError &&
+                (cause.code === "worker-incarnation-ended" || cause.code === "worker-not-running")
+              ) {
+                return buildFolderSummary(folder, undefined, { quick: true });
+              }
               return {
                 folder, status: "read_refused", error: refusal.message, code: refusal.code,
                 totalFiles: 0, indexedFiles: 0, staleFiles: 0, newFiles: 0, missingFiles: 0, pendingFiles: 0,
