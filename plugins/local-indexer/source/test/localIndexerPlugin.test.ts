@@ -312,12 +312,12 @@ describe("LocalIndexerPlugin — spawn spec", () => {
     });
   });
 
-  it("appends exact host-approved strings to the worker read request independently of allowedRoots", async () => {
+  it("passes exact restricted roots to the worker at startup", async () => {
     await withTempDir("ave-li-approved-read-", async (dir) => {
       const approvedSourceRoots = ["D:\\Work Files\\MixedCase", "c:\\Documents\\Reference\\"];
-      const allowedRoots = [join(dir, "legacy-registration")];
+      const allowedRoots = [dir, ...approvedSourceRoots];
       const { spawnWorker, specs } = spawnSequence(readyWorker());
-      const plugin = makePlugin(spawnWorker, { pluginDataDir: dir, approvedSourceRoots, allowedRoots });
+      const plugin = makePlugin(spawnWorker, { pluginDataDir: dir, approvedSourceRoots, allowedRoots, restrictedRoots: true });
       try {
         await plugin.start();
         const spec = specs[0]!;
@@ -328,7 +328,7 @@ describe("LocalIndexerPlugin — spawn spec", () => {
           dirname(spec.allowReadPaths![1]!),
           ...approvedSourceRoots,
         ]);
-        expect(spec.env?.AVE_INDEX_ALLOWED_ROOTS).toBe(allowedRoots[0]);
+        expect(spec.env?.AVE_INDEX_RESTRICTED_ROOTS).toBe(JSON.stringify(allowedRoots));
       } finally {
         await plugin.stop();
       }

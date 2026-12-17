@@ -121,6 +121,7 @@ const PERMANENT_WORKER_CODES = new Set([-32602, -32004]);
 
 /** The worker's code for a path outside the allowed roots it holds right now. */
 export const WORKER_PATH_NOT_ALLOWED = -32011;
+export const WORKER_SOURCE_READ_DENIED = -32012;
 
 /**
  * Whether an indexing failure may go away on a retry. The worker's own
@@ -608,8 +609,10 @@ export class WorkerClient implements WorkerSearchClient, KnowledgeWorkerClient {
    * host calls it when index_folders (action add/remove) changes the scan
    * folders, so `_validate_file_path_within_roots` accepts the new paths.
    */
-  async setAllowedRoots(roots: string[]): Promise<{ roots: string[]; count: number }> {
-    return this.call<{ roots: string[]; count: number }>(WORKER_METHODS.allowedRoots, { roots });
+  async setAllowedRoots(roots: string[], restricted = false): Promise<{ roots: string[]; count: number }> {
+    return this.call<{ roots: string[]; count: number }>(
+      WORKER_METHODS.allowedRoots, restricted ? { roots, restricted } : { roots },
+    );
   }
 
   async isReparsePoint(path: string): Promise<boolean> {

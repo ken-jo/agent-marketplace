@@ -1,16 +1,18 @@
 import { ChangeStream } from "../src/changeStream.js";
+import { IndexState } from "../src/indexState.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { appendFileSync, existsSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import type { EgressChannel } from "../src/egressBroker.js";
 import { readIndexerToolResult, requireFolderOperationSuccess } from "../src/ui/indexer-state.js";
+import { WorkerCallError, WORKER_SOURCE_READ_DENIED } from "../src/workerClient.js";
 
 const removeDocumentMock = vi.fn(async (_docId) => {});
 const indexDocumentMock = vi.fn(async (filePath) => `doc:${filePath}`);
 const invalidateImageEntriesMock = vi.fn(() => 0);
-const localIndexerStartMock = vi.fn(async (_locations: { workspace?: string; allowedRoots?: string[] }) => {});
+const localIndexerStartMock = vi.fn(async (_locations: { workspace?: string; allowedRoots?: string[]; restrictedRoots?: boolean }) => {});
 const localIndexerStopMock = vi.fn(async () => {});
 const folderAutoIndexerEnsureWatchingMock = vi.fn(async (_folders: string[]) => {});
 const folderAutoIndexerStopMock = vi.fn(async () => {});
@@ -22,7 +24,7 @@ const setImageCaptioningMock = vi.fn(async (_enabled, _provider, _model) => ({
   model: "",
 }));
 const setEmbeddingEgressMock = vi.fn(async (enabled: boolean) => ({ embeddingEgress: enabled }));
-const setAllowedRootsMock = vi.fn(async (roots: string[]) => ({ roots, count: roots.length }));
+const setAllowedRootsMock = vi.fn(async (roots: string[], _restricted?: boolean) => ({ roots, count: roots.length }));
 const isReparsePointMock = vi.fn(async (_path: string) => false);
 // Where the mocked worker says its index lives. Tests of the 0.8.0 index
 // rebuild set a legacy directory here.
@@ -128,10 +130,12 @@ let statSizeOverride: ((path: string, size: number) => number) | null = null;
 let mkdirHook: ((path: string) => Promise<void>) | null = null;
 let lstatHook: ((path: string, real: any) => any) | null = null;
 let realpathHook: ((path: string, canonical: string) => string) | null = null;
+let readdirHook: ((path: string) => void) | null = null;
 vi.mock("node:fs/promises", async (importOriginal) => {
   const real = await importOriginal<typeof import("node:fs/promises")>();
   return {
     ...real,
+    access: vi.fn(real.access),
     mkdir: async (path: string, options?: Parameters<typeof real.mkdir>[1]) => {
       if (mkdirHook) await mkdirHook(path);
       return real.mkdir(path, options);
@@ -142,13 +146,17 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       if (statSizeOverride) st.size = statSizeOverride(path, st.size);
       return st;
     },
-    lstat: async (path: string, opts?: any) => {
+    lstat: vi.fn(async (path: string, opts?: any) => {
       const st = await real.lstat(path, opts);
       return lstatHook ? lstatHook(path, st) : st;
-    },
-    realpath: async (path: string) => {
+    }),
+    realpath: vi.fn(async (path: string) => {
       const canonical = await real.realpath(path);
       return realpathHook ? realpathHook(path, canonical) : canonical;
+    }),
+    readdir: async (path: string, options?: { withFileTypes: true; encoding?: "utf8" }) => {
+      readdirHook?.(path);
+      return options ? real.readdir(path, options) : real.readdir(path);
     },
   };
 });
@@ -441,7 +449,7 @@ describe("hostPlugin createPlugin", () => {
   let hostRoot;
 
   beforeEach(async () => {
-    hostRoot = await mkdtemp(join(tmpdir(), "ave-hp-"));
+    hostRoot = await realpath(await mkdtemp(join(tmpdir(), "ave-hp-")));
     mockDocuments = [
       { id: "d1", doc_id: "d1", doc_name: "a.pdf", doc_type: "pdf", type: "pdf", path: "/tmp/a.pdf" },
       { id: "d2", doc_id: "d2", doc_name: "b.md", doc_type: "md", type: "md", path: "/tmp/b.md" },
@@ -469,6 +477,10 @@ describe("hostPlugin createPlugin", () => {
     statSizeOverride = null;
     lstatHook = null;
     realpathHook = null;
+    readdirHook = null;
+    vi.mocked(access).mockClear();
+    vi.mocked(lstat).mockClear();
+    vi.mocked(realpath).mockClear();
     mkdirHook = null;
     prePopulateCacheMock.mockClear();
     prePopulateCacheFromStateMock.mockClear();
@@ -523,8 +535,10 @@ describe("hostPlugin createPlugin", () => {
       expect(localIndexerPluginInstances.at(-1)?.opts?.approvedSourceRoots).toEqual([approved]);
       expect(localIndexerStartMock.mock.calls[0]?.[0].allowedRoots).toContain(approved);
       expect(localIndexerStartMock.mock.calls[0]?.[0].allowedRoots).not.toContain(legacy);
+      expect(localIndexerStartMock.mock.calls[0]?.[0].restrictedRoots).toBe(true);
       expect(folderAutoIndexerEnsureWatchingMock).toHaveBeenCalledWith([approved]);
       expect(setAllowedRootsMock.mock.calls[0]?.[0]).not.toContain(legacy);
+      expect(setAllowedRootsMock.mock.calls[0]?.[1]).toBe(true);
       const listing = await plugin.handlers.index_folders();
       expect(listing.folders).toEqual([legacy, approved]);
       expect(listing.summaries[0]).toMatchObject({ status: "read_refused", code: "plugin-read-root-unapproved" });
@@ -711,7 +725,7 @@ describe("hostPlugin createPlugin", () => {
     }
   });
 
-  it.runIf(process.platform === "win32")("requires exact canonical root identity for a differently cased drop", async () => {
+  it.runIf(process.platform === "win32")("refuses a distinct-case sibling before probing it for drops and previews", async () => {
     const home = fixtureUserHome(hostRoot);
     const approved = join(home, "Approved");
     const requested = join(home, "approved");
@@ -722,15 +736,93 @@ describe("hostPlugin createPlugin", () => {
     ctx.hostApi.listApprovedDirectoryReads.mockResolvedValue([approved]);
     const plugin = await createPlugin(ctx);
     try {
-      // Simulate both case variants resolving to the same held folder.
-      realpathHook = (path, canonical) => path === requested ? approved : canonical;
-      const drop = { paths: [join(requested, "notes.md")] };
-      await expect(plugin.handlers.index_scan(drop)).resolves.toMatchObject({ indexed: 1 });
-      // Simulate distinct existing canonical roots in a case-sensitive parent.
+      const requestedFile = join(requested, "notes.md");
+      // Model a distinct sibling on a case-sensitive Windows directory.
       realpathHook = (path, canonical) => path === requested ? requested : canonical;
-      await expect(plugin.handlers.index_scan(drop))
+      await expect(plugin.handlers.index_scan({ paths: [requestedFile] }))
         .resolves.toMatchObject({ code: "plugin-read-root-unapproved" });
+      await expect(plugin.handlers.index_preview_folder({ folder: requested }))
+        .resolves.toMatchObject({ code: "plugin-read-root-unapproved", total: 0 });
+      for (const probe of [vi.mocked(lstat), vi.mocked(realpath)]) {
+        expect(probe.mock.calls.map(([path]) => path)).not.toContain(requested);
+        expect(probe.mock.calls.map(([path]) => path)).not.toContain(requestedFile);
+      }
+      await expect(plugin.handlers.index_preview_folder({ folder: approved })).resolves.toMatchObject({ total: 1 });
+      await expect(plugin.handlers.index_scan({ paths: [file] })).resolves.toMatchObject({ indexed: 1 });
       expect(indexDocumentMock).toHaveBeenCalledExactlyOnceWith(file);
+    } finally {
+      await plugin.stop();
+    }
+  });
+
+  it.runIf(process.platform === "win32")("leaves a reparse-refused stale row alone without probing its source path", async () => {
+    const approved = join(fixtureUserHome(hostRoot), "Approved");
+    const stale = join(approved, "stale.md");
+    await mkdir(approved, { recursive: true });
+    mockDocuments = [{ id: "stale", doc_id: "stale", doc_name: "stale.md", doc_type: "md", type: "md", path: stale }];
+    isReparsePointMock.mockImplementation(async (path) => path === stale);
+    const { ctx } = makeContext(hostRoot, { scanFolders: [approved] });
+    ctx.hostApi.listApprovedDirectoryReads.mockResolvedValue([approved]);
+    const plugin = await createPlugin(ctx);
+    try {
+      const removeState = vi.spyOn(IndexState.prototype, "removeEntry");
+      await expect(plugin.handlers.index_folders_purge_orphans()).resolves.toMatchObject({ purged: 0 });
+      expect(isReparsePointMock).toHaveBeenCalledWith(stale);
+      for (const probe of [vi.mocked(lstat), vi.mocked(realpath), vi.mocked(access)]) {
+        expect(probe.mock.calls.map(([path]) => path)).not.toContain(stale);
+      }
+      expect(removeDocumentMock).not.toHaveBeenCalled();
+      expect(removeState).not.toHaveBeenCalledWith(stale);
+    } finally {
+      await plugin.stop();
+    }
+  });
+
+  it.each(["EACCES", "EPERM"])("refuses a checked descendant when readdir returns %s without deleting its index", async (code) => {
+    const approved = join(fixtureUserHome(hostRoot), "Approved");
+    const descendant = join(approved, "Nested");
+    const file = join(descendant, "existing.md");
+    await mkdir(descendant, { recursive: true });
+    await writeFile(file, "# existing");
+    mockDocuments = [{ id: "existing", doc_id: "existing", doc_name: "existing.md", doc_type: "md", type: "md", path: file }];
+    const { ctx } = makeContext(hostRoot, { scanFolders: [approved] });
+    ctx.hostApi.listApprovedDirectoryReads.mockResolvedValue([approved]);
+    const plugin = await createPlugin(ctx);
+    try {
+      const denied = vi.fn(() => {
+        throw Object.assign(new Error(code), { code });
+      });
+      const removeState = vi.spyOn(IndexState.prototype, "removeEntry");
+      readdirHook = (path) => { if (path === descendant) denied(); };
+      await expect(plugin.handlers.index_scan({ paths: [approved] }))
+        .resolves.toMatchObject({ code: "plugin-read-root-unverified" });
+      expect(denied).toHaveBeenCalledOnce();
+      expect(realpath).toHaveBeenCalledWith(descendant);
+      expect(vi.mocked(realpath).mock.invocationCallOrder[
+        vi.mocked(realpath).mock.calls.findIndex(([path]) => path === descendant)
+      ]).toBeLessThan(denied.mock.invocationCallOrder[0]!);
+      expect(indexDocumentMock).not.toHaveBeenCalled();
+      expect(removeDocumentMock).not.toHaveBeenCalled();
+      expect(removeState).not.toHaveBeenCalledWith(file);
+    } finally {
+      await plugin.stop();
+    }
+  });
+
+  it("surfaces a worker parse denial as a named refusal without deleting the index", async () => {
+    const approved = join(fixtureUserHome(hostRoot), "Approved");
+    const file = join(approved, "existing.md");
+    await mkdir(approved, { recursive: true });
+    await writeFile(file, "# existing");
+    mockDocuments = [{ id: "existing", doc_id: "existing", doc_name: "existing.md", doc_type: "md", type: "md", path: file }];
+    const { ctx } = makeContext(hostRoot, { scanFolders: [approved] });
+    ctx.hostApi.listApprovedDirectoryReads.mockResolvedValue([approved]);
+    const plugin = await createPlugin(ctx);
+    try {
+      indexDocumentMock.mockRejectedValueOnce(new WorkerCallError("Source read denied", "worker-request-failed", WORKER_SOURCE_READ_DENIED));
+      await expect(plugin.handlers.index_scan({ paths: [file] }))
+        .resolves.toMatchObject({ code: "plugin-read-root-unverified" });
+      expect(removeDocumentMock).not.toHaveBeenCalled();
     } finally {
       await plugin.stop();
     }

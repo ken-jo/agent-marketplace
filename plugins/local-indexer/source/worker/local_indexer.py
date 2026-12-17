@@ -21,6 +21,7 @@ mark the document status as ``failed`` in a fresh transaction.
 """
 
 from __future__ import annotations
+import errno
 import hashlib
 import logging
 import os
@@ -76,18 +77,18 @@ class Chunk:
     content_ko: str = ""
 
 
-def _caused_by_os_error(exc: BaseException) -> bool:
+def _caused_by_os_error(exc: BaseException, errnos: Optional[set[int]] = None) -> bool:
     seen = set()
     current: Optional[BaseException] = exc
     while current is not None and id(current) not in seen:
-        if isinstance(current, OSError):
+        if isinstance(current, OSError) and (errnos is None or current.errno in errnos):
             return True
         seen.add(id(current))
         current = current.__cause__ or current.__context__
     return False
 
 
-def parse_failure_kind(path: str, exc: BaseException) -> str:
+def parse_failure_kind(path: str, exc: BaseException, *, restricted_read: bool = False) -> str:
     """Why parsing ``path`` raised ``exc``: "io" or "unparseable".
 
     "io" when the error is, or was caused by, an OSError, or when the file's
@@ -95,13 +96,17 @@ def parse_failure_kind(path: str, exc: BaseException) -> str:
     errors, so a parser error alone does not prove the file is corrupt.
     "unparseable" only when every byte reads and the parser still failed.
     """
+    if restricted_read and _caused_by_os_error(exc, {errno.EACCES, errno.EPERM}):
+        raise PermissionError(errno.EACCES, "Source read denied", path) from exc
     if _caused_by_os_error(exc):
         return "io"
     try:
         with open(path, "rb") as handle:
             while handle.read(1 << 20):
                 pass
-    except OSError:
+    except OSError as read_error:
+        if restricted_read and read_error.errno in (errno.EACCES, errno.EPERM):
+            raise
         return "io"
     return "unparseable"
 
@@ -340,9 +345,9 @@ class LocalIndexer:
     # ------------------------------------------------------------------
     # Public
     # ------------------------------------------------------------------
-    def index_file(self, file_path: str, mode: str = "auto") -> IndexResult:
+    def index_file(self, file_path: str, mode: str = "auto", *, restricted_read: bool = False) -> IndexResult:
         abs_path = os.path.abspath(os.path.expanduser(file_path))
-        if not os.path.exists(abs_path):
+        if not restricted_read and not os.path.exists(abs_path):
             raise FileNotFoundError(f"File not found: {abs_path}")
 
         doc_type = self._resolve_type(abs_path, mode)
@@ -357,6 +362,8 @@ class LocalIndexer:
             try:
                 file_bytes = os.path.getsize(abs_path)
             except OSError as exc:
+                if restricted_read and exc.errno in (errno.EACCES, errno.EPERM):
+                    raise
                 file_bytes = 0
                 _info(log, "indexer.file.size.error", doc_id=doc_id, path=abs_path, error=str(exc))
             if file_bytes > self.max_file_size:
@@ -392,6 +399,8 @@ class LocalIndexer:
         try:
             paged_content, page_count = self._parse(abs_path, doc_type)
         except CaptionError as exc:
+            if restricted_read and _caused_by_os_error(exc, {errno.EACCES, errno.EPERM}):
+                raise PermissionError(errno.EACCES, "Source read denied", abs_path) from exc
             self._mark_failed(doc_id, abs_path, doc_name, doc_type, mtime_ms)
             return IndexResult(
                 doc_id=doc_id,
@@ -409,8 +418,8 @@ class LocalIndexer:
             # why: a read failure (EACCES, a Windows sharing violation, EIO on
             # a network volume) may pass, so only a parser rejection of bytes
             # that read in full is "unparseable".
+            kind = parse_failure_kind(abs_path, exc, restricted_read=restricted_read)
             self._mark_failed(doc_id, abs_path, doc_name, doc_type, mtime_ms)
-            kind = parse_failure_kind(abs_path, exc)
             _info(log, "indexer.file.parse_failed", doc_id=doc_id, path=abs_path, kind=kind, error=str(exc))
             return IndexResult(
                 doc_id=doc_id,
@@ -702,14 +711,14 @@ class LocalIndexer:
             conn.commit()
         return True
 
-    def reindex(self, file_path: str, mode: str = "auto") -> IndexResult:
+    def reindex(self, file_path: str, mode: str = "auto", *, restricted_read: bool = False) -> IndexResult:
         # Delegate to index_file rather than deleting the existing rows up front.
         # index_file resolves the existing doc_id and runs the content-hash
         # short-circuit; it tears the prior rows down itself only when the
         # content actually changed (see Step 3.5). Deleting here would destroy
         # the row before the short-circuit could read its stored hash, so an
         # unchanged doc would always be torn down and re-embedded.
-        return self.index_file(file_path, mode=mode)
+        return self.index_file(file_path, mode=mode, restricted_read=restricted_read)
 
     def reconcile(self) -> Dict[str, Any]:
         """Detect + normalise SQLite↔LanceDB vector drift at startup (key-free).

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import io
+import json
 import logging
 import os
 import sys
@@ -119,6 +121,28 @@ def test_runtime_info_reports_the_document_count(handlers: Dict[str, Any]) -> No
     assert info["document_count"] == 1
 
 
+def test_restricted_roots_are_kept_verbatim_at_start_and_on_replacement(
+    handlers: Dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    initial = [str(tmp_path / "Approved;Folder"), str(tmp_path / "MixedCase")]
+    replacement = [initial[1], str(tmp_path / "AnotherFolder")]
+    monkeypatch.setattr(w, "_ALLOWED_ROOTS_RUNTIME", None)
+    monkeypatch.setattr(w, "_RESTRICTED_ROOTS_RUNTIME", False)
+    monkeypatch.setenv(w._RESTRICTED_ROOTS_ENV, json.dumps(initial))
+    monkeypatch.setenv(w._ALLOWED_ROOTS_ENV, os.pathsep.join(initial))
+
+    def unexpected_realpath(path: str, *args: Any, **kwargs: Any) -> str:
+        pytest.fail(f"restricted root was resolved: {path}")
+
+    with monkeypatch.context() as probe:
+        probe.setattr(os.path, "realpath", unexpected_realpath)
+        assert w._get_allowed_roots() == initial
+        assert _call(handlers, "runtime_allowed_roots", {"roots": replacement, "restricted": True}) == {
+            "roots": replacement, "count": len(replacement),
+        }
+        assert w._get_allowed_roots() == replacement
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows file attributes")
 def test_reparse_metadata_reads_only_inside_worker_roots(
     handlers: Dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -128,7 +152,8 @@ def test_reparse_metadata_reads_only_inside_worker_roots(
     approved.mkdir()
     file = approved / "ordinary.md"
     file.write_text("# fixture", encoding="utf-8")
-    _call(handlers, "runtime_allowed_roots", {"roots": [str(approved)]})
+    monkeypatch.setattr(w, "_RESTRICTED_ROOTS_RUNTIME", False)
+    _call(handlers, "runtime_allowed_roots", {"roots": [str(approved)], "restricted": True})
     assert _call(handlers, "runtime_is_reparse_point", {"path": str(file)}) == {"reparse": False}
     with pytest.raises(sc.RequestError) as refusal:
         _call(handlers, "runtime_is_reparse_point", {"path": str(approved.with_name("approved-sibling"))})
@@ -759,6 +784,39 @@ def _plain_indexer(tmp_path: Path) -> LocalIndexer:
         embedding_client=_SwitchableEmbedding(),
         vector_store=_Vectors(),
     )
+
+
+@pytest.mark.parametrize("denial_errno", [errno.EACCES, errno.EPERM])
+def test_restricted_parse_denial_refuses_without_replacing_existing_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, denial_errno: int
+) -> None:
+    indexer = _plain_indexer(tmp_path)
+    path = tmp_path.resolve() / "existing.md"
+    path.write_text("# Existing content", encoding="utf-8")
+    monkeypatch.setattr(w, "_ALLOWED_ROOTS_RUNTIME", None)
+    monkeypatch.setattr(w, "_RESTRICTED_ROOTS_RUNTIME", False)
+    state = w.AppState(indexer=indexer, search=FakeSearch(), runtime_info={})
+    handlers = w.build_handlers(state)
+    try:
+        _call(handlers, "runtime_allowed_roots", {"roots": [str(path.parent)], "restricted": True})
+        result = _call(handlers, "indexer_reindex", {"file_path": str(path)})
+        assert result["status"] == "indexed"
+        doc_id = result["doc_id"]
+        before = indexer.get_document(doc_id)
+
+        def denied(source: str) -> Any:
+            try:
+                raise PermissionError(denial_errno, "Source read denied", source)
+            except PermissionError as exc:
+                raise RuntimeError("Parser could not open source") from exc
+
+        indexer._parser_overrides["md"] = denied
+        with pytest.raises(sc.RequestError) as excinfo:
+            _call(handlers, "indexer_reindex", {"file_path": str(path)})
+        assert excinfo.value.code == w.SOURCE_READ_DENIED
+        assert indexer.get_document(doc_id) == before
+    finally:
+        indexer.close()
 
 
 @pytest.mark.skipif(sys.platform == "win32" or getattr(os, "getuid", lambda: 1)() == 0, reason="needs POSIX permissions")

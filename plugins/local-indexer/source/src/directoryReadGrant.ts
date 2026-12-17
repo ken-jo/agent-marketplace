@@ -1,5 +1,5 @@
 import { lstat, realpath } from "node:fs/promises";
-import { dirname, isAbsolute, join, normalize, relative, sep, win32 } from "node:path";
+import { isAbsolute, join, normalize, sep } from "node:path";
 
 const refusalCodes = [
   "plugin-read-root-unapproved",
@@ -33,13 +33,8 @@ export function isApprovedDirectoryRead(
   selection: "folder" | "contained" = "folder",
 ): boolean {
   if (roots === null) return true;
-  if (!win32.isAbsolute(path)) return false;
-  return roots.some((root) => {
-    const segment = win32.relative(root, path);
-    return segment === "" || (selection === "contained"
-      && segment !== ".." && !segment.startsWith(`..${win32.sep}`)
-      && !win32.isAbsolute(segment));
-  });
+  return isAbsolute(path) && normalize(path) === path
+    && roots.some((root) => selection === "folder" ? path === root : isWithinResolvedRoot(path, root));
 }
 
 export function isWithinResolvedRoot(path: string, root: string): boolean {
@@ -47,50 +42,52 @@ export function isWithinResolvedRoot(path: string, root: string): boolean {
 }
 
 export function isApprovedScanPath(roots: readonly string[] | null, path: string): boolean {
-  if (roots === null) return true;
-  return isAbsolute(path) && normalize(path) === path
-    && roots.some((root) => isWithinResolvedRoot(path, normalize(root)));
+  return isApprovedDirectoryRead(roots, path, "contained");
 }
 
-export async function resolveApprovedDrop(
+// The caller has already checked the spelling and the parent (if any).
+export async function inspectApprovedComponent(
+  path: string,
+  message: string,
+  isReparsePoint?: (path: string) => Promise<boolean>,
+) {
+  const refuseReparse = () => new DirectoryReadRefusal("plugin-read-root-reparse", message);
+  if (await isReparsePoint?.(path)) throw refuseReparse();
+  const metadata = await lstat(path);
+  if (metadata.isSymbolicLink()) throw refuseReparse();
+  if (await realpath(path) !== path) {
+    throw new DirectoryReadRefusal("plugin-read-root-changed", message);
+  }
+  return metadata;
+}
+
+export async function resolveApprovedRead(
   path: string,
   roots: readonly string[],
   message: string,
   isReparsePoint?: (path: string) => Promise<boolean>,
+  selection: "drop" | "folder" | "contained" = "drop",
 ) {
   const refuse = (code: RefusalCode): never => { throw new DirectoryReadRefusal(code, message); };
-  // Relative paths locate candidate roots. Authorization uses exact canonical
-  // names below, since Windows path.relative can fold case on sensitive volumes.
-  const candidates = roots.flatMap((root) => {
-    const suffix = relative(root, path);
-    if (isAbsolute(suffix) || suffix === ".." || suffix.startsWith(".." + sep)) return [];
-    return [{ root, components: suffix ? suffix.split(sep) : [] }];
-  }).sort((a, b) => a.components.length - b.components.length);
-  for (const { root, components } of candidates) {
-    if (await isReparsePoint?.(root)) return refuse("plugin-read-root-reparse");
-    let requestedRoot = path;
-    for (const _component of components) requestedRoot = dirname(requestedRoot);
-    let metadata = await lstat(requestedRoot);
-    if (metadata.isSymbolicLink()) return refuse("plugin-read-root-reparse");
-    const canonicalRoot = await realpath(root);
-    let resolved = await realpath(requestedRoot);
-    if (resolved !== canonicalRoot) continue;
+  const root = roots
+    .filter((candidate) => isApprovedDirectoryRead([candidate], path, selection === "folder" ? "folder" : "contained"))
+    .sort((a, b) => b.length - a.length)[0];
+  if (root === undefined) return refuse("plugin-read-root-unapproved");
 
-    for (const component of components) {
-      if (!metadata.isDirectory()) return refuse("plugin-read-root-unapproved");
-      const next = join(resolved, component);
-      if (await isReparsePoint?.(next)) return refuse("plugin-read-root-reparse");
-      metadata = await lstat(next);
-      if (metadata.isSymbolicLink()) return refuse("plugin-read-root-reparse");
-      const canonical = await realpath(next);
-      if (dirname(canonical) !== resolved) return refuse("plugin-read-root-reparse");
-      resolved = canonical;
+  let current = root;
+  let metadata = await inspectApprovedComponent(current, message, isReparsePoint);
+  if (path !== root) {
+    const prefix = root.endsWith(sep) ? root : root + sep;
+    for (const component of path.slice(prefix.length).split(sep)) {
+      if (!metadata.isDirectory()) {
+        throw Object.assign(new Error(`Not a directory: ${current}`), { code: "ENOTDIR" });
+      }
+      current = join(current, component);
+      metadata = await inspectApprovedComponent(current, message, isReparsePoint);
     }
-    if (metadata.isDirectory() && resolved !== canonicalRoot) {
-      return refuse("plugin-read-root-unapproved");
-    }
-    if (!isWithinResolvedRoot(resolved, canonicalRoot)) return refuse("plugin-read-root-unapproved");
-    return { path: resolved, metadata };
   }
-  return refuse("plugin-read-root-unapproved");
+  if (selection === "drop" && metadata.isDirectory() && path !== root) {
+    return refuse("plugin-read-root-unapproved");
+  }
+  return { path, metadata };
 }

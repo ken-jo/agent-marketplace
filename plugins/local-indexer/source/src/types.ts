@@ -40,6 +40,7 @@ export interface LocalIndexerWorkerOptions {
    * Absolute directories the worker is allowed to index.
    */
   allowedRoots?: string[];
+  restrictedRoots?: boolean;
   /** 임베딩 모델명. 'text-embedding-*'이면 openai provider 자동 선택.
    *  Azure 의 경우 deployment name 을 그대로 사용. */
   embeddingModel?: string;
@@ -177,6 +178,7 @@ export interface FolderAutoIndexerOptions {
   client: LocalIndexerClient;
   folders: string[];
   resolveScanPath?: (path: string) => Promise<string | undefined>;
+  readRefusal?: (error: unknown) => Error | undefined;
   extensions?: string[];
   /** chokidar ignore patterns. Merged with default dotfile ignore. */
   ignored?: Array<string | RegExp>;
