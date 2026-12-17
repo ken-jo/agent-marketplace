@@ -176,6 +176,7 @@ export interface ScanProgressSnapshot {
 export interface FolderAutoIndexerOptions {
   client: LocalIndexerClient;
   folders: string[];
+  resolveScanPath?: (path: string) => Promise<string | undefined>;
   extensions?: string[];
   /** chokidar ignore patterns. Merged with default dotfile ignore. */
   ignored?: Array<string | RegExp>;

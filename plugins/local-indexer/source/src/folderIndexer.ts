@@ -97,6 +97,7 @@ function createIdleProgress(message = "Ready"): ScanProgressSnapshot {
 export class FolderAutoIndexer {
   private readonly client: FolderAutoIndexerOptions["client"];
   private readonly folders: string[];
+  private readonly resolveScanPath: FolderAutoIndexerOptions["resolveScanPath"];
   private readonly extensions: Set<string> | null; // null = use global defaults
   private readonly mtimeByPath = new Map<string, number>();
   private readonly docIdByPath = new Map<string, string>();
@@ -123,6 +124,7 @@ export class FolderAutoIndexer {
   constructor(options: FolderAutoIndexerOptions) {
     this.client = options.client;
     this.folders = options.folders.map((folder) => resolve(folder));
+    this.resolveScanPath = options.resolveScanPath;
     this.extensions = options.extensions ? new Set(options.extensions.map((e) => e.toLowerCase())) : null;
     this.ignored = [...DEFAULT_IGNORED, ...sanitizeIgnoredPatterns(options.ignored ?? [])];
     this.followSymlinks = options.followSymlinks ?? false;
@@ -464,9 +466,11 @@ export class FolderAutoIndexer {
         const stalePaths: string[] = [];
         for (const filePath of this.docIdByPath.keys()) {
           try {
-            await access(filePath);
-          } catch {
-            stalePaths.push(filePath);
+            const probePath = this.resolveScanPath ? await this.resolveScanPath(filePath) : filePath;
+            if (probePath !== undefined) await access(probePath);
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException | undefined)?.code;
+            if (code === "ENOENT" || code === "ENOTDIR") stalePaths.push(filePath);
           }
         }
         for (const filePath of stalePaths) {

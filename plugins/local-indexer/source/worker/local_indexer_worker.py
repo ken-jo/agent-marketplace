@@ -11,6 +11,7 @@ Methods the plugin calls
     worker_health                  readiness and uptime
     runtime_info                   paths, runtime versions, document count
     runtime_allowed_roots          replace the path-confinement roots
+    runtime_is_reparse_point       inspect Windows attributes without resolving the leaf
     indexer_reindex                index one file synchronously
     indexer_reconcile              detect and normalise SQLite/LanceDB drift
     indexer_set_image_captioning   image-captioning settings
@@ -263,6 +264,27 @@ class AllowedRootsRequest(BaseModel):
     # Absolute paths the host wants to whitelist for indexing.
     # Non-string / empty entries are dropped in `_normalise_roots`.
     roots: List[str] = Field(..., max_length=256)
+
+
+class ReparsePointRequest(BaseModel):
+    path: str = Field(..., min_length=1, max_length=4096)
+
+
+def _is_windows_reparse_point(path: str) -> bool:
+    # Python and Node lstat can follow tags that are not name surrogates.
+    # GetFileAttributesW returns the attributes on the reparse point itself.
+    import ctypes
+
+    attributes = ctypes.WinDLL("kernel32", use_last_error=True).GetFileAttributesW
+    attributes.argtypes = [ctypes.c_wchar_p]
+    attributes.restype = ctypes.c_uint32
+    flags = attributes(path)
+    if flags == 0xFFFFFFFF:
+        error = ctypes.get_last_error()
+        if error in (2, 3):  # File or directory disappeared before lstat.
+            return False
+        raise ctypes.WinError(error)
+    return bool(flags & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
 class DeleteDocumentRequest(BaseModel):
@@ -629,6 +651,7 @@ METHOD_NAMES = (
     "worker_health",
     "runtime_info",
     "runtime_allowed_roots",
+    "runtime_is_reparse_point",
     "indexer_reindex",
     "indexer_reconcile",
     "documents_list",
@@ -675,6 +698,18 @@ def build_handlers(state: AppState, *, egress_relay: Optional[Any] = None) -> Di
         _ALLOWED_ROOTS_RUNTIME = normalised
         _info("runtime.allowed_roots.updated", count=len(normalised))
         return {"roots": normalised, "count": len(normalised)}
+
+    async def runtime_is_reparse_point(params: Any) -> Dict[str, Any]:
+        req = _validated(ReparsePointRequest, params)
+        path = req.path
+        if os.name != "nt" or not os.path.isabs(path) or os.path.normpath(path) != path:
+            raise RequestError(INVALID_PARAMS, "expected an absolute Windows path")
+        # The caller has already checked the parents in order. Keep this check
+        # lexical so the worker never resolves the component being inspected.
+        if not any(path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+                   for root in _get_allowed_roots()):
+            raise RequestError(PATH_NOT_ALLOWED, "path outside allowed roots")
+        return {"reparse": await _blocking(_is_windows_reparse_point, path)}
 
     async def indexer_reindex(params: Any) -> Dict[str, Any]:
         req = _validated(ReindexRequest, params)
@@ -915,6 +950,7 @@ def build_handlers(state: AppState, *, egress_relay: Optional[Any] = None) -> Di
         "worker_health": worker_health,
         "runtime_info": runtime_info,
         "runtime_allowed_roots": runtime_allowed_roots,
+        "runtime_is_reparse_point": runtime_is_reparse_point,
         "indexer_reindex": indexer_reindex,
         "indexer_reconcile": indexer_reconcile,
         "documents_list": documents_list,

@@ -14,6 +14,8 @@ import {
   getScanStatusText,
   isScanLocked,
   normalizeScanProgress,
+  readIndexerToolResult,
+  requireFolderOperationSuccess,
 } from "../src/ui/indexer-state.js";
 import { STYLES } from "../src/ui/indexer-control.styles.js";
 
@@ -26,6 +28,21 @@ const INDEXER_CONTROL_UI_SOURCE = readFileSync(
   join(__dirname, "..", "src", "ui", "indexer-control.js"),
   "utf8",
 );
+
+describe("indexer-control tool results", () => {
+  it.each(["content", "structuredContent"])("retains the folder refusal code from %s", (format) => {
+    const refusal = { error: "Approve this folder in Extension settings.", code: "plugin-read-root-unapproved" };
+    const wire = format === "content"
+      ? { content: [{ type: "text", text: JSON.stringify(refusal) }] }
+      : { structuredContent: refusal };
+    const result = readIndexerToolResult(wire);
+    expect(result).toEqual(refusal);
+    expect(() => requireFolderOperationSuccess(result)).toThrow(expect.objectContaining({
+      message: refusal.error,
+      code: refusal.code,
+    }));
+  });
+});
 
 describe("indexer-control metadata helpers", () => {
   it("prefers snake_case document metadata from the DB", () => {

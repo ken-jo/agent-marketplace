@@ -11,6 +11,8 @@ import {
   getScanStatusText,
   isScanLocked,
   normalizeScanProgress,
+  readIndexerToolResult,
+  requireFolderOperationSuccess,
 } from "./indexer-state.js";
 import { showFolderPreviewModal } from "./folder-preview-modal.js";
 import { App } from "@modelcontextprotocol/ext-apps";
@@ -196,10 +198,7 @@ export async function mount(context) {
   const callTool = async (name, args = {}) => {
     if (disposed) throw new Error("View disposed");
     const result = await app.callServerTool({ name, arguments: args }, { signal: waitAbort.signal });
-    if (result.isError) throw new Error(result.content?.filter(c => c.type === "text").map(c => c.text).join("\n") || "Tool failed");
-    if (result.structuredContent !== undefined) return result.structuredContent;
-    const text = result.content?.find(c => c.type === "text")?.text;
-    return text === undefined ? result : JSON.parse(text);
+    return readIndexerToolResult(result);
   };
   root.innerHTML = createMarkup();
   const scope = root.querySelector(".ave-local-indexer-ui");
@@ -658,7 +657,7 @@ export async function mount(context) {
         if (!folder || isScanLocked(scanProgress)) return;
         setStatus("Removing folder...");
         try {
-          const res = await callTool("index_folders", { action: "remove", folder });
+          const res = requireFolderOperationSuccess(await callTool("index_folders", { action: "remove", folder }));
           await loadFolders();
           setStatus(res.message || "Folder removed.");
           void refreshDocuments({ quiet: true });
@@ -673,7 +672,7 @@ export async function mount(context) {
         if (!folder || isScanLocked(scanProgress)) return;
         setStatus("Refreshing folder...");
         try {
-          const res = await callTool("index_scan", { folder });
+          const res = requireFolderOperationSuccess(await callTool("index_scan", { folder }));
           await loadFolders();
           void refreshDocuments({ quiet: true });
           setStatus(res.message || "Folder refreshed.");
@@ -1061,7 +1060,7 @@ export async function mount(context) {
     let lastError;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
-        return await callTool(toolName, payload);
+        return requireFolderOperationSuccess(await callTool(toolName, payload));
       } catch (error) {
         lastError = error;
         if (attempt === maxAttempts || !isTransientError(error)) {

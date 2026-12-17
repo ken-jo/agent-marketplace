@@ -1,8 +1,14 @@
-import { mkdtemp, writeFile, rm, symlink, unlink } from "node:fs/promises";
+import { access, mkdir, mkdtemp, writeFile, rm, symlink, unlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FolderAutoIndexer } from "../src/folderIndexer";
+import { isApprovedScanPath, resolveApprovedDrop } from "../src/directoryReadGrant.js";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...fs, access: vi.fn(fs.access) };
+});
 
 afterEach(() => {
   // Ensure fake timers from one test don't bleed into the next.
@@ -605,6 +611,48 @@ describe("FolderAutoIndexer", () => {
       expect(client.removeDocument).toHaveBeenCalledWith("doc-1");
     } finally {
       await rm(dir, { recursive: true });
+    }
+  });
+
+  it("preserves an unapproved legacy mapping without access and an approved mapping on EPERM", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ave-scan-access-"));
+    const approved = join(dir, "approved");
+    const denied = join(approved, "denied.md");
+    const legacy = join(dir, "legacy.md");
+    const client = makeClient();
+    const removedFromState = vi.fn();
+    try {
+      await mkdir(approved);
+      await writeFile(denied, "# existing");
+      const indexer = new FolderAutoIndexer({
+        client,
+        folders: [],
+        resolveScanPath: async (filePath) => isApprovedScanPath([approved], filePath)
+          ? (await resolveApprovedDrop(filePath, [approved], "Read refused")).path
+          : undefined,
+      });
+      indexer.onFileRemoved = removedFromState;
+      indexer.prePopulateCacheFromState(new Map([
+        [legacy, { docId: "legacy", mtimeMs: 1 }],
+        [denied, { docId: "denied", mtimeMs: 2 }],
+      ]));
+      const accessMock = vi.mocked(access);
+      accessMock.mockClear();
+      await accessMock.withImplementation(async (filePath) => {
+        const code = filePath === legacy ? "ENOENT" : "EPERM";
+        throw Object.assign(new Error(code), { code });
+      }, async () => {
+        await indexer.scanOnce();
+        expect(accessMock).toHaveBeenCalledExactlyOnceWith(denied);
+      });
+      expect(client.removeDocument).not.toHaveBeenCalled();
+      expect(removedFromState).not.toHaveBeenCalled();
+      expect(indexer.getIndexedEntries()).toEqual([
+        { filePath: legacy, docId: "legacy", mtimeMs: 1 },
+        { filePath: denied, docId: "denied", mtimeMs: 2 },
+      ]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 

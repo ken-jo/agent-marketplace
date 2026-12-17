@@ -2,6 +2,23 @@
 // indexer-control.js 의 렌더링/IPC 로직과 분리해 단위 테스트(test/indexerControl.test.ts)
 // 에서도 import 해서 검증할 수 있도록 별도 모듈로 추출.
 
+export function readIndexerToolResult(result) {
+  if (result.isError) {
+    throw new Error(result.content?.filter(c => c.type === "text").map(c => c.text).join("\n") || "Tool failed");
+  }
+  const text = result.content?.find(c => c.type === "text")?.text;
+  return result.structuredContent !== undefined
+    ? result.structuredContent
+    : text === undefined ? result : JSON.parse(text);
+}
+
+export function requireFolderOperationSuccess(result) {
+  if (typeof result?.error === "string" && typeof result.code === "string") {
+    throw Object.assign(new Error(result.error), { code: result.code });
+  }
+  return result;
+}
+
 export const FILE_ICONS = {
   pdf: "\u{1F4C4}",
   md: "\u{1F4DD}",

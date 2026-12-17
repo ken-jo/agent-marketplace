@@ -119,6 +119,22 @@ def test_runtime_info_reports_the_document_count(handlers: Dict[str, Any]) -> No
     assert info["document_count"] == 1
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows file attributes")
+def test_reparse_metadata_reads_only_inside_worker_roots(
+    handlers: Dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(w, "_ALLOWED_ROOTS_RUNTIME", None)
+    approved = tmp_path.resolve() / "approved"
+    approved.mkdir()
+    file = approved / "ordinary.md"
+    file.write_text("# fixture", encoding="utf-8")
+    _call(handlers, "runtime_allowed_roots", {"roots": [str(approved)]})
+    assert _call(handlers, "runtime_is_reparse_point", {"path": str(file)}) == {"reparse": False}
+    with pytest.raises(sc.RequestError) as refusal:
+        _call(handlers, "runtime_is_reparse_point", {"path": str(approved.with_name("approved-sibling"))})
+    assert refusal.value.code == w.PATH_NOT_ALLOWED
+
+
 def test_documents_list_pages_by_cursor_and_validates_its_params(handlers: Dict[str, Any]) -> None:
     assert _call(handlers, "documents_list") == {"documents": [{"doc_id": "d1", "path": "/x"}], "next_after": None}
     with pytest.raises(sc.RequestError) as excinfo:

@@ -38,6 +38,7 @@ export const WORKER_METHODS = {
   health: "worker_health",
   runtimeInfo: "runtime_info",
   allowedRoots: "runtime_allowed_roots",
+  isReparsePoint: "runtime_is_reparse_point",
   reindex: "indexer_reindex",
   reconcile: "indexer_reconcile",
   listDocuments: "documents_list",
@@ -609,6 +610,14 @@ export class WorkerClient implements WorkerSearchClient, KnowledgeWorkerClient {
    */
   async setAllowedRoots(roots: string[]): Promise<{ roots: string[]; count: number }> {
     return this.call<{ roots: string[]; count: number }>(WORKER_METHODS.allowedRoots, { roots });
+  }
+
+  async isReparsePoint(path: string): Promise<boolean> {
+    const result = await this.call<{ reparse: boolean }>(WORKER_METHODS.isReparsePoint, { path });
+    if (typeof result?.reparse !== "boolean") {
+      throw new WorkerCallError("runtime_is_reparse_point returned invalid metadata", "worker-contract");
+    }
+    return result.reparse;
   }
 
   /** worker_health — true once the worker answers with its stores open. */
