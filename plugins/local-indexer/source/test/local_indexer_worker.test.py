@@ -9,9 +9,12 @@ import io
 import json
 import logging
 import os
+import sqlite3
 import sys
 import threading
 import time
+import zipfile
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -815,6 +818,60 @@ def test_restricted_parse_denial_refuses_without_replacing_existing_index(
             _call(handlers, "indexer_reindex", {"file_path": str(path)})
         assert excinfo.value.code == w.SOURCE_READ_DENIED
         assert indexer.get_document(doc_id) == before
+    finally:
+        indexer.close()
+
+
+@pytest.mark.parametrize("denial_errno, wrapped", [(errno.EPERM, False), (errno.EACCES, True)])
+def test_restricted_embedded_image_source_denial_preserves_document_and_captions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, denial_errno: int, wrapped: bool
+) -> None:
+    indexer = _plain_indexer(tmp_path)
+    path = tmp_path.resolve() / "captioned.docx"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("word/media/image.png", b"fixture image")
+    monkeypatch.setattr(w, "_ALLOWED_ROOTS_RUNTIME", None)
+    monkeypatch.setattr(w, "_RESTRICTED_ROOTS_RUNTIME", False)
+    parsed = []
+
+    def parse_text(source: str) -> Any:
+        parsed.append(Path(source).read_bytes())
+        return [(1, f"Document text, parse {len(parsed)}")], 1
+
+    def denied_zip_open(source: str) -> Any:
+        denial = PermissionError(denial_errno, "Source read denied", source)
+        if wrapped:
+            raise RuntimeError("Image parser could not reopen source") from denial
+        raise denial
+
+    def raw_chunks(doc_id: str) -> list[tuple[str, str]]:
+        with closing(sqlite3.connect(indexer.sqlite_path)) as conn:
+            return conn.execute(
+                "SELECT chunk_id, raw_text FROM chunks WHERE doc_id = ? ORDER BY chunk_index",
+                (doc_id,),
+            ).fetchall()
+
+    monkeypatch.setattr(indexer, "_parse_docx", parse_text)
+    monkeypatch.setattr(indexer, "_caption_one", lambda _path: "Existing image caption")
+    state = w.AppState(indexer=indexer, search=FakeSearch(), runtime_info={})
+    handlers = w.build_handlers(state)
+    try:
+        _call(handlers, "runtime_allowed_roots", {"roots": [str(path.parent)], "restricted": True})
+        _call(handlers, "indexer_set_image_captioning", {"enabled": True})
+        result = _call(handlers, "indexer_reindex", {"file_path": str(path)})
+        assert result["status"] == "indexed"
+        doc_id = result["doc_id"]
+        before = indexer.get_document(doc_id)
+        before_chunks = raw_chunks(doc_id)
+        assert any("Existing image caption" in text for _, text in before_chunks)
+
+        monkeypatch.setattr(zipfile, "ZipFile", denied_zip_open)
+        with pytest.raises(sc.RequestError) as excinfo:
+            _call(handlers, "indexer_reindex", {"file_path": str(path)})
+        assert len(parsed) == 2
+        assert excinfo.value.code == w.SOURCE_READ_DENIED
+        assert indexer.get_document(doc_id) == before
+        assert raw_chunks(doc_id) == before_chunks
     finally:
         indexer.close()
 

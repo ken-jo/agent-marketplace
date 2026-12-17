@@ -554,6 +554,86 @@ describe("hostPlugin createPlugin", () => {
     }
   });
 
+  it.runIf(process.platform === "win32")("leaves registration unchanged when the worker exits before the add summary walk", async () => {
+    const approved = join(fixtureUserHome(hostRoot), "Approved");
+    const workspace = join(hostRoot, "plugin-data", ".local-indexer-workspace");
+    const foldersPath = join(workspace, "folders.json");
+    await mkdir(approved, { recursive: true });
+    await mkdir(workspace, { recursive: true });
+    await writeFile(foldersPath, JSON.stringify({ folders: [] }));
+    const { ctx, events } = makeContext(hostRoot);
+    ctx.hostApi.listApprovedDirectoryReads.mockResolvedValue([approved]);
+    const plugin = await createPlugin(ctx);
+    try {
+      await plugin.onPublished();
+      const worker = localIndexerPluginInstances.at(-1)!;
+      statSizeOverride = (path, size) => {
+        if (path === approved) worker.started = false;
+        return size;
+      };
+      isReparsePointMock.mockImplementation(async () => {
+        if (!worker.started) throw new Error("Worker detached");
+        return false;
+      });
+
+      await expect(plugin.handlers.index_folders({ action: "add", folder: approved }))
+        .resolves.toMatchObject({ code: "plugin-read-root-unverified" });
+      expect(JSON.parse(await readFile(foldersPath, "utf8"))).toEqual({ folders: [] });
+      expect(events.map(([kind]) => kind)).not.toContain("index.folders.changed");
+
+      statSizeOverride = null;
+      await expect(plugin.handlers.index_folders({ action: "add", folder: approved }))
+        .resolves.toMatchObject({ added: true, folders: [approved], summary: { status: "empty" } });
+      expect(JSON.parse(await readFile(foldersPath, "utf8"))).toEqual({ folders: [approved] });
+    } finally {
+      await plugin.stop();
+    }
+  });
+
+  it.runIf(process.platform === "win32")("lists approved folders after a worker exit and falls back to saved state if restart fails", async () => {
+    const approved = join(fixtureUserHome(hostRoot), "Approved");
+    const file = join(approved, "a.md");
+    const workspace = join(hostRoot, "plugin-data", ".local-indexer-workspace");
+    await mkdir(approved, { recursive: true });
+    await writeFile(file, "# fixture");
+    await writeFile(join(approved, "new.md"), "# pending");
+    await mkdir(workspace, { recursive: true });
+    const mtimeMs = (await stat(file)).mtimeMs;
+    await writeFile(join(workspace, "index-state.json"), JSON.stringify({
+      version: 1,
+      entries: { [file]: { docId: "d1", mtimeMs, chunkHash: "mtime-only", indexedAt: "2025-01-01T00:00:00Z" } },
+    }));
+    mockDocuments[0]!.path = file;
+    const { ctx } = makeContext(hostRoot, { scanFolders: [approved] });
+    ctx.hostApi.listApprovedDirectoryReads.mockResolvedValue([approved]);
+    const plugin = await createPlugin(ctx);
+    try {
+      await plugin.onPublished();
+      const worker = localIndexerPluginInstances.at(-1)!;
+      isReparsePointMock.mockImplementation(async () => {
+        if (!worker.started) throw new Error("Worker detached");
+        return false;
+      });
+      worker.started = false;
+      localIndexerStartMock.mockRejectedValueOnce(new Error("Worker restart failed"));
+      await expect(plugin.handlers.index_folders()).resolves.toMatchObject({
+        folders: [approved],
+        summaries: [{ folder: approved, status: "indexed", indexedFiles: 1, approximate: true }],
+      });
+      expect(localIndexerStartMock).toHaveBeenCalledTimes(2);
+      expect(isReparsePointMock).not.toHaveBeenCalled();
+
+      await expect(plugin.handlers.index_folders()).resolves.toMatchObject({
+        folders: [approved],
+        summaries: [{ folder: approved, totalFiles: 2, indexedFiles: 1, newFiles: 1 }],
+      });
+      expect(localIndexerStartMock).toHaveBeenCalledTimes(3);
+      expect(isReparsePointMock).toHaveBeenCalledWith(approved);
+    } finally {
+      await plugin.stop();
+    }
+  });
+
   it("seeds only granted DB rows and state entries at startup and rebuild", async () => {
     const approved = join(fixtureUserHome(hostRoot), "Approved");
     const next = join(fixtureUserHome(hostRoot), "Next");
@@ -809,12 +889,13 @@ describe("hostPlugin createPlugin", () => {
     }
   });
 
-  it("surfaces a worker parse denial as a named refusal without deleting the index", async () => {
+  it.each(["md", "docx"])("surfaces a worker source-read denial for %s without deleting the index", async (docType) => {
     const approved = join(fixtureUserHome(hostRoot), "Approved");
-    const file = join(approved, "existing.md");
+    const docName = `existing.${docType}`;
+    const file = join(approved, docName);
     await mkdir(approved, { recursive: true });
     await writeFile(file, "# existing");
-    mockDocuments = [{ id: "existing", doc_id: "existing", doc_name: "existing.md", doc_type: "md", type: "md", path: file }];
+    mockDocuments = [{ id: "existing", doc_id: "existing", doc_name: docName, doc_type: docType, type: docType, path: file }];
     const { ctx } = makeContext(hostRoot, { scanFolders: [approved] });
     ctx.hostApi.listApprovedDirectoryReads.mockResolvedValue([approved]);
     const plugin = await createPlugin(ctx);

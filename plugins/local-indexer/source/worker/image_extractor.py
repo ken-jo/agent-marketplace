@@ -22,9 +22,19 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
+
+if __package__:
+    from .source_read import is_source_read_denial
+else:
+    from source_read import is_source_read_denial
+
+
+class ImageCacheError(Exception):
+    """An image could not be cached in the workspace."""
 
 
 @dataclass
@@ -80,14 +90,17 @@ def _write_image_bytes(
     # inside cache_dir. This is defence-in-depth against an extractor
     # that ever decides to inject `..` into the path (none does today,
     # but a future parser might).
-    resolved = path.resolve()
-    cache_resolved = cache_dir.resolve()
     try:
-        resolved.relative_to(cache_resolved)
-    except ValueError as exc:
-        raise ValueError(f"image path escapes cache_dir: {resolved}") from exc
-    if not path.exists() or path.stat().st_size != len(data):
-        path.write_bytes(data)
+        resolved = path.resolve()
+        cache_resolved = cache_dir.resolve()
+        try:
+            resolved.relative_to(cache_resolved)
+        except ValueError as exc:
+            raise ValueError(f"image path escapes cache_dir: {resolved}") from exc
+        if not path.exists() or path.stat().st_size != len(data):
+            path.write_bytes(data)
+    except OSError as exc:
+        raise ImageCacheError(str(exc)) from exc
     return ExtractedImage(
         page=page,
         index_in_page=index,
@@ -158,7 +171,7 @@ def _extract_pptx(path: str, cache_dir: Path) -> List[ExtractedImage]:
 
 
 # ── PDF ────────────────────────────────────────────────────────────
-def _extract_pdf(path: str, cache_dir: Path) -> List[ExtractedImage]:
+def _extract_pdf(path: str, cache_dir: Path, *, restricted_read: bool) -> List[ExtractedImage]:
     """Use PyMuPDF (already a project dep) to dump every embedded image.
 
     We use ``page.get_images(full=True)`` + ``Document.extract_image(xref)``
@@ -177,7 +190,9 @@ def _extract_pdf(path: str, cache_dir: Path) -> List[ExtractedImage]:
                 xref = info[0]
                 try:
                     data = doc.extract_image(xref)
-                except Exception:
+                except Exception as exc:
+                    if restricted_read and is_source_read_denial(exc):
+                        raise
                     continue
                 blob = data.get("image")
                 ext = (data.get("ext") or "png").lower()
@@ -217,7 +232,7 @@ def _extract_docx(path: str, cache_dir: Path) -> List[ExtractedImage]:
 
 
 # ── XLSX ───────────────────────────────────────────────────────────
-def _extract_xlsx(path: str, cache_dir: Path) -> List[ExtractedImage]:
+def _extract_xlsx(path: str, cache_dir: Path, *, restricted_read: bool) -> List[ExtractedImage]:
     """openpyxl tracks images per-worksheet on ``ws._images``. Each entry
     is an ``OpenpyxlImage`` whose underlying PIL ``Image`` we re-encode
     to PNG so the captioner has a predictable format."""
@@ -235,7 +250,9 @@ def _extract_xlsx(path: str, cache_dir: Path) -> List[ExtractedImage]:
                     continue
                 pil.save(buf, format="PNG")
                 blob = buf.getvalue()
-            except Exception:
+            except Exception as exc:
+                if restricted_read and is_source_read_denial(exc):
+                    raise
                 continue
             out.append(_write_image_bytes(cache_dir, sheet_idx, img_idx, blob, ".png"))
     return out
@@ -257,7 +274,9 @@ def _extract_standalone(path: str, cache_dir: Path) -> List[ExtractedImage]:
 
 
 # ── Public dispatch ────────────────────────────────────────────────
-def extract_images(path: str, doc_type: str, workspace: str) -> List[ExtractedImage]:
+def extract_images(
+    path: str, doc_type: str, workspace: str, *, restricted_read: bool = False
+) -> List[ExtractedImage]:
     """Return every image associated with ``path``.
 
     ``doc_type`` is the same shorthand used by the indexer
@@ -265,21 +284,32 @@ def extract_images(path: str, doc_type: str, workspace: str) -> List[ExtractedIm
     types return an empty list so callers can unconditionally call this
     function and skip the captioning loop when nothing comes back.
     """
-    if not os.path.isfile(path):
+    try:
+        # isfile() hides stat permission errors before the extractor can report them.
+        is_file = stat.S_ISREG(os.stat(path).st_mode) if restricted_read else os.path.isfile(path)
+    except OSError as exc:
+        if is_source_read_denial(exc):
+            raise
+        return []
+    if not is_file:
         return []
     cache_dir = _doc_cache_dir(workspace, path)
     try:
         if doc_type == "pptx":
             return _extract_pptx(path, cache_dir)
         if doc_type == "pdf":
-            return _extract_pdf(path, cache_dir)
+            return _extract_pdf(path, cache_dir, restricted_read=restricted_read)
         if doc_type == "docx":
             return _extract_docx(path, cache_dir)
         if doc_type == "xlsx":
-            return _extract_xlsx(path, cache_dir)
+            return _extract_xlsx(path, cache_dir, restricted_read=restricted_read)
         if doc_type == "image":
             return _extract_standalone(path, cache_dir)
-    except Exception:
+    except ImageCacheError:
+        return []
+    except Exception as exc:
+        if restricted_read and is_source_read_denial(exc):
+            raise
         # Extraction failures are best-effort — we never want a corrupt
         # image-bearing doc to fail the whole indexing pass. The caller
         # logs and proceeds with text-only indexing.

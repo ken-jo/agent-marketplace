@@ -2342,37 +2342,6 @@ export default async function createPlugin(context: PluginRuntimeContext) {
     const mergedState = stateByPath ?? (await loadMergedIndexState());
     const folderStateEntries = [...mergedState.entries()].filter(([filePath]) => isWithinFolder(filePath, folderPath));
 
-    try {
-      const metadata = await stat(folderPath);
-      if (!metadata.isDirectory()) {
-        throw new Error("not a directory");
-      }
-    } catch (err) {
-      const refusal = asFolderIoRefusal(err);
-      if (refusal) throw refusal;
-      const summary: FolderIndexSummary = {
-        folder: folderPath,
-        status: "missing",
-        totalFiles: 0,
-        indexedFiles: 0,
-        staleFiles: 0,
-        newFiles: 0,
-        missingFiles: folderStateEntries.length,
-        pendingFiles: folderStateEntries.length,
-      };
-      folderSummaryCache.set(cacheKey, {
-        summary,
-        cachedAt: Date.now(),
-        version: folderSummaryVersion,
-      });
-      return summary;
-    }
-
-    await loadImageSettings();
-    const imageEmbeddingEnabled = isImageEmbeddingEnabled();
-
-    let currentFiles: Array<{ filePath: string; mtimeMs: number }>;
-    let visibleFiles: Array<{ filePath: string; mtimeMs: number }>;
     if (quickMode) {
       // 주의: quick path 는 디스크를 걷지 않으므로 "indexed state 에 들어있는
       // 파일 수" 만 안다. 디스크에 새로 추가된 파일은 newFiles 로 잡히지
@@ -2407,6 +2376,37 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       return summary;
     }
 
+    try {
+      const metadata = await stat(folderPath);
+      if (!metadata.isDirectory()) {
+        throw new Error("not a directory");
+      }
+    } catch (err) {
+      const refusal = asFolderIoRefusal(err);
+      if (refusal) throw refusal;
+      const summary: FolderIndexSummary = {
+        folder: folderPath,
+        status: "missing",
+        totalFiles: 0,
+        indexedFiles: 0,
+        staleFiles: 0,
+        newFiles: 0,
+        missingFiles: folderStateEntries.length,
+        pendingFiles: folderStateEntries.length,
+      };
+      folderSummaryCache.set(cacheKey, {
+        summary,
+        cachedAt: Date.now(),
+        version: folderSummaryVersion,
+      });
+      return summary;
+    }
+
+    await loadImageSettings();
+    const imageEmbeddingEnabled = isImageEmbeddingEnabled();
+
+    let currentFiles: Array<{ filePath: string; mtimeMs: number }>;
+    let visibleFiles: Array<{ filePath: string; mtimeMs: number }>;
     try {
       ({ files: currentFiles } = await listIndexableFiles(folderPath, {
         includeImages: imageEmbeddingEnabled,
@@ -4310,8 +4310,8 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       },
 
       index_folders: async () => {
-        // worker가 아직 미시작이면 여기서 시작 (UI 로드 타이밍 경쟁 방지)
-        if (!started) {
+        // Start a missing worker before building summaries that need it.
+        if (!started || !plugin.isRunning) {
           try {
             await ensureStarted();
           } catch {
@@ -4328,7 +4328,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         // - listDocuments() 실패 (ECONNREFUSED, crash 등) → IndexState 폴백 (데이터 유실 방지)
         // - worker 미실행 → IndexState 폴백 (오프라인 표시)
         let stateByPath: Map<string, { docId: string; mtimeMs: number; indexedAt: string }>;
-        if (started) {
+        if (plugin.isRunning) {
           let dbState: Map<string, { docId: string; mtimeMs: number; indexedAt: string }> = new Map();
           let dbFailed = false;
           try {
@@ -4374,7 +4374,9 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         const summaries = await Promise.all(
           folders.map(async (folder): Promise<FolderIndexSummary> => {
             try {
-              return await buildFolderSummary(folder, stateByPath);
+              return await buildFolderSummary(folder, stateByPath, {
+                quick: isDropReparsePoint !== undefined && !plugin.isRunning,
+              });
             } catch (err) {
               const refusal = asFolderIoRefusal(err);
               if (!refusal) throw err;
@@ -4606,27 +4608,40 @@ export default async function createPlugin(context: PluginRuntimeContext) {
           throw new Error(`성능 보호: '${absPath}'는 변경 이벤트가 너무 많은 경로라 실시간 인덱싱 폴더로 추가할 수 없습니다.`);
         }
         return withFoldersLock(async () => {
+          if (isDropReparsePoint && (!started || !plugin.isRunning)) {
+            await startWithFoldersLockHeld();
+          }
           const folders = await loadPersistedFolders();
           if (folders.includes(absPath)) {
             const summary = await buildFolderSummary(absPath);
             return { folders, added: false, message: "이미 등록된 폴더입니다.", summary };
           }
+          // Complete worker-backed verification before committing the registration.
+          invalidateFolderSummaryCache(absPath);
+          const summary = await buildFolderSummary(absPath);
+          if (isDropReparsePoint && !plugin.isRunning) {
+            throw new Error("Local Indexer worker exited while preparing the folder. Retry the add.");
+          }
           folders.push(absPath);
           await persistFolders(folders);
           invalidateFolderSummaryCache();
-          if (started) {
-            // Worker 허용 루트를 먼저 갱신해야 rebuild 직후의 scanOnce()가
-            // 새 폴더의 파일을 indexer_reindex에 넣을 때 거부되지 않음.
-            await syncAllowedRootsToWorker(folders);
-            // IndexState 먼저 → DB로 보충 (이미 인덱싱된 파일 재스캔 방지).
-            const addFolderState = await loadMergedIndexState().catch(() => new Map());
-            let existingDocs: LocalIndexerDocumentMeta[] = [];
+          if (plugin.isRunning) {
             try {
-              existingDocs = uniqueDocuments((await plugin.listDocuments()) as LocalIndexerDocumentMeta[]);
-            } catch { /* 실패 시 IndexState만 사용 */ }
-            await rebuildIndexer(folders, existingDocs, addFolderState);
-            if (realtimeWatchEnabled) {
-              await autoIndexer.ensureWatching();
+              // Worker 허용 루트를 먼저 갱신해야 rebuild 직후의 scanOnce()가
+              // 새 폴더의 파일을 indexer_reindex에 넣을 때 거부되지 않음.
+              await syncAllowedRootsToWorker(folders);
+              // IndexState 먼저 → DB로 보충 (이미 인덱싱된 파일 재스캔 방지).
+              const addFolderState = await loadMergedIndexState().catch(() => new Map());
+              let existingDocs: LocalIndexerDocumentMeta[] = [];
+              try {
+                existingDocs = uniqueDocuments((await plugin.listDocuments()) as LocalIndexerDocumentMeta[]);
+              } catch { /* 실패 시 IndexState만 사용 */ }
+              await rebuildIndexer(folders, existingDocs, addFolderState);
+              if (realtimeWatchEnabled && plugin.isRunning) {
+                await autoIndexer.ensureWatching();
+              }
+            } catch (err) {
+              console.error("warn", "index_add_folder.refresh_failed", { error: errorLogFields(err) });
             }
           }
           emitFolderChange({
@@ -4635,7 +4650,6 @@ export default async function createPlugin(context: PluginRuntimeContext) {
             message: `폴더 추가: ${absPath}`,
           });
           console.error("info", "index_add_folder", { total: folders.length });
-          const summary = await buildFolderSummary(absPath);
           return { folders, added: true, message: `폴더 추가: ${absPath}`, summary };
         });
       },

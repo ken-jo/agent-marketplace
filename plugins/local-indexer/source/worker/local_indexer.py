@@ -33,6 +33,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+if __package__:
+    from .source_read import caused_by_os_error, is_source_read_denial
+else:
+    from source_read import caused_by_os_error, is_source_read_denial
+
 try:  # pragma: no cover - optional
     import structlog  # type: ignore
 
@@ -77,17 +82,6 @@ class Chunk:
     content_ko: str = ""
 
 
-def _caused_by_os_error(exc: BaseException, errnos: Optional[set[int]] = None) -> bool:
-    seen = set()
-    current: Optional[BaseException] = exc
-    while current is not None and id(current) not in seen:
-        if isinstance(current, OSError) and (errnos is None or current.errno in errnos):
-            return True
-        seen.add(id(current))
-        current = current.__cause__ or current.__context__
-    return False
-
-
 def parse_failure_kind(path: str, exc: BaseException, *, restricted_read: bool = False) -> str:
     """Why parsing ``path`` raised ``exc``: "io" or "unparseable".
 
@@ -96,9 +90,9 @@ def parse_failure_kind(path: str, exc: BaseException, *, restricted_read: bool =
     errors, so a parser error alone does not prove the file is corrupt.
     "unparseable" only when every byte reads and the parser still failed.
     """
-    if restricted_read and _caused_by_os_error(exc, {errno.EACCES, errno.EPERM}):
+    if restricted_read and is_source_read_denial(exc):
         raise PermissionError(errno.EACCES, "Source read denied", path) from exc
-    if _caused_by_os_error(exc):
+    if caused_by_os_error(exc):
         return "io"
     try:
         with open(path, "rb") as handle:
@@ -397,9 +391,9 @@ class LocalIndexer:
         except Exception:  # pragma: no cover - dep guard
             CaptionError = type("CaptionError", (Exception,), {})  # type: ignore[misc,assignment]
         try:
-            paged_content, page_count = self._parse(abs_path, doc_type)
+            paged_content, page_count = self._parse(abs_path, doc_type, restricted_read=restricted_read)
         except CaptionError as exc:
-            if restricted_read and _caused_by_os_error(exc, {errno.EACCES, errno.EPERM}):
+            if restricted_read and is_source_read_denial(exc):
                 raise PermissionError(errno.EACCES, "Source read denied", abs_path) from exc
             self._mark_failed(doc_id, abs_path, doc_name, doc_type, mtime_ms)
             return IndexResult(
@@ -950,7 +944,9 @@ class LocalIndexer:
             return "image"
         return _SUPPORTED_EXT.get(ext, "txt")
 
-    def _parse(self, path: str, doc_type: str) -> Tuple[List[Tuple[int, str]], Optional[int]]:
+    def _parse(
+        self, path: str, doc_type: str, *, restricted_read: bool = False
+    ) -> Tuple[List[Tuple[int, str]], Optional[int]]:
         """Returns ([(page_num, page_text), ...], total_page_count).
         page_num is 1-indexed. Files without real page concepts return [(1, full_text)].
 
@@ -987,7 +983,7 @@ class LocalIndexer:
             pages, count = [(1, text)], None
 
         if self._image_caption_enabled and doc_type in ("pdf", "pptx", "docx", "xlsx"):
-            pages = self._merge_image_captions(path, doc_type, pages)
+            pages = self._merge_image_captions(path, doc_type, pages, restricted_read=restricted_read)
         return pages, count
 
     def _parse_image(self, path: str) -> Tuple[List[Tuple[int, str]], Optional[int]]:
@@ -1094,6 +1090,8 @@ class LocalIndexer:
         path: str,
         doc_type: str,
         pages: List[Tuple[int, str]],
+        *,
+        restricted_read: bool = False,
     ) -> List[Tuple[int, str]]:
         """Caption every embedded image and append to its host page.
 
@@ -1112,7 +1110,7 @@ class LocalIndexer:
         except Exception as exc:  # pragma: no cover - dep guard
             _info(log, "indexer.extract.import_failed", error=str(exc))
             return pages
-        images = extract_images(path, doc_type, self.workspace)
+        images = extract_images(path, doc_type, self.workspace, restricted_read=restricted_read)
         if not images:
             return pages
 

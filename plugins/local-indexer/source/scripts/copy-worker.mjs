@@ -70,6 +70,7 @@ const REQUIRED_FILES = [
   "korean_tokenizer.py",
   "embedding_client.py",
   "image_captioner.py",
+  "source_read.py",
   "user_dict_loader.py",
   "schema.sql",
 ];
