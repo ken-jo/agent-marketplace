@@ -2377,6 +2377,8 @@ export default async function createPlugin(context: PluginRuntimeContext) {
     }
 
     try {
+      // Inspect approved roots before stat follows links. The walk verifies the root again.
+      await inspectSourceComponent?.(folderPath);
       const metadata = await stat(folderPath);
       if (!metadata.isDirectory()) {
         throw new Error("not a directory");

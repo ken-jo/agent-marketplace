@@ -685,6 +685,29 @@ describe("hostPlugin createPlugin", () => {
     }
   });
 
+  it.runIf(process.platform === "win32")("reports a dangling approved junction root as a reparse refusal", async () => {
+    const approved = join(fixtureUserHome(hostRoot), "Approved");
+    const target = join(hostRoot, "target");
+    await mkdir(approved, { recursive: true });
+    await mkdir(target);
+    const { ctx } = makeContext(hostRoot, { scanFolders: [approved] });
+    ctx.hostApi.listApprovedDirectoryReads.mockResolvedValue([approved]);
+    const plugin = await createPlugin(ctx);
+    try {
+      await plugin.onPublished();
+      await rm(approved, { recursive: true });
+      await symlink(target, approved, "junction");
+      await rm(target, { recursive: true });
+      isReparsePointMock.mockImplementation(async (path) => path === approved);
+
+      await expect(plugin.handlers.index_folders()).resolves.toMatchObject({
+        summaries: [{ folder: approved, status: "read_refused", code: "plugin-read-root-reparse" }],
+      });
+    } finally {
+      await plugin.stop();
+    }
+  });
+
   it("seeds only granted DB rows and state entries at startup and rebuild", async () => {
     const approved = join(fixtureUserHome(hostRoot), "Approved");
     const next = join(fixtureUserHome(hostRoot), "Next");
