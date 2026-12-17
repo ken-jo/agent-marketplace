@@ -11,6 +11,8 @@ import {
   getScanStatusText,
   isScanLocked,
   normalizeScanProgress,
+  readIndexerToolResult,
+  requireFolderOperationSuccess,
 } from "./indexer-state.js";
 import { showFolderPreviewModal } from "./folder-preview-modal.js";
 import { App } from "@modelcontextprotocol/ext-apps";
@@ -182,6 +184,7 @@ const FOLDER_STATUS_LABELS = Object.freeze({
   needs_scan: "\uC2A4\uCE94 \uD544\uC694",
   images_disabled: "\uC774\uBBF8\uC9C0 \uCEA1\uC158 \uAEBC\uC9D0",
   missing: "\uB204\uB77D",
+  read_refused: "읽기 승인 필요",
   empty: "\uBE44\uC5B4 \uC788\uC74C",
   unknown: "\uC54C \uC218 \uC5C6\uC74C",
 });
@@ -195,10 +198,7 @@ export async function mount(context) {
   const callTool = async (name, args = {}) => {
     if (disposed) throw new Error("View disposed");
     const result = await app.callServerTool({ name, arguments: args }, { signal: waitAbort.signal });
-    if (result.isError) throw new Error(result.content?.filter(c => c.type === "text").map(c => c.text).join("\n") || "Tool failed");
-    if (result.structuredContent !== undefined) return result.structuredContent;
-    const text = result.content?.find(c => c.type === "text")?.text;
-    return text === undefined ? result : JSON.parse(text);
+    return readIndexerToolResult(result);
   };
   root.innerHTML = createMarkup();
   const scope = root.querySelector(".ave-local-indexer-ui");
@@ -610,7 +610,7 @@ export async function mount(context) {
       const meta = document.createElement("div");
       meta.className = "folder-meta";
       const countSpan = document.createElement("span");
-      countSpan.textContent = `${displayIndexed} / ${displayTotal} 색인됨${failedNote}`;
+      countSpan.textContent = summary.error ?? `${displayIndexed} / ${displayTotal} 색인됨${failedNote}`;
       meta.appendChild(countSpan);
       if (ts) {
         const dot = document.createElement("span");
@@ -625,7 +625,7 @@ export async function mount(context) {
 
       const actions = document.createElement("div");
       actions.className = "folder-actions";
-      if (showRefresh) {
+      if (showRefresh && !summary.error) {
         const refreshBtn = document.createElement("button");
         refreshBtn.className = "sm ghost";
         refreshBtn.setAttribute("data-refresh-folder", summary.folder);
@@ -657,7 +657,7 @@ export async function mount(context) {
         if (!folder || isScanLocked(scanProgress)) return;
         setStatus("Removing folder...");
         try {
-          const res = await callTool("index_folders", { action: "remove", folder });
+          const res = requireFolderOperationSuccess(await callTool("index_folders", { action: "remove", folder }));
           await loadFolders();
           setStatus(res.message || "Folder removed.");
           void refreshDocuments({ quiet: true });
@@ -672,7 +672,7 @@ export async function mount(context) {
         if (!folder || isScanLocked(scanProgress)) return;
         setStatus("Refreshing folder...");
         try {
-          const res = await callTool("index_scan", { folder });
+          const res = requireFolderOperationSuccess(await callTool("index_scan", { folder }));
           await loadFolders();
           void refreshDocuments({ quiet: true });
           setStatus(res.message || "Folder refreshed.");
@@ -1060,7 +1060,7 @@ export async function mount(context) {
     let lastError;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
-        return await callTool(toolName, payload);
+        return requireFolderOperationSuccess(await callTool(toolName, payload));
       } catch (error) {
         lastError = error;
         if (attempt === maxAttempts || !isTransientError(error)) {

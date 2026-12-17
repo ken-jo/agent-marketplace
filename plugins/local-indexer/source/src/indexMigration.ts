@@ -83,11 +83,9 @@ export interface LegacyManifest {
  * attempt is not counted.
  */
 export class MigrationDeferred extends Error {
-  readonly kind: "index-busy" | "no-space";
-  constructor(kind: "index-busy" | "no-space", message: string) {
+  constructor(readonly kind: "index-busy" | "no-space" | "folder-read-refused", message: string) {
     super(message);
     this.name = "MigrationDeferred";
-    this.kind = kind;
   }
 }
 
@@ -147,7 +145,7 @@ export interface IndexMigrationStatus {
   /** True once the attempts are used up: no further automatic rebuild. */
   retriesExhausted?: boolean;
   /** Set when the attempt waited on something outside the rebuild (not counted). */
-  deferred?: "index-busy" | "no-space";
+  deferred?: MigrationDeferred["kind"];
   /** Set once the scan finished. */
   scan?: {
     scanned: number;

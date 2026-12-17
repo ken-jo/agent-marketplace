@@ -97,6 +97,8 @@ function createIdleProgress(message = "Ready"): ScanProgressSnapshot {
 export class FolderAutoIndexer {
   private readonly client: FolderAutoIndexerOptions["client"];
   private readonly folders: string[];
+  private readonly resolveScanPath: FolderAutoIndexerOptions["resolveScanPath"];
+  private readonly readRefusal: FolderAutoIndexerOptions["readRefusal"];
   private readonly extensions: Set<string> | null; // null = use global defaults
   private readonly mtimeByPath = new Map<string, number>();
   private readonly docIdByPath = new Map<string, string>();
@@ -123,6 +125,8 @@ export class FolderAutoIndexer {
   constructor(options: FolderAutoIndexerOptions) {
     this.client = options.client;
     this.folders = options.folders.map((folder) => resolve(folder));
+    this.resolveScanPath = options.resolveScanPath;
+    this.readRefusal = options.readRefusal;
     this.extensions = options.extensions ? new Set(options.extensions.map((e) => e.toLowerCase())) : null;
     this.ignored = [...DEFAULT_IGNORED, ...sanitizeIgnoredPatterns(options.ignored ?? [])];
     this.followSymlinks = options.followSymlinks ?? false;
@@ -349,12 +353,16 @@ export class FolderAutoIndexer {
             continue;
           }
           try {
-            const { mtimeMs } = await stat(filePath);
+            const probePath = this.resolveScanPath ? await this.resolveScanPath(filePath) : filePath;
+            if (probePath === undefined) continue;
+            const { mtimeMs } = await stat(probePath);
             if (Math.floor(knownMtime) < Math.floor(mtimeMs)) {
               files.push(filePath); // stale — 재인덱싱 필요
             }
             // else: up-to-date → skip
-          } catch {
+          } catch (err) {
+            const refusal = this.readRefusal?.(err);
+            if (refusal) throw refusal;
             // stat 실패 → skip
           }
         }
@@ -417,6 +425,8 @@ export class FolderAutoIndexer {
               }
             }
           } catch (err) {
+            const refusal = this.readRefusal?.(err);
+            if (refusal) throw refusal;
             failed += 1;
             const retryable = isTransientIndexFailure(err);
             if (retryable) failedTransient += 1;
@@ -463,11 +473,7 @@ export class FolderAutoIndexer {
 
         const stalePaths: string[] = [];
         for (const filePath of this.docIdByPath.keys()) {
-          try {
-            await access(filePath);
-          } catch {
-            stalePaths.push(filePath);
-          }
+          if (await this.isStalePath(filePath)) stalePaths.push(filePath);
         }
         for (const filePath of stalePaths) {
           const docId = this.docIdByPath.get(filePath);
@@ -630,7 +636,10 @@ export class FolderAutoIndexer {
   }
 
   private async handleUnlinkEvent(filePath: string): Promise<void> {
-    if (!(await this.isWithinConfiguredRoots(filePath))) {
+    const shouldRemove = this.resolveScanPath
+      ? await this.isStalePath(filePath)
+      : await this.isWithinConfiguredRoots(filePath);
+    if (!shouldRemove) {
       console.warn("[FolderAutoIndexer] unlink event outside configured roots dropped");
       return;
     }
@@ -659,7 +668,7 @@ export class FolderAutoIndexer {
 
   private async handleFileEvent(filePath: string): Promise<void> {
     if (!this.isSupportedFile(filePath)) return;
-    if (!(await this.isWithinConfiguredRoots(filePath))) {
+    if (!this.resolveScanPath && !(await this.isWithinConfiguredRoots(filePath))) {
       console.warn("[FolderAutoIndexer] file event outside configured roots dropped");
       return;
     }
@@ -685,8 +694,12 @@ export class FolderAutoIndexer {
   private async indexIfChanged(filePath: string): Promise<boolean> {
     let metadata: Awaited<ReturnType<typeof stat>>;
     try {
-      metadata = await stat(filePath);
-    } catch {
+      const probePath = this.resolveScanPath ? await this.resolveScanPath(filePath) : filePath;
+      if (probePath === undefined) return false;
+      metadata = await stat(probePath);
+    } catch (err) {
+      const refusal = this.readRefusal?.(err);
+      if (refusal) throw refusal;
       return false;
     }
     const currentMtime = metadata.mtimeMs;
@@ -700,6 +713,17 @@ export class FolderAutoIndexer {
     this.mtimeByPath.set(filePath, currentMtime);
     this.docIdByPath.set(filePath, docId);
     return true;
+  }
+
+  private async isStalePath(filePath: string): Promise<boolean> {
+    try {
+      const probePath = this.resolveScanPath ? await this.resolveScanPath(filePath) : filePath;
+      if (probePath !== undefined) await access(probePath);
+      return false;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      return !this.resolveScanPath || code === "ENOENT" || code === "ENOTDIR";
+    }
   }
 
   /**
@@ -757,7 +781,9 @@ export class FolderAutoIndexer {
     unreadable: string[],
   ): Promise<string[]> {
     try {
-      const entries = await readdir(dirPath, { withFileTypes: true });
+      const probePath = this.resolveScanPath ? await this.resolveScanPath(dirPath) : dirPath;
+      if (probePath === undefined) return [];
+      const entries = await readdir(probePath, { withFileTypes: true });
       const files: string[] = [];
       for (const entry of entries) {
         if (entry.isDirectory() && SKIP_DIR_NAMES.has(entry.name)) {
@@ -772,6 +798,8 @@ export class FolderAutoIndexer {
       }
       return files;
     } catch (err) {
+      const refusal = this.readRefusal?.(err);
+      if (refusal) throw refusal;
       console.warn("[FolderAutoIndexer] walkDir: readdir failed:", errorLogFields(err));
       unreadable.push(dirPath);
       return [];

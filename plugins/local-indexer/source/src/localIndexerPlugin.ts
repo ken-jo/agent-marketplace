@@ -136,7 +136,7 @@ export class LocalIndexerPlugin {
     if (line) this.options.onWorkerStderr?.(line);
   }
 
-  async start(locations: Pick<LocalIndexerWorkerOptions, "workspace" | "allowedRoots"> = this.options): Promise<void> {
+  async start(locations: Pick<LocalIndexerWorkerOptions, "workspace" | "allowedRoots" | "restrictedRoots"> = this.options): Promise<void> {
     if (this.workerHandle) return;
     if (this.startingPromise) {
       await this.startingPromise;
@@ -250,7 +250,7 @@ export class LocalIndexerPlugin {
     return (await this.workerClient.getPageContent(docId, pages)) as unknown as PageContentItem[];
   }
 
-  private async startInternal(locations: Pick<LocalIndexerWorkerOptions, "workspace" | "allowedRoots">): Promise<void> {
+  private async startInternal(locations: Pick<LocalIndexerWorkerOptions, "workspace" | "allowedRoots" | "restrictedRoots">): Promise<void> {
     // Worker is bundled into `dist/worker/` by `scripts/copy-worker.mjs` (build
     // step). The marketplace publish artifact only ships `dist/` + `plugin.json`,
     // so the sibling `worker/` directory used during local dev does not exist
@@ -412,7 +412,11 @@ export class LocalIndexerPlugin {
     // host(hostPlugin)는 single source of truth로서 scan folders + workspace +
     // ~/.ave 등 indexing 대상이 될 모든 경로를 명시한다.
     if (locations.allowedRoots && locations.allowedRoots.length > 0) {
-      env.AVE_INDEX_ALLOWED_ROOTS = locations.allowedRoots.join(pathDelimiter);
+      if (locations.restrictedRoots) {
+        env.AVE_INDEX_RESTRICTED_ROOTS = JSON.stringify(locations.allowedRoots);
+      } else {
+        env.AVE_INDEX_ALLOWED_ROOTS = locations.allowedRoots.join(pathDelimiter);
+      }
     }
 
     // §17 C1: corp-ca-loader가 ~/.ave/certs/corp-ca.pem을 생성했으면
@@ -435,6 +439,7 @@ export class LocalIndexerPlugin {
       env.CURL_CA_BUNDLE = corpCaPath;        // curl backend
       workerReadGrantPaths.push(corpCaPath);
     }
+    workerReadGrantPaths.push(...(this.options.approvedSourceRoots ?? []));
 
     // Host-mediated spawn over worker stdio control v1: the host resolves
     // this only after the worker answered `$/ai.agent-connector.ave/hello`. No socket, no port.

@@ -1,4 +1,4 @@
-import { lstat, mkdir, opendir, readFile, readdir, realpath, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, opendir, readFile, readdir, realpath, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { ChangeStream } from "./changeStream.js";
 import { createReadStream, createWriteStream, existsSync, readFileSync } from "node:fs";
 import { pipeline } from "node:stream/promises";
@@ -72,7 +72,10 @@ import {
   RESCAN_LEDGER_FILENAME,
 } from "./rescanSuggestion.js";
 import { LEGACY_MANIFEST_STAGE_DIR, LocalIndexerPlugin } from "./localIndexerPlugin.js";
-import { assertLegacySnapshotSize, errorLogFields, isTransientIndexFailure, WorkerIndexFailure } from "./workerClient.js";
+import {
+  assertLegacySnapshotSize, errorLogFields, isTransientIndexFailure, WorkerIndexFailure,
+  WorkerCallError, WORKER_PATH_NOT_ALLOWED, WORKER_SOURCE_READ_DENIED,
+} from "./workerClient.js";
 import {
   MigrationDeferred,
   migrateLegacyIndex,
@@ -87,7 +90,16 @@ import {
 import { LruCache } from "./lruCache.js";
 import { getIndexModeForPath, isImageFilePath, isIndexableFilePath } from "./indexingFiles.js";
 import { SKIP_DIR_NAMES } from "./skipDirs.js";
-import type { ApiKeyLease, PluginRuntimeContext } from "@ave/plugin-contract";
+import type { ApiKeyLease, PluginRuntimeContext, PluginWorkerSpec } from "@ave/plugin-contract";
+import type { ApprovedDirectoryReadHostApi } from "./host-contracts.js";
+import {
+  DirectoryReadRefusal,
+  directoryReadRefusalCode,
+  inspectApprovedComponent,
+  isApprovedDirectoryRead,
+  isApprovedScanPath,
+  resolveApprovedRead,
+} from "./directoryReadGrant.js";
 import type {
   FolderIndexSummary,
   PageContentItem,
@@ -646,7 +658,12 @@ function isHighChurnFolderPath(absPath: string, userHome: string): boolean {
 export async function expandDroppedPaths(
   paths: string[],
   configuredFolders: string[],
-  options: IndexPathPolicy & { includeImages?: boolean },
+  options: IndexPathPolicy & {
+    includeImages?: boolean;
+    resolveDrop?: (path: string) => ReturnType<typeof resolveApprovedRead>;
+    inspectDescendant?: (path: string) => ReturnType<typeof inspectApprovedComponent>;
+    readRefusal?: (err: unknown) => DirectoryReadRefusal | undefined;
+  },
 ): Promise<{ files: string[]; roots: string[]; blocked: Array<{ path: string; reason: string }> }> {
   const files: string[] = [];
   const fileSeen = new Set<string>();
@@ -672,7 +689,11 @@ export async function expandDroppedPaths(
     userHome: options.userHome,
     allowedUncRoots: options.allowedUncRoots,
   };
-  const visit = async (targetPath: string, inheritedRoot?: string): Promise<void> => {
+  const visit = async (
+    targetPath: string,
+    inheritedRoot?: string,
+    checkedMetadata?: Awaited<ReturnType<typeof lstat>>,
+  ): Promise<void> => {
     const absPath = resolve(targetPath);
     if (isBlockedIndexPath(absPath, blockOpts)) {
       addBlocked(absPath, "system or sensitive path");
@@ -680,15 +701,20 @@ export async function expandDroppedPaths(
     }
     const withinHome = absPath === home || absPath.startsWith(home + pathSep);
     const withinConfigured = configuredFolders.some((f) => isWithinFolder(absPath, f));
-    if (!withinHome && !withinConfigured) {
+    if (!options.resolveDrop && !withinHome && !withinConfigured) {
       addBlocked(absPath, "outside the user home and registered folders");
       return;
     }
 
     let metadata: Awaited<ReturnType<typeof lstat>>;
     try {
-      metadata = await lstat(absPath);
-    } catch {
+      metadata = checkedMetadata ?? (options.inspectDescendant
+        ? await options.inspectDescendant(absPath)
+        : await lstat(absPath));
+    } catch (err) {
+      const refusal = options.readRefusal?.(err);
+      if (refusal?.code === "plugin-read-root-reparse") return;
+      if (refusal) throw refusal;
       return;
     }
 
@@ -703,7 +729,9 @@ export async function expandDroppedPaths(
           if (entry.isSymbolicLink()) continue;
           await visit(join(absPath, entry.name), root);
         }
-      } catch {
+      } catch (err) {
+        const refusal = options.readRefusal?.(err);
+        if (refusal) throw refusal;
         return;
       }
       return;
@@ -717,6 +745,7 @@ export async function expandDroppedPaths(
     files.push(absPath);
   };
 
+  const entries: Array<{ path: string; metadata?: Awaited<ReturnType<typeof lstat>> }> = [];
   for (const filePath of paths) {
     // Entry paths are tool input: expand `~` against the host's userHome and
     // refuse relative / `~user` forms, which would otherwise resolve against
@@ -730,7 +759,21 @@ export async function expandDroppedPaths(
       addBlocked(filePath, err.reason);
       continue;
     }
-    await visit(entry);
+    try {
+      if (options.resolveDrop && isBlockedIndexPath(entry, blockOpts)) {
+        addBlocked(entry, "system or sensitive path");
+        continue;
+      }
+      entries.push(options.resolveDrop ? await options.resolveDrop(entry) : { path: entry });
+    } catch (err) {
+      const refusal = options.readRefusal?.(err);
+      if (refusal) throw refusal;
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") throw err;
+    }
+  }
+  for (const entry of entries) {
+    await visit(entry.path, undefined, entry.metadata);
   }
 
   return { files, roots, blocked };
@@ -767,6 +810,122 @@ export default async function createPlugin(context: PluginRuntimeContext) {
   const pluginDataDir = context.pluginDataDir;
   const config = context.config ?? {};
   const { hostApi } = context;
+  const directoryReadApi: typeof hostApi & ApprovedDirectoryReadHostApi = hostApi;
+  const listApprovedDirectoryReads = directoryReadApi.listApprovedDirectoryReads;
+  const korean = new Intl.Locale(Intl.DateTimeFormat().resolvedOptions().locale).language === "ko";
+  const approveFolderMessage = korean
+    ? "폴더를 읽을 수 없습니다. 확장 설정에서 이 폴더를 승인하세요."
+    : "Folder read access was refused. Approve this folder in Extension settings.";
+  const updateAveMessage = korean
+    ? "Ave를 업데이트한 뒤 확장 설정에서 이 폴더를 승인하세요."
+    : "Update Ave, then approve this folder in Extension settings.";
+  const revokeFolderMessage = korean
+    ? "폴더를 제거하려면 먼저 Ave 확장 설정에서 이 폴더의 읽기 승인을 철회하세요."
+    : "Revoke this folder's read approval in Ave Extension settings before removing it.";
+
+  // The set belongs to this holder. An RPC failure never selects unrestricted mode.
+  let approvedSourceRoots: readonly string[] | null = null;
+  let grantLookupFailure: DirectoryReadRefusal | undefined;
+  if (typeof listApprovedDirectoryReads === "function") {
+    try {
+      const roots = await listApprovedDirectoryReads.call(directoryReadApi);
+      approvedSourceRoots = roots === null ? null : [...roots];
+    } catch (err) {
+      approvedSourceRoots = [];
+      grantLookupFailure = new DirectoryReadRefusal(
+        directoryReadRefusalCode(err) ?? "plugin-read-root-unverified",
+        approveFolderMessage,
+        { cause: err },
+      );
+    }
+  } else if (process.platform === "win32") {
+    // Only Windows hosts confine reads to approved folders, so an older Windows host without the
+    // method cannot grant any folder. macOS and Linux hosts never needed a grant and stay unrestricted.
+    approvedSourceRoots = [];
+    grantLookupFailure = new DirectoryReadRefusal("plugin-read-root-unapproved", updateAveMessage);
+  }
+  const isApprovedSource = (path: string, selection: "folder" | "contained" = "folder"): boolean =>
+    isApprovedDirectoryRead(approvedSourceRoots, path, selection);
+  const approvedFolders = (folders: string[]): string[] => folders.filter((folder) => isApprovedSource(folder));
+  const assertGrantLookup = (): void => {
+    if (grantLookupFailure) throw grantLookupFailure;
+  };
+  const assertApprovedSource = (path: string, selection: "folder" | "contained" = "folder"): void => {
+    assertGrantLookup();
+    if (!isApprovedSource(path, selection)) {
+      throw new DirectoryReadRefusal("plugin-read-root-unapproved", approveFolderMessage);
+    }
+  };
+  const assertApprovedDrop = (path: string): void => assertApprovedSource(path, "contained");
+  const dropRoots = approvedSourceRoots;
+  const isDropReparsePoint = dropRoots !== null && osPlatform() === "win32" ? async (path: string) => {
+    try {
+      return await workerClient.isReparsePoint(path);
+    } catch (err) {
+      throw new DirectoryReadRefusal("plugin-read-root-unverified", approveFolderMessage, { cause: err });
+    }
+  } : undefined;
+  const resolveSourceRead = dropRoots === null ? undefined : (
+    path: string, selection: "folder" | "contained" | "drop",
+  ) => {
+    assertGrantLookup();
+    return resolveApprovedRead(path, dropRoots, approveFolderMessage, isDropReparsePoint, selection);
+  };
+  const resolveDrop = resolveSourceRead && ((path: string) => resolveSourceRead(path, "drop"));
+  const inspectSourceComponent = resolveSourceRead && ((path: string) =>
+    inspectApprovedComponent(path, approveFolderMessage, isDropReparsePoint));
+  const canProbeScanPath = (path: string): boolean => isApprovedScanPath(approvedSourceRoots, path);
+  const resolveScanPath = resolveSourceRead && (async (path: string) =>
+    canProbeScanPath(path) ? (await resolveSourceRead(path, "contained")).path : undefined);
+  async function confirmMissingScanPaths(candidates: string[]): Promise<string[]> {
+    if (!resolveScanPath) return candidates;
+    const missing: string[] = [];
+    for (const path of candidates) {
+      try {
+        const probePath = await resolveScanPath(path);
+        if (probePath !== undefined) await access(probePath);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        if (code === "ENOENT" || code === "ENOTDIR") missing.push(path);
+      }
+    }
+    return missing;
+  }
+  const assertApprovedFolders = (folders: string[]): void => {
+    assertGrantLookup();
+    for (const folder of folders) assertApprovedSource(folder);
+  };
+  function asDirectoryReadRefusal(error: unknown): DirectoryReadRefusal | undefined {
+    if (error instanceof DirectoryReadRefusal) return error;
+    const code = directoryReadRefusalCode(error);
+    return code ? new DirectoryReadRefusal(code, approveFolderMessage, { cause: error }) : undefined;
+  }
+  function asFolderIoRefusal(error: unknown): DirectoryReadRefusal | undefined {
+    const refusal = asDirectoryReadRefusal(error);
+    if (refusal) return refusal;
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (approvedSourceRoots === null) return;
+    if (error instanceof WorkerCallError && error.workerCode === WORKER_PATH_NOT_ALLOWED) {
+      return new DirectoryReadRefusal("plugin-read-root-unapproved", approveFolderMessage, { cause: error });
+    }
+    if (code === "EPERM" || code === "EACCES"
+      || (error instanceof WorkerCallError && error.workerCode === WORKER_SOURCE_READ_DENIED)) {
+      return new DirectoryReadRefusal("plugin-read-root-unverified", approveFolderMessage, { cause: error });
+    }
+  }
+  function folderErrorFields(error: unknown): { error: string; code?: string } {
+    const refusal = asFolderIoRefusal(error);
+    return refusal ? { error: refusal.message, code: refusal.code } : { error: (error as Error).message };
+  }
+  async function folderOperationResult<T>(operation: () => Promise<T>) {
+    try {
+      return await operation();
+    } catch (err) {
+      const refusal = asFolderIoRefusal(err);
+      if (!refusal) throw err;
+      return { error: refusal.message, code: refusal.code };
+    }
+  }
   // Module-scoped warn-once cache so repeated reads of an invalid endpoint
   // don't spam the log. Keyed by `${role}:${value}`.
   const _warnedEndpoints = new Set<string>();
@@ -1359,7 +1518,11 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       // Startup will also load persisted folders for the watcher.
     }
     return Array.from(new Set([
-      workspaceSelection.path, context.hostRoot, ...scanFolders, ...savedFolders, ...allowedUncRoots, aveHome,
+      workspaceSelection.path,
+      context.hostRoot,
+      ...(approvedSourceRoots ?? [...scanFolders, ...savedFolders]),
+      ...(approvedSourceRoots === null ? allowedUncRoots : []),
+      aveHome,
     ]));
   }
 
@@ -1595,10 +1758,16 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       : undefined;
   // 호스트-중재 워커 spawn capability. 워커는 host가 (gate ON 이면 confined 로)
   // 띄우고, plugin 과는 worker stdio control v1 으로만 대화한다.
-  const spawnWorker =
-    typeof hostApi.spawnWorker === "function"
-      ? hostApi.spawnWorker.bind(hostApi)
-      : undefined;
+  const launchWorker = hostApi.spawnWorker?.bind(hostApi);
+  const spawnWorker = launchWorker
+    ? async (spec: PluginWorkerSpec) => {
+        try {
+          return await launchWorker(spec);
+        } catch (err) {
+          throw asDirectoryReadRefusal(err) ?? err;
+        }
+      }
+    : undefined;
   const hostFetch =
     typeof hostApi.hostFetch === "function"
       ? hostApi.hostFetch.bind(hostApi)
@@ -1717,6 +1886,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
   const corpCaPath = existsSync(corpCaPemPath) ? corpCaPemPath : null;
 
   const plugin = new LocalIndexerPlugin({
+    approvedSourceRoots: approvedSourceRoots ?? [],
     pluginDataDir: context.pluginDataDir,
     indexStorageRoot: (typeof config.indexStorageRoot === "string" ? config.indexStorageRoot : process.env.LOCAL_INDEXER_ROOT) || undefined,
     apiKey: embeddingApiKey,
@@ -1789,8 +1959,10 @@ export default async function createPlugin(context: PluginRuntimeContext) {
   // M2 fix: let으로 선언하여 rebuildIndexer에서 재할당 가능하게
   let autoIndexer = new FolderAutoIndexer({
     client: plugin,
-    folders: scanFolders.length > 0 ? scanFolders : [resolve(context.hostRoot, "fixtures")],
+    folders: approvedFolders(scanFolders.length > 0 ? scanFolders : [resolve(context.hostRoot, "fixtures")]),
     imageEmbeddingEnabled: isImageEmbeddingEnabled(),
+    resolveScanPath,
+    readRefusal: asFolderIoRefusal,
   });
 
   let folderSummaryVersion = 0;
@@ -2059,6 +2231,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
     folderPath: string,
     options?: { includeImages?: boolean; maxEntries?: number },
   ): Promise<{ files: Array<{ filePath: string; mtimeMs: number }>; truncated: boolean }> {
+    assertApprovedSource(folderPath);
     let visitedEntries = 0;
     let truncated = false;
     const files: Array<{ filePath: string; mtimeMs: number }> = [];
@@ -2085,8 +2258,11 @@ export default async function createPlugin(context: PluginRuntimeContext) {
     const walk = async (currentPath: string, isRoot = false): Promise<void> => {
       let metadata: Awaited<ReturnType<typeof lstat>>;
       try {
-        metadata = await lstat(currentPath);
-      } catch {
+        metadata = inspectSourceComponent ? await inspectSourceComponent(currentPath) : await lstat(currentPath);
+      } catch (err) {
+        const refusal = asFolderIoRefusal(err);
+        if (!isRoot && refusal?.code === "plugin-read-root-reparse") return;
+        if (refusal) throw refusal;
         return;
       }
       if (metadata.isSymbolicLink()) return;
@@ -2110,6 +2286,8 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         } catch (err) {
           // 루트 폴더 readdir 실패는 상위로 전파 — silent empty 방지.
           // 서브디렉터리 실패는 무시하고 계속 진행.
+          const refusal = asFolderIoRefusal(err);
+          if (refusal) throw refusal;
           if (isRoot) throw err;
         }
         return;
@@ -2127,11 +2305,22 @@ export default async function createPlugin(context: PluginRuntimeContext) {
     return { files: files.sort((a, b) => a.filePath.localeCompare(b.filePath)), truncated };
   }
 
+  async function listIndexableFilesForOrphanCheck(folder: string) {
+    try {
+      return (await listIndexableFiles(folder)).files;
+    } catch (err) {
+      const refusal = asFolderIoRefusal(err);
+      if (refusal) throw refusal;
+      return [];
+    }
+  }
+
   async function buildFolderSummary(
     folderPath: string,
     stateByPath?: Map<string, { docId: string; mtimeMs: number; indexedAt: string }>,
     options?: { quick?: boolean },
   ): Promise<FolderIndexSummary> {
+    assertApprovedSource(folderPath);
     const quickMode = options?.quick === true;
     // Why: quick / non-quick 결과 형태가 달라 같은 키로 섞이면 근사치가
     // 정확치를 가리거나 그 반대가 발생함 → 키에 quick 플래그 포함.
@@ -2153,35 +2342,6 @@ export default async function createPlugin(context: PluginRuntimeContext) {
     const mergedState = stateByPath ?? (await loadMergedIndexState());
     const folderStateEntries = [...mergedState.entries()].filter(([filePath]) => isWithinFolder(filePath, folderPath));
 
-    try {
-      const metadata = await stat(folderPath);
-      if (!metadata.isDirectory()) {
-        throw new Error("not a directory");
-      }
-    } catch {
-      const summary: FolderIndexSummary = {
-        folder: folderPath,
-        status: "missing",
-        totalFiles: 0,
-        indexedFiles: 0,
-        staleFiles: 0,
-        newFiles: 0,
-        missingFiles: folderStateEntries.length,
-        pendingFiles: folderStateEntries.length,
-      };
-      folderSummaryCache.set(cacheKey, {
-        summary,
-        cachedAt: Date.now(),
-        version: folderSummaryVersion,
-      });
-      return summary;
-    }
-
-    await loadImageSettings();
-    const imageEmbeddingEnabled = isImageEmbeddingEnabled();
-
-    let currentFiles: Array<{ filePath: string; mtimeMs: number }>;
-    let visibleFiles: Array<{ filePath: string; mtimeMs: number }>;
     if (quickMode) {
       // 주의: quick path 는 디스크를 걷지 않으므로 "indexed state 에 들어있는
       // 파일 수" 만 안다. 디스크에 새로 추가된 파일은 newFiles 로 잡히지
@@ -2217,13 +2377,48 @@ export default async function createPlugin(context: PluginRuntimeContext) {
     }
 
     try {
+      // Inspect approved roots before stat follows links. The walk verifies the root again.
+      await inspectSourceComponent?.(folderPath);
+      const metadata = await stat(folderPath);
+      if (!metadata.isDirectory()) {
+        throw new Error("not a directory");
+      }
+    } catch (err) {
+      const refusal = asFolderIoRefusal(err);
+      if (refusal) throw refusal;
+      const summary: FolderIndexSummary = {
+        folder: folderPath,
+        status: "missing",
+        totalFiles: 0,
+        indexedFiles: 0,
+        staleFiles: 0,
+        newFiles: 0,
+        missingFiles: folderStateEntries.length,
+        pendingFiles: folderStateEntries.length,
+      };
+      folderSummaryCache.set(cacheKey, {
+        summary,
+        cachedAt: Date.now(),
+        version: folderSummaryVersion,
+      });
+      return summary;
+    }
+
+    await loadImageSettings();
+    const imageEmbeddingEnabled = isImageEmbeddingEnabled();
+
+    let currentFiles: Array<{ filePath: string; mtimeMs: number }>;
+    let visibleFiles: Array<{ filePath: string; mtimeMs: number }>;
+    try {
       ({ files: currentFiles } = await listIndexableFiles(folderPath, {
         includeImages: imageEmbeddingEnabled,
       }));
       visibleFiles = imageEmbeddingEnabled
         ? currentFiles
         : (await listIndexableFiles(folderPath, { includeImages: true })).files;
-    } catch {
+    } catch (err) {
+      const refusal = asFolderIoRefusal(err);
+      if (refusal) throw refusal;
       const summary: FolderIndexSummary = {
         folder: folderPath,
         status: "missing",
@@ -2348,16 +2543,18 @@ export default async function createPlugin(context: PluginRuntimeContext) {
     await autoIndexer.stop();
     autoIndexer = new FolderAutoIndexer({
       client: plugin,
-      folders,
+      folders: approvedFolders(folders),
       imageEmbeddingEnabled: isImageEmbeddingEnabled(),
+      resolveScanPath,
+      readRefusal: asFolderIoRefusal,
     });
     bindIndexerCallbacks(autoIndexer);
     // IndexState 먼저(정확한 Node.js mtimes) → DB로 누락 경로 보충
     if (stateForCache && stateForCache.size > 0) {
-      autoIndexer.prePopulateCacheFromState(stateForCache);
+      autoIndexer.prePopulateCacheFromState(new Map([...stateForCache].filter(([path]) => canProbeScanPath(path))));
     }
     if (docsForCache && docsForCache.length > 0) {
-      autoIndexer.prePopulateCache(docsForCache);
+      autoIndexer.prePopulateCache(docsForCache.filter((doc) => doc.path && canProbeScanPath(doc.path)));
     }
   }
 
@@ -2482,7 +2679,14 @@ export default async function createPlugin(context: PluginRuntimeContext) {
     // 아님. `\\?\…` / `\\.\…` device-namespace 는 isBlockedIndexPath 에서 이미
     // 차단됐고, realpath 가 device-namespace 형식을 반환하더라도 여기서 한 번 더 거른다.
     const resolvedFolders = new Set<string>();
-    for (const folder of [...folders, ...extraRoots]) {
+    const sourceRoots = approvedSourceRoots ?? [...folders, ...extraRoots];
+    for (const folder of sourceRoots) {
+      if (approvedSourceRoots !== null) {
+        // Keep the worker's application allowlist inside the held roots.
+        // Canonical and mapped-drive aliases are only for unrestricted hosts.
+        resolvedFolders.add(folder);
+        continue;
+      }
       for (const candidate of await expandAllowedRootWithBackingUnc(folder, resolveMappedDriveRoot)) {
         resolvedFolders.add(candidate);
       }
@@ -2509,9 +2713,11 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       ]),
     );
     try {
-      await workerClient.setAllowedRoots(roots);
+      await workerClient.setAllowedRoots(roots, approvedSourceRoots !== null);
       console.error("info", "local_indexer.allowed_roots.synced", { count: roots.length });
     } catch (err) {
+      const refusal = asDirectoryReadRefusal(err);
+      if (refusal) throw refusal;
       console.error("warn", "local_indexer.allowed_roots.sync_failed", {
         error: errorLogFields(err),
       });
@@ -2641,12 +2847,13 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       if (indexedDocs.length > 0) {
         // DB에 실제로 있는 파일만 스캔 skip 대상으로. DB가 비어있으면
         // IndexState가 stale일 수 있으므로 pre-population 건너뜀 → 전체 재스캔.
-        const dbPaths = new Set(indexedDocs.map((d) => d.path ? resolve(d.path) : "").filter(Boolean));
+        const scanDocs = indexedDocs.filter((doc) => doc.path && canProbeScanPath(doc.path));
+        const dbPaths = new Set(scanDocs.map((doc) => resolve(doc.path!)));
         const state = await loadMergedIndexState().catch(() => new Map<string, { docId: string; mtimeMs: number; indexedAt: string }>());
-        const validState = new Map([...state].filter(([p]) => dbPaths.has(p)));
+        const validState = new Map([...state].filter(([p]) => dbPaths.has(p) && canProbeScanPath(p)));
         autoIndexer.prePopulateCacheFromState(validState);
         console.error("info", "local_indexer.cache_from_state", { total: state.size, valid: validState.size });
-        autoIndexer.prePopulateCache(indexedDocs);
+        autoIndexer.prePopulateCache(scanDocs);
       } else {
         console.error("warn", "local_indexer.cache_skipped_db_empty", {});
       }
@@ -2711,7 +2918,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       const seen = new Set<string>();
       for (const path of [...(report.drifted_docs ?? []).map((doc) => doc.path), ...embedFailedPaths]) {
         const key = resolve(path);
-        if (seen.has(key)) continue;
+        if (seen.has(key) || !isApprovedSource(key, "contained")) continue;
         seen.add(key);
         toHealAll.push(path);
       }
@@ -2938,14 +3145,19 @@ export default async function createPlugin(context: PluginRuntimeContext) {
   }
 
   /**
-   * Index files outside a scan, the way document_index_scan does: blocked
-   * paths are refused, the files' directories are added to the worker's
-   * allowed roots for this call, and each result is recorded.
+   * Index files outside a scan using the drop policy. Unrestricted hosts
+   * temporarily add the files' directories to the worker roots.
    */
   async function indexFilesDirectly(paths: string[]): Promise<DirectIndexResult[]> {
     const folders = await loadPersistedFolders();
     const includeImages = isImageEmbeddingEnabled();
-    const { files, roots, blocked } = await expandDroppedPaths(paths, folders, { ...blockOpts, includeImages });
+    const { files, roots, blocked } = await expandDroppedPaths(paths, folders, {
+      ...blockOpts,
+      includeImages,
+      resolveDrop,
+      inspectDescendant: inspectSourceComponent,
+      readRefusal: asFolderIoRefusal,
+    });
     const results: DirectIndexResult[] = blocked.map(({ path }) => ({
       path, indexed: false, retryable: false, failureKind: "blocked",
     }));
@@ -2960,6 +3172,8 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         await recordIndexedState(filePath, docId).catch(() => {});
         results.push({ path: filePath, indexed: true });
       } catch (err) {
+        const refusal = asFolderIoRefusal(err);
+        if (refusal) throw refusal;
         const failureKind = err instanceof WorkerIndexFailure ? err.failureKind : undefined;
         results.push({
           path: filePath,
@@ -3043,6 +3257,14 @@ export default async function createPlugin(context: PluginRuntimeContext) {
             "재인덱싱이 끝나고 확인되면 이전 인덱스(" + status.legacyIndexDir + ")를 삭제합니다.",
         };
       case "kept-old":
+        if (status.deferred === "folder-read-refused") {
+          return {
+            kind: "index-migration",
+            path: status.legacyIndexDir,
+            reason: status.reason,
+            message: status.reason ?? approveFolderMessage,
+          };
+        }
         if (status.deferred) {
           return {
             kind: "index-migration",
@@ -3140,7 +3362,18 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       await migrateLegacyIndex({
         location,
         workspace: workspaceSelection.path,
-        loadManifest: () => loadLegacyManifest(location.legacyIndexDir!),
+        loadManifest: async () => {
+          try {
+            assertApprovedFolders(await loadPersistedFolders());
+            const manifest = await loadLegacyManifest(location.legacyIndexDir!);
+            for (const doc of manifest.documents) assertApprovedDrop(doc.path);
+            return manifest;
+          } catch (err) {
+            const refusal = asFolderIoRefusal(err);
+            if (refusal) throw new MigrationDeferred("folder-read-refused", refusal.message);
+            throw err;
+          }
+        },
         discardManifest: () => rm(indexMigrationManifestPath, { force: true }),
         runFullScan: async (status) => {
           let folderSet: { source: FolderSource; folders: string[] } | null = null;
@@ -3158,10 +3391,17 @@ export default async function createPlugin(context: PluginRuntimeContext) {
               .filter((doc) => typeof doc.path === "string" && doc.path.length > 0)
               .map((doc) => ({ path: doc.path!, status: doc.status, contentState: doc.content_state })),
           embeddingState: embeddingStateNow,
-          realpath: (path) => realpath(path),
-          caseInsensitive: measureCaseInsensitive,
+          realpath: (path) => {
+            assertApprovedDrop(path);
+            return realpath(path);
+          },
+          caseInsensitive: (folder) => {
+            assertApprovedSource(folder);
+            return measureCaseInsensitive(folder);
+          },
           indexDirect: indexFilesDirectly,
           fileMtime: async (path) => {
+            assertApprovedDrop(path);
             try {
               return (await stat(path)).mtimeMs;
             } catch (err) {
@@ -3170,8 +3410,9 @@ export default async function createPlugin(context: PluginRuntimeContext) {
               throw err;
             }
           },
-          wouldIndex: (path, folder) => autoIndexer.wouldIndex(path, folder),
+          wouldIndex: (path, folder) => isApprovedSource(path, "contained") && autoIndexer.wouldIndex(path, folder),
           reindex: async (path) => {
+            assertApprovedDrop(path);
             const result = await workerClient.reindex(path);
             return result.status === "indexed" && result.embedded === true;
           },
@@ -3246,6 +3487,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       await plugin.start({
         workspace: selection.configured ? selection.path : undefined,
         allowedRoots,
+        restrictedRoots: approvedSourceRoots !== null,
       });
       // Push the saved settings to the worker so a restart never reverts
       // the toggle. Failure is logged but does not abort startup —
@@ -3326,7 +3568,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       // 백그라운드 warmup으로 돌려 부팅 체감 지연을 줄인다.
       started = true;
       if (!startupWarmupPromise) {
-        startupWarmupPromise = runStartupWarmup(folders)
+        startupWarmupPromise = runStartupWarmup(approvedFolders(folders))
           .catch((err) => {
             console.error("warn", "local_indexer.startup_warmup_failed", {
               error: errorLogFields(err),
@@ -3402,6 +3644,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         /** Told which folder list this scan used (the migration needs to know). */
         onFolderSet?: (set: { source: FolderSource; folders: string[] }) => void;
       } = {}) => {
+        assertGrantLookup();
         clearRecentIndexWarnings();
         changes.publish("warnings.cleared", {});
         _surfacedWarningKeys.clear();
@@ -3684,6 +3927,10 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         autoIndexer.setImageEmbeddingEnabled?.(scanImageEmbeddingEnabled);
 
         try {
+        const folderSet = await loadPersistedFolderSet();
+        const allFolders = folderSet.folders;
+        assertApprovedFolders(allFolders);
+
         // Capture provider metadata and key-source mode for this scan. The
         // worker receives no credential; the broker resolves each upstream
         // lease afresh after this configuration snapshot.
@@ -3760,8 +4007,6 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         // "Indexed" 상태가 아닌 폴더만 스캔 대상으로 한정.
         // index_folders(UI)와 동일한 소스(DB 우선, 실패 시 IndexState 폴백)를 사용해야
         // UI에 "Indexed"로 표시된 폴더가 스캔 대상에서 정확히 제외된다.
-        const folderSet = await loadPersistedFolderSet();
-        const allFolders = folderSet.folders;
         opts.onFolderSet?.({ source: folderSet.source, folders: [...allFolders] });
         let stateForScan: Map<string, { docId: string; mtimeMs: number; indexedAt: string }>;
         try {
@@ -3786,9 +4031,9 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         for (const folder of allFolders) {
           const folderKeys = [...stateForScan.keys()].filter((p) => isWithinFolder(p, folder));
           const currentPaths = new Set(
-            (await listIndexableFiles(folder).catch(() => ({ files: [] }))).files.map((f) => f.filePath),
+            (await listIndexableFilesForOrphanCheck(folder)).map((f) => f.filePath),
           );
-          const orphans = folderKeys.filter((p) => !currentPaths.has(p));
+          const orphans = await confirmMissingScanPaths(folderKeys.filter((p) => !currentPaths.has(p)));
           if (orphans.length > 0) {
             await removeIndexedDocumentsForPaths(orphans);
             for (const p of orphans) {
@@ -3916,6 +4161,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
           return { indexed: 0, failed: 0, message: "No paths provided." };
         }
 
+        assertGrantLookup();
         await ensureStarted();
         clearRecentIndexWarnings();
         _surfacedWarningKeys.clear();
@@ -3925,6 +4171,9 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         const { files, roots, blocked } = await expandDroppedPaths(paths, folders, {
           ...blockOpts,
           includeImages,
+          resolveDrop,
+          inspectDescendant: inspectSourceComponent,
+          readRefusal: asFolderIoRefusal,
         });
         if (blocked.length > 0) {
           console.error("warn", "document_index_scan.blocked_paths_skipped", {
@@ -3936,6 +4185,8 @@ export default async function createPlugin(context: PluginRuntimeContext) {
           return { indexed: 0, failed: 0, jobId, message: "No indexable files found." };
         }
 
+        // Let boot finish syncing roots before the restricted drop uses them.
+        if (approvedSourceRoots !== null && startupWarmupPromise) await startupWarmupPromise;
         await syncAllowedRootsToWorker(folders, roots);
 
         let indexed = 0;
@@ -3949,6 +4200,8 @@ export default async function createPlugin(context: PluginRuntimeContext) {
             );
             indexed += 1;
           } catch (err) {
+            const refusal = asFolderIoRefusal(err);
+            if (refusal) throw refusal;
             failed += 1;
             console.error("warn", "document_index_scan.index_failed", { error: errorLogFields(err) });
             emitIndexWarning({
@@ -4059,8 +4312,8 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       },
 
       index_folders: async () => {
-        // worker가 아직 미시작이면 여기서 시작 (UI 로드 타이밍 경쟁 방지)
-        if (!started) {
+        // Start a missing worker before building summaries that need it.
+        if (!started || !plugin.isRunning) {
           try {
             await ensureStarted();
           } catch {
@@ -4069,6 +4322,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         }
 
         const folders = await loadPersistedFolders();
+        if (folders.length === 0) assertGrantLookup();
 
         // DB가 source of truth. worker 실행 중이면 DB에서 상태를 읽는다.
         // - listDocuments() 성공, 결과 있음 → DB state 사용 (+ IndexState mtime 보정)
@@ -4076,7 +4330,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         // - listDocuments() 실패 (ECONNREFUSED, crash 등) → IndexState 폴백 (데이터 유실 방지)
         // - worker 미실행 → IndexState 폴백 (오프라인 표시)
         let stateByPath: Map<string, { docId: string; mtimeMs: number; indexedAt: string }>;
-        if (started) {
+        if (plugin.isRunning) {
           let dbState: Map<string, { docId: string; mtimeMs: number; indexedAt: string }> = new Map();
           let dbFailed = false;
           try {
@@ -4120,14 +4374,36 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         // 거짓을 말했다. 8초 cache(`FOLDER_SUMMARY_CACHE_TTL_MS`) 가 반복
         // 호출 비용을 흡수하므로 정상 경로로 walk 한다.
         const summaries = await Promise.all(
-          folders.map((folder) => buildFolderSummary(folder, stateByPath)),
+          folders.map(async (folder): Promise<FolderIndexSummary> => {
+            try {
+              return await buildFolderSummary(folder, stateByPath, {
+                quick: isDropReparsePoint !== undefined && !plugin.isRunning,
+              });
+            } catch (err) {
+              const refusal = asFolderIoRefusal(err);
+              if (!refusal) throw err;
+              const cause = refusal.cause;
+              if (
+                refusal.code === "plugin-read-root-unverified" && cause instanceof WorkerCallError &&
+                (cause.code === "worker-incarnation-ended" || cause.code === "worker-not-running")
+              ) {
+                return buildFolderSummary(folder, undefined, { quick: true });
+              }
+              return {
+                folder, status: "read_refused", error: refusal.message, code: refusal.code,
+                totalFiles: 0, indexedFiles: 0, staleFiles: 0, newFiles: 0, missingFiles: 0, pendingFiles: 0,
+              };
+            }
+          }),
         );
         return { folders, summaries };
       },
 
       index_folders_purge_orphans: async () => {
+        assertGrantLookup();
         await ensureStarted();
         const allFolders = await loadPersistedFolders();
+        assertApprovedFolders(allFolders);
 
         // Load DB state (same as index_scan)
         let stateForRefresh: Map<string, { docId: string; mtimeMs: number; indexedAt: string }>;
@@ -4143,9 +4419,9 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         for (const folder of allFolders) {
           const folderKeys = [...stateForRefresh.keys()].filter((p) => isWithinFolder(p, folder));
           const currentPaths = new Set(
-            (await listIndexableFiles(folder).catch(() => ({ files: [] }))).files.map((f) => f.filePath),
+            (await listIndexableFilesForOrphanCheck(folder)).map((f) => f.filePath),
           );
-          const orphans = folderKeys.filter((p) => !currentPaths.has(p));
+          const orphans = await confirmMissingScanPaths(folderKeys.filter((p) => !currentPaths.has(p)));
           if (orphans.length > 0) {
             await removeIndexedDocumentsForPaths(orphans).catch(() => {});
             for (const p of orphans) {
@@ -4168,6 +4444,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         const p = (payload ?? {}) as { folder?: string };
         if (!p.folder) throw new Error("folder path is required");
         const folder = resolveFolderArgument(p.folder, userHome);
+        assertApprovedSource(folder);
         const folders = await loadPersistedFolders();
         if (!folders.includes(folder)) throw new Error("folder is not registered");
 
@@ -4181,9 +4458,9 @@ export default async function createPlugin(context: PluginRuntimeContext) {
           const entry = stateByPath.get(file.filePath);
           return !entry || Math.floor(entry.mtimeMs) < Math.floor(file.mtimeMs);
         });
-        const orphanPaths = [...stateByPath.keys()].filter(
+        const orphanPaths = await confirmMissingScanPaths([...stateByPath.keys()].filter(
           (filePath) => isWithinFolder(filePath, folder) && !currentPaths.has(filePath),
-        );
+        ));
 
         let indexed = 0;
         let failed = 0;
@@ -4195,7 +4472,9 @@ export default async function createPlugin(context: PluginRuntimeContext) {
             );
             await recordIndexedState(target.filePath, docId);
             indexed += 1;
-          } catch {
+          } catch (err) {
+            const refusal = asFolderIoRefusal(err);
+            if (refusal) throw refusal;
             failed += 1;
           }
         }
@@ -4222,9 +4501,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       // 그건 메서드 하나가 아니라 main 프로세스 표면 전체를 쥐는 것이라
       // 플러그인을 격리된 자식 프로세스로 못 올리는 이유였다.
       //
-      // 반환된 경로는 **권한이 아니라 답**이다. 읽기 제한은 deny-only 라
-      // 평범한 사용자 디렉토리는 원래 읽을 수 있었고, 몰랐던 것은 사용자가
-      // 어느 디렉토리를 가리켰는지뿐이다.
+      // The picker only selects paths. Preview and add check the holder's grants.
       //
       // `pickFolders` 가 없는 호스트를 위한 우회는 두지 않는다 —
       // `requires.minAppVersion` 이 그 조건을 로드 시점에 강제한다.
@@ -4246,6 +4523,11 @@ export default async function createPlugin(context: PluginRuntimeContext) {
           absPath = resolveFolderArgument(p.folder, userHome);
         } catch (err) {
           return { folder: p.folder, total: 0, byType: {}, sample: [], error: (err as Error).message };
+        }
+        try {
+          assertApprovedSource(absPath);
+        } catch (err) {
+          return { folder: absPath, total: 0, byType: {}, sample: [], ...folderErrorFields(err) };
         }
         // UI 모달이 여러 폴더 미리보기를 함께 띄우므로 검증 실패는 throw 대신
         // error 필드로 반환 — 한 폴더의 차단/오류가 다른 폴더 미리보기를
@@ -4270,7 +4552,10 @@ export default async function createPlugin(context: PluginRuntimeContext) {
           };
         }
         try {
-          const metadata = await stat(absPath);
+          if (resolveSourceRead) await ensureStarted();
+          const metadata = resolveSourceRead
+            ? (await resolveSourceRead(absPath, "folder")).metadata
+            : await stat(absPath);
           if (!metadata.isDirectory()) {
             return { folder: absPath, total: 0, byType: {}, sample: [], error: "폴더가 아닙니다." };
           }
@@ -4280,7 +4565,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
             total: 0,
             byType: {},
             sample: [],
-            error: (err as Error).message,
+            ...folderErrorFields(err),
           };
         }
         try {
@@ -4305,7 +4590,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
             total: 0,
             byType: {},
             sample: [],
-            error: (err as Error).message,
+            ...folderErrorFields(err),
           };
         }
       },
@@ -4314,6 +4599,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         const p = (payload ?? {}) as { folder?: string };
         if (!p.folder) throw new Error("folder 경로가 필요합니다.");
         const absPath = resolveFolderArgument(p.folder, userHome);
+        assertApprovedSource(absPath);
         const blockedMessage = getBlockedIndexPathMessage(absPath, blockOpts);
         if (blockedMessage) {
           throw new Error(blockedMessage);
@@ -4331,27 +4617,40 @@ export default async function createPlugin(context: PluginRuntimeContext) {
           throw new Error(`성능 보호: '${absPath}'는 변경 이벤트가 너무 많은 경로라 실시간 인덱싱 폴더로 추가할 수 없습니다.`);
         }
         return withFoldersLock(async () => {
+          if (isDropReparsePoint && (!started || !plugin.isRunning)) {
+            await startWithFoldersLockHeld();
+          }
           const folders = await loadPersistedFolders();
           if (folders.includes(absPath)) {
             const summary = await buildFolderSummary(absPath);
             return { folders, added: false, message: "이미 등록된 폴더입니다.", summary };
           }
+          // Complete worker-backed verification before committing the registration.
+          invalidateFolderSummaryCache(absPath);
+          const summary = await buildFolderSummary(absPath);
+          if (isDropReparsePoint && !plugin.isRunning) {
+            throw new Error("Local Indexer worker exited while preparing the folder. Retry the add.");
+          }
           folders.push(absPath);
           await persistFolders(folders);
           invalidateFolderSummaryCache();
-          if (started) {
-            // Worker 허용 루트를 먼저 갱신해야 rebuild 직후의 scanOnce()가
-            // 새 폴더의 파일을 indexer_reindex에 넣을 때 거부되지 않음.
-            await syncAllowedRootsToWorker(folders);
-            // IndexState 먼저 → DB로 보충 (이미 인덱싱된 파일 재스캔 방지).
-            const addFolderState = await loadMergedIndexState().catch(() => new Map());
-            let existingDocs: LocalIndexerDocumentMeta[] = [];
+          if (plugin.isRunning) {
             try {
-              existingDocs = uniqueDocuments((await plugin.listDocuments()) as LocalIndexerDocumentMeta[]);
-            } catch { /* 실패 시 IndexState만 사용 */ }
-            await rebuildIndexer(folders, existingDocs, addFolderState);
-            if (realtimeWatchEnabled) {
-              await autoIndexer.ensureWatching();
+              // Worker 허용 루트를 먼저 갱신해야 rebuild 직후의 scanOnce()가
+              // 새 폴더의 파일을 indexer_reindex에 넣을 때 거부되지 않음.
+              await syncAllowedRootsToWorker(folders);
+              // IndexState 먼저 → DB로 보충 (이미 인덱싱된 파일 재스캔 방지).
+              const addFolderState = await loadMergedIndexState().catch(() => new Map());
+              let existingDocs: LocalIndexerDocumentMeta[] = [];
+              try {
+                existingDocs = uniqueDocuments((await plugin.listDocuments()) as LocalIndexerDocumentMeta[]);
+              } catch { /* 실패 시 IndexState만 사용 */ }
+              await rebuildIndexer(folders, existingDocs, addFolderState);
+              if (realtimeWatchEnabled && plugin.isRunning) {
+                await autoIndexer.ensureWatching();
+              }
+            } catch (err) {
+              console.error("warn", "index_add_folder.refresh_failed", { error: errorLogFields(err) });
             }
           }
           emitFolderChange({
@@ -4360,7 +4659,6 @@ export default async function createPlugin(context: PluginRuntimeContext) {
             message: `폴더 추가: ${absPath}`,
           });
           console.error("info", "index_add_folder", { total: folders.length });
-          const summary = await buildFolderSummary(absPath);
           return { folders, added: true, message: `폴더 추가: ${absPath}`, summary };
         });
       },
@@ -4379,14 +4677,15 @@ export default async function createPlugin(context: PluginRuntimeContext) {
           const folders = await loadPersistedFolders();
           const added: string[] = [];
           const skipped: Array<{ folder: string; reason: string }> = [];
-          const failures: Array<{ folder: string; error: string }> = [];
+          const failures: Array<{ folder: string; error: string; code?: string }> = [];
 
           for (const raw of inputs) {
-            let absPath: string;
+            let absPath = raw;
             try {
               absPath = resolveFolderArgument(raw, userHome);
+              assertApprovedSource(absPath);
             } catch (err) {
-              failures.push({ folder: raw, error: (err as Error).message });
+              failures.push({ folder: absPath, ...folderErrorFields(err) });
               continue;
             }
             const blocked = getBlockedIndexPathMessage(absPath, blockOpts);
@@ -4458,6 +4757,10 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         const p = (payload ?? {}) as { folder?: string };
         if (!p.folder) throw new Error("folder 경로가 필요합니다.");
         const absPath = resolveFolderArgument(p.folder, userHome);
+        assertGrantLookup();
+        if (approvedSourceRoots !== null && isApprovedSource(absPath)) {
+          throw new DirectoryReadRefusal("plugin-read-root-revocation-pending", revokeFolderMessage);
+        }
         return withFoldersLock(async () => {
           const selection = started && plugin.isRunning ? workspaceSelection : await chooseWorkspace();
           applyWorkspaceSelection(selection);
@@ -4846,26 +5149,28 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       index_scan: async (payload?: unknown) => {
         const p = (payload ?? {}) as { folder?: unknown; paths?: unknown };
         if (Array.isArray(p.paths)) {
-          return handlerImpls.document_index_scan(payload);
+          return folderOperationResult(() => handlerImpls.document_index_scan(payload));
         }
         if (typeof p.folder === "string" && p.folder.length > 0) {
-          return handlerImpls.index_refresh_folder(payload);
+          return folderOperationResult(() => handlerImpls.index_refresh_folder(payload));
         }
-        const result = await handlerImpls.index_scan();
-        // A full scan the user asked for resets the rebuild's attempt bound:
-        // the cause may be fixed now (volume mounted, permission granted).
-        // When automatic retries had stopped, try the rebuild once more.
-        const stopped = indexMigrationStatus?.retriesExhausted === true;
-        try {
-          await indexMigrationAttempts.clear();
-        } catch (err) {
-          console.error("warn", "local_indexer.index_migration.ledger_reset_failed", { error: errorLogFields(err) });
-        }
-        if (stopped) {
-          console.error("info", "local_indexer.index_migration.manual_retry", {});
-          startIndexMigration();
-        }
-        return result;
+        return folderOperationResult(async () => {
+          const result = await handlerImpls.index_scan();
+          // A full scan the user asked for resets the rebuild's attempt bound:
+          // the cause may be fixed now (volume mounted, permission granted).
+          // When automatic retries had stopped, try the rebuild once more.
+          const stopped = indexMigrationStatus?.retriesExhausted === true;
+          try {
+            await indexMigrationAttempts.clear();
+          } catch (err) {
+            console.error("warn", "local_indexer.index_migration.ledger_reset_failed", { error: errorLogFields(err) });
+          }
+          if (stopped) {
+            console.error("info", "local_indexer.index_migration.manual_retry", {});
+            startIndexMigration();
+          }
+          return result;
+        });
       },
       index_wait_changes: (input?: unknown) => changes.wait(input),
       index_scan_cancel: handlerImpls.index_scan_cancel,
@@ -4883,14 +5188,14 @@ export default async function createPlugin(context: PluginRuntimeContext) {
             return handlerImpls.index_add_folders(payload);
           }
           if (typeof p.folder === "string") {
-            return handlerImpls.index_add_folder(payload);
+            return folderOperationResult(() => handlerImpls.index_add_folder(payload));
           }
           throw new Error(
             "index_folders: action 'add' requires 'folder' (string) or 'folders' (array).",
           );
         }
         if (action === "remove") {
-          return handlerImpls.index_remove_folder(payload);
+          return folderOperationResult(() => handlerImpls.index_remove_folder(payload));
         }
         if (action === "list") {
           return handlerImpls.index_folders();

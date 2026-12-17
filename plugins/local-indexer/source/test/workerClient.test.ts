@@ -62,6 +62,7 @@ describe("WorkerClient request mapping", () => {
       metrics: { processed: 1 },
       runtime_info: { index_root: "/r", document_count: 0 },
       runtime_allowed_roots: { roots: ["/a"], count: 1 },
+      runtime_is_reparse_point: { reparse: true },
       worker_shutdown: { bye: true },
       worker_health: { status: "ok" },
     };
@@ -84,6 +85,8 @@ describe("WorkerClient request mapping", () => {
     await client.getMetrics();
     await client.runtimeInfo();
     await client.setAllowedRoots(["/a"]);
+    await client.setAllowedRoots(["/Exact"], true);
+    await expect(client.isReparsePoint("C:\\docs\\junction")).resolves.toBe(true);
     await client.shutdown();
     await client.health();
 
@@ -103,6 +106,8 @@ describe("WorkerClient request mapping", () => {
       ["metrics", undefined],
       ["runtime_info", undefined],
       ["runtime_allowed_roots", { roots: ["/a"] }],
+      ["runtime_allowed_roots", { roots: ["/Exact"], restricted: true }],
+      ["runtime_is_reparse_point", { path: "C:\\docs\\junction" }],
       ["worker_shutdown", undefined],
       ["worker_health", undefined],
     ]);

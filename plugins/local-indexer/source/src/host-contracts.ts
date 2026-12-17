@@ -9,6 +9,11 @@
 
 import type { SearchHit } from "./types.js";
 
+/** Exact root strings held by this Ave holder. Null means grants are unnecessary. */
+export interface ApprovedDirectoryReadHostApi {
+  listApprovedDirectoryReads?: () => Promise<readonly string[] | null>;
+}
+
 /** Structural mirror of host `WorkerSearchClient`. */
 export interface WorkerSearchClient {
   searchBm25(query: string, topK: number): Promise<SearchHit[]>;

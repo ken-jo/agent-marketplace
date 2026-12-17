@@ -312,6 +312,29 @@ describe("LocalIndexerPlugin — spawn spec", () => {
     });
   });
 
+  it("passes exact restricted roots to the worker at startup", async () => {
+    await withTempDir("ave-li-approved-read-", async (dir) => {
+      const approvedSourceRoots = ["D:\\Work Files\\MixedCase", "c:\\Documents\\Reference\\"];
+      const allowedRoots = [dir, ...approvedSourceRoots];
+      const { spawnWorker, specs } = spawnSequence(readyWorker());
+      const plugin = makePlugin(spawnWorker, { pluginDataDir: dir, approvedSourceRoots, allowedRoots, restrictedRoots: true });
+      try {
+        await plugin.start();
+        const spec = specs[0]!;
+        expect(spec.workerId).toBe("local-indexer-worker");
+        expect(spec.allowReadPaths).toEqual([
+          "/usr/bin/python3",
+          expect.stringMatching(/[\\/]local_indexer_worker\.py$/),
+          dirname(spec.allowReadPaths![1]!),
+          ...approvedSourceRoots,
+        ]);
+        expect(spec.env?.AVE_INDEX_RESTRICTED_ROOTS).toBe(JSON.stringify(allowedRoots));
+      } finally {
+        await plugin.stop();
+      }
+    });
+  });
+
   it("grants and injects the corp CA the host resolved, and only that one", async () => {
     await withTempDir("ave-li-ca-", async (dir) => {
       const corpCaPath = join(dir, "corp-ca.pem");

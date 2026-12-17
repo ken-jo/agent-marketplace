@@ -11,6 +11,7 @@ Methods the plugin calls
     worker_health                  readiness and uptime
     runtime_info                   paths, runtime versions, document count
     runtime_allowed_roots          replace the path-confinement roots
+    runtime_is_reparse_point       inspect Windows attributes without resolving the leaf
     indexer_reindex                index one file synchronously
     indexer_reconcile              detect and normalise SQLite/LanceDB drift
     indexer_set_image_captioning   image-captioning settings
@@ -164,8 +165,9 @@ def _info(event: str, **fields: Any) -> None:
 # ----------------------------------------------------------------------
 
 # Security A3 fix: constrain file_path to allowed roots to block traversal.
-# Roots come from AVE_INDEX_ALLOWED_ROOTS or the default three locations.
+# The host supplies canonical restricted roots or unrestricted roots to normalize.
 _ALLOWED_ROOTS_ENV = "AVE_INDEX_ALLOWED_ROOTS"
+_RESTRICTED_ROOTS_ENV = "AVE_INDEX_RESTRICTED_ROOTS"
 
 
 # Runtime override for allowed roots. When the host adds/removes scan folders
@@ -173,6 +175,7 @@ _ALLOWED_ROOTS_ENV = "AVE_INDEX_ALLOWED_ROOTS"
 # `_validate_file_path_within_roots` accepts the newly-added paths without a
 # worker restart. `None` means "fall back to env / defaults".
 _ALLOWED_ROOTS_RUNTIME: Optional[List[str]] = None
+_RESTRICTED_ROOTS_RUNTIME = False
 
 
 def _normalise_roots(paths: List[str]) -> List[str]:
@@ -202,6 +205,9 @@ def _get_allowed_roots() -> List[str]:
     # restarting the Python subprocess.
     if _ALLOWED_ROOTS_RUNTIME is not None:
         return list(_ALLOWED_ROOTS_RUNTIME)
+    restricted = os.environ.get(_RESTRICTED_ROOTS_ENV)
+    if restricted is not None:
+        return json.loads(restricted)
     raw = os.environ.get(_ALLOWED_ROOTS_ENV, "")
     if raw:
         roots = _normalise_roots(raw.split(os.pathsep))
@@ -215,6 +221,18 @@ def _get_allowed_roots() -> List[str]:
     ]
 
 
+def _roots_are_restricted() -> bool:
+    if _ALLOWED_ROOTS_RUNTIME is not None:
+        return _RESTRICTED_ROOTS_RUNTIME
+    return _RESTRICTED_ROOTS_ENV in os.environ
+
+
+def _is_within_lexical_roots(path: str, roots: List[str]) -> bool:
+    return os.path.isabs(path) and os.path.normpath(path) == path and any(
+        path == root or path.startswith(root.rstrip(os.sep) + os.sep) for root in roots
+    )
+
+
 class PathNotAllowed(ValueError):
     """A path outside the allowed roots. The roots are runtime state the host
     pushes (runtime_allowed_roots), so this refusal may pass after a sync."""
@@ -223,6 +241,7 @@ class PathNotAllowed(ValueError):
 # JSON-RPC code for a PathNotAllowed refusal, distinct from invalid params so
 # the plugin can tell "outside the roots right now" from a malformed request.
 PATH_NOT_ALLOWED = -32011
+SOURCE_READ_DENIED = -32012
 
 
 def _validate_file_path_within_roots(v: str) -> str:
@@ -230,8 +249,15 @@ def _validate_file_path_within_roots(v: str) -> str:
         raise ValueError("file_path must be a non-empty string")
     if len(v) > 4096:
         raise ValueError("file_path too long (max 4096 chars)")
-    real = os.path.realpath(os.path.expanduser(v))
     allowed = _get_allowed_roots()
+    if _roots_are_restricted():
+        if not _is_within_lexical_roots(v, allowed):
+            raise PathNotAllowed(f"file_path outside allowed roots: {v}")
+        real = os.path.realpath(v, strict=True)
+        if _is_within_lexical_roots(real, allowed):
+            return real
+        raise PathNotAllowed(f"file_path outside allowed roots: {real}")
+    real = os.path.realpath(os.path.expanduser(v))
     for root in allowed:
         try:
             if os.path.commonpath([real, root]) == root:
@@ -263,6 +289,28 @@ class AllowedRootsRequest(BaseModel):
     # Absolute paths the host wants to whitelist for indexing.
     # Non-string / empty entries are dropped in `_normalise_roots`.
     roots: List[str] = Field(..., max_length=256)
+    restricted: bool = False
+
+
+class ReparsePointRequest(BaseModel):
+    path: str = Field(..., min_length=1, max_length=4096)
+
+
+def _is_windows_reparse_point(path: str) -> bool:
+    # Python and Node lstat can follow tags that are not name surrogates.
+    # GetFileAttributesW returns the attributes on the reparse point itself.
+    import ctypes
+
+    attributes = ctypes.WinDLL("kernel32", use_last_error=True).GetFileAttributesW
+    attributes.argtypes = [ctypes.c_wchar_p]
+    attributes.restype = ctypes.c_uint32
+    flags = attributes(path)
+    if flags == 0xFFFFFFFF:
+        error = ctypes.get_last_error()
+        if error in (2, 3):  # File or directory disappeared before lstat.
+            return False
+        raise ctypes.WinError(error)
+    return bool(flags & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
 class DeleteDocumentRequest(BaseModel):
@@ -629,6 +677,7 @@ METHOD_NAMES = (
     "worker_health",
     "runtime_info",
     "runtime_allowed_roots",
+    "runtime_is_reparse_point",
     "indexer_reindex",
     "indexer_reconcile",
     "documents_list",
@@ -668,19 +717,40 @@ def build_handlers(state: AppState, *, egress_relay: Optional[Any] = None) -> Di
 
     async def runtime_allowed_roots(params: Any) -> Dict[str, Any]:
         req = _validated(AllowedRootsRequest, params)
-        global _ALLOWED_ROOTS_RUNTIME
-        normalised = _normalise_roots(req.roots)
-        if not normalised:
+        global _ALLOWED_ROOTS_RUNTIME, _RESTRICTED_ROOTS_RUNTIME
+        roots = req.roots if req.restricted else _normalise_roots(req.roots)
+        if not roots:
             raise RequestError(INVALID_PARAMS, "roots must contain at least one valid path")
-        _ALLOWED_ROOTS_RUNTIME = normalised
-        _info("runtime.allowed_roots.updated", count=len(normalised))
-        return {"roots": normalised, "count": len(normalised)}
+        _ALLOWED_ROOTS_RUNTIME = roots
+        _RESTRICTED_ROOTS_RUNTIME = req.restricted
+        _info("runtime.allowed_roots.updated", count=len(roots))
+        return {"roots": roots, "count": len(roots)}
+
+    async def runtime_is_reparse_point(params: Any) -> Dict[str, Any]:
+        req = _validated(ReparsePointRequest, params)
+        path = req.path
+        if os.name != "nt" or not os.path.isabs(path) or os.path.normpath(path) != path:
+            raise RequestError(INVALID_PARAMS, "expected an absolute Windows path")
+        # The caller has already checked the parents in order. Keep this check
+        # lexical so the worker never resolves the component being inspected.
+        if not _is_within_lexical_roots(path, _get_allowed_roots()):
+            raise RequestError(PATH_NOT_ALLOWED, "path outside allowed roots")
+        return {"reparse": await _blocking(_is_windows_reparse_point, path)}
 
     async def indexer_reindex(params: Any) -> Dict[str, Any]:
-        req = _validated(ReindexRequest, params)
-        _open()
+        restricted = _roots_are_restricted()
         try:
-            result = await _exclusive(state, state.indexer.reindex, req.file_path, req.mode)
+            req = _validated(ReindexRequest, params)
+            _open()
+            reindex = state.indexer.reindex
+            if restricted:
+                reindex = functools.partial(reindex, restricted_read=True)
+            result = await _exclusive(state, reindex, req.file_path, req.mode)
+        except RequestError:
+            raise
+        except PermissionError as exc:
+            state.metrics["failed"] += 1
+            raise RequestError(SOURCE_READ_DENIED if restricted else SERVER_ERROR, str(exc)) from None
         except FileNotFoundError as exc:
             state.metrics["failed"] += 1
             raise RequestError(NOT_FOUND, str(exc)) from None
@@ -915,6 +985,7 @@ def build_handlers(state: AppState, *, egress_relay: Optional[Any] = None) -> Di
         "worker_health": worker_health,
         "runtime_info": runtime_info,
         "runtime_allowed_roots": runtime_allowed_roots,
+        "runtime_is_reparse_point": runtime_is_reparse_point,
         "indexer_reindex": indexer_reindex,
         "indexer_reconcile": indexer_reconcile,
         "documents_list": documents_list,

@@ -1,8 +1,14 @@
-import { mkdtemp, writeFile, rm, symlink, unlink } from "node:fs/promises";
+import { access, mkdir, mkdtemp, realpath, writeFile, rm, symlink, unlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FolderAutoIndexer } from "../src/folderIndexer";
+import { DirectoryReadRefusal, isApprovedScanPath, resolveApprovedRead } from "../src/directoryReadGrant.js";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...fs, access: vi.fn(fs.access) };
+});
 
 afterEach(() => {
   // Ensure fake timers from one test don't bleed into the next.
@@ -605,6 +611,92 @@ describe("FolderAutoIndexer", () => {
       expect(client.removeDocument).toHaveBeenCalledWith("doc-1");
     } finally {
       await rm(dir, { recursive: true });
+    }
+  });
+
+  it("preserves an unapproved legacy mapping without access and an approved mapping on EPERM", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ave-scan-access-")));
+    const approved = join(dir, "approved");
+    const denied = join(approved, "denied.md");
+    const legacy = join(dir, "legacy.md");
+    const client = makeClient();
+    const removedFromState = vi.fn();
+    try {
+      await mkdir(approved);
+      await writeFile(denied, "# existing");
+      const indexer = new FolderAutoIndexer({
+        client,
+        folders: [],
+        resolveScanPath: async (filePath) => isApprovedScanPath([approved], filePath)
+          ? (await resolveApprovedRead(filePath, [approved], "Read refused", undefined, "contained")).path
+          : undefined,
+      });
+      indexer.onFileRemoved = removedFromState;
+      indexer.prePopulateCacheFromState(new Map([
+        [legacy, { docId: "legacy", mtimeMs: 1 }],
+        [denied, { docId: "denied", mtimeMs: 2 }],
+      ]));
+      const accessMock = vi.mocked(access);
+      accessMock.mockClear();
+      await accessMock.withImplementation(async (filePath) => {
+        const code = filePath === legacy ? "ENOENT" : "EPERM";
+        throw Object.assign(new Error(code), { code });
+      }, async () => {
+        await indexer.scanOnce();
+        expect(accessMock).toHaveBeenCalledExactlyOnceWith(denied);
+      });
+      expect(client.removeDocument).not.toHaveBeenCalled();
+      expect(removedFromState).not.toHaveBeenCalled();
+      expect(indexer.getIndexedEntries()).toEqual([
+        { filePath: legacy, docId: "legacy", mtimeMs: 1 },
+        { filePath: denied, docId: "denied", mtimeMs: 2 },
+      ]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps baseline stale pruning on unrestricted scans when access returns EPERM", async () => {
+    const path = resolve(tmpdir(), "cached.md");
+    const client = makeClient();
+    const onFileRemoved = vi.fn();
+    const indexer = new FolderAutoIndexer({ client, folders: [] });
+    indexer.onFileRemoved = onFileRemoved;
+    indexer.prePopulateCacheFromState(new Map([[path, { docId: "cached", mtimeMs: 1 }]]));
+    await vi.mocked(access).withImplementation(async () => {
+      throw Object.assign(new Error("Denied"), { code: "EPERM" });
+    }, async () => { await indexer.scanOnce(); });
+    expect(client.removeDocument).toHaveBeenCalledExactlyOnceWith("cached");
+    expect(onFileRemoved).toHaveBeenCalledExactlyOnceWith(path, "cached");
+    expect(indexer.getIndexedEntries()).toHaveLength(0);
+  });
+
+  it("retains cached data when the worker refuses a restricted scan file after the path check", async () => {
+    const folder = await realpath(await mkdtemp(join(tmpdir(), "ave-worker-refusal-")));
+    const filePath = join(folder, "existing.md");
+    const client = makeClient();
+    const onFileFailed = vi.fn();
+    const onFileRemoved = vi.fn();
+    const refusal = new DirectoryReadRefusal("plugin-read-root-unverified", "Source read denied");
+    client.indexDocument.mockRejectedValueOnce(refusal);
+    try {
+      await writeFile(filePath, "# existing");
+      const indexer = new FolderAutoIndexer({
+        client, folders: [folder], onFileFailed,
+        resolveScanPath: async (path) => (await resolveApprovedRead(path, [folder], "Read refused", undefined, "contained")).path,
+        readRefusal: (error) => error instanceof DirectoryReadRefusal ? error : undefined,
+      });
+      indexer.onFileRemoved = onFileRemoved;
+      const cached = { docId: "cached", mtimeMs: 1 };
+      indexer.prePopulateCacheFromState(new Map([[filePath, cached]]));
+      await expect(indexer.scanOnce()).rejects.toMatchObject({ code: "plugin-read-root-unverified" });
+      expect(client.indexDocument).toHaveBeenCalled();
+      expect(onFileFailed).not.toHaveBeenCalled();
+      expect(onFileRemoved).not.toHaveBeenCalled();
+      expect(client.removeDocument).not.toHaveBeenCalled();
+      expect(indexer.getIndexedEntries()).toEqual([{ filePath, ...cached }]);
+    } finally {
+      await rm(folder, { recursive: true, force: true });
     }
   });
 

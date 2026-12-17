@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import io
+import json
 import logging
 import os
+import sqlite3
 import sys
 import threading
 import time
+import zipfile
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -117,6 +122,45 @@ def test_runtime_info_reports_the_document_count(handlers: Dict[str, Any]) -> No
     info = _call(handlers, "runtime_info")
     assert info["index_root"] == "/r"
     assert info["document_count"] == 1
+
+
+def test_restricted_roots_are_kept_verbatim_at_start_and_on_replacement(
+    handlers: Dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    initial = [str(tmp_path / "Approved;Folder"), str(tmp_path / "MixedCase")]
+    replacement = [initial[1], str(tmp_path / "AnotherFolder")]
+    monkeypatch.setattr(w, "_ALLOWED_ROOTS_RUNTIME", None)
+    monkeypatch.setattr(w, "_RESTRICTED_ROOTS_RUNTIME", False)
+    monkeypatch.setenv(w._RESTRICTED_ROOTS_ENV, json.dumps(initial))
+    monkeypatch.setenv(w._ALLOWED_ROOTS_ENV, os.pathsep.join(initial))
+
+    def unexpected_realpath(path: str, *args: Any, **kwargs: Any) -> str:
+        pytest.fail(f"restricted root was resolved: {path}")
+
+    with monkeypatch.context() as probe:
+        probe.setattr(os.path, "realpath", unexpected_realpath)
+        assert w._get_allowed_roots() == initial
+        assert _call(handlers, "runtime_allowed_roots", {"roots": replacement, "restricted": True}) == {
+            "roots": replacement, "count": len(replacement),
+        }
+        assert w._get_allowed_roots() == replacement
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows file attributes")
+def test_reparse_metadata_reads_only_inside_worker_roots(
+    handlers: Dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(w, "_ALLOWED_ROOTS_RUNTIME", None)
+    approved = tmp_path.resolve() / "approved"
+    approved.mkdir()
+    file = approved / "ordinary.md"
+    file.write_text("# fixture", encoding="utf-8")
+    monkeypatch.setattr(w, "_RESTRICTED_ROOTS_RUNTIME", False)
+    _call(handlers, "runtime_allowed_roots", {"roots": [str(approved)], "restricted": True})
+    assert _call(handlers, "runtime_is_reparse_point", {"path": str(file)}) == {"reparse": False}
+    with pytest.raises(sc.RequestError) as refusal:
+        _call(handlers, "runtime_is_reparse_point", {"path": str(approved.with_name("approved-sibling"))})
+    assert refusal.value.code == w.PATH_NOT_ALLOWED
 
 
 def test_documents_list_pages_by_cursor_and_validates_its_params(handlers: Dict[str, Any]) -> None:
@@ -743,6 +787,134 @@ def _plain_indexer(tmp_path: Path) -> LocalIndexer:
         embedding_client=_SwitchableEmbedding(),
         vector_store=_Vectors(),
     )
+
+
+@pytest.mark.parametrize("denial_errno", [errno.EACCES, errno.EPERM])
+def test_restricted_parse_denial_refuses_without_replacing_existing_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, denial_errno: int
+) -> None:
+    indexer = _plain_indexer(tmp_path)
+    path = tmp_path.resolve() / "existing.md"
+    path.write_text("# Existing content", encoding="utf-8")
+    monkeypatch.setattr(w, "_ALLOWED_ROOTS_RUNTIME", None)
+    monkeypatch.setattr(w, "_RESTRICTED_ROOTS_RUNTIME", False)
+    state = w.AppState(indexer=indexer, search=FakeSearch(), runtime_info={})
+    handlers = w.build_handlers(state)
+    try:
+        _call(handlers, "runtime_allowed_roots", {"roots": [str(path.parent)], "restricted": True})
+        result = _call(handlers, "indexer_reindex", {"file_path": str(path)})
+        assert result["status"] == "indexed"
+        doc_id = result["doc_id"]
+        before = indexer.get_document(doc_id)
+
+        def denied(source: str) -> Any:
+            try:
+                raise PermissionError(denial_errno, "Source read denied", source)
+            except PermissionError as exc:
+                raise RuntimeError("Parser could not open source") from exc
+
+        indexer._parser_overrides["md"] = denied
+        with pytest.raises(sc.RequestError) as excinfo:
+            _call(handlers, "indexer_reindex", {"file_path": str(path)})
+        assert excinfo.value.code == w.SOURCE_READ_DENIED
+        assert indexer.get_document(doc_id) == before
+    finally:
+        indexer.close()
+
+
+@pytest.mark.parametrize("denial_errno, wrapped", [(errno.EPERM, False), (errno.EACCES, True)])
+def test_restricted_embedded_image_source_denial_preserves_document_and_captions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, denial_errno: int, wrapped: bool
+) -> None:
+    indexer = _plain_indexer(tmp_path)
+    path = tmp_path.resolve() / "captioned.docx"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("word/media/image.png", b"fixture image")
+    monkeypatch.setattr(w, "_ALLOWED_ROOTS_RUNTIME", None)
+    monkeypatch.setattr(w, "_RESTRICTED_ROOTS_RUNTIME", False)
+    parsed = []
+
+    def parse_text(source: str) -> Any:
+        parsed.append(Path(source).read_bytes())
+        return [(1, f"Document text, parse {len(parsed)}")], 1
+
+    def denied_zip_open(source: str) -> Any:
+        denial = PermissionError(denial_errno, "Source read denied", source)
+        if wrapped:
+            raise RuntimeError("Image parser could not reopen source") from denial
+        raise denial
+
+    def raw_chunks(doc_id: str) -> list[tuple[str, str]]:
+        with closing(sqlite3.connect(indexer.sqlite_path)) as conn:
+            return conn.execute(
+                "SELECT chunk_id, raw_text FROM chunks WHERE doc_id = ? ORDER BY chunk_index",
+                (doc_id,),
+            ).fetchall()
+
+    monkeypatch.setattr(indexer, "_parse_docx", parse_text)
+    monkeypatch.setattr(indexer, "_caption_one", lambda _path: "Existing image caption")
+    state = w.AppState(indexer=indexer, search=FakeSearch(), runtime_info={})
+    handlers = w.build_handlers(state)
+    try:
+        _call(handlers, "runtime_allowed_roots", {"roots": [str(path.parent)], "restricted": True})
+        _call(handlers, "indexer_set_image_captioning", {"enabled": True})
+        result = _call(handlers, "indexer_reindex", {"file_path": str(path)})
+        assert result["status"] == "indexed"
+        doc_id = result["doc_id"]
+        before = indexer.get_document(doc_id)
+        before_chunks = raw_chunks(doc_id)
+        assert any("Existing image caption" in text for _, text in before_chunks)
+
+        monkeypatch.setattr(zipfile, "ZipFile", denied_zip_open)
+        with pytest.raises(sc.RequestError) as excinfo:
+            _call(handlers, "indexer_reindex", {"file_path": str(path)})
+        assert len(parsed) == 2
+        assert excinfo.value.code == w.SOURCE_READ_DENIED
+        assert indexer.get_document(doc_id) == before
+        assert raw_chunks(doc_id) == before_chunks
+    finally:
+        indexer.close()
+
+
+def test_restricted_image_cache_mkdir_denial_allows_text_indexing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    indexer = _plain_indexer(tmp_path)
+    path = tmp_path.resolve() / "readable.docx"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("word/media/image.png", b"fixture image")
+    monkeypatch.setattr(w, "_ALLOWED_ROOTS_RUNTIME", None)
+    monkeypatch.setattr(w, "_RESTRICTED_ROOTS_RUNTIME", False)
+    text = "Readable document text"
+    cache_root = Path(indexer.workspace) / "image_cache"
+    mkdir = Path.mkdir
+    cache_attempts: list[Path] = []
+
+    def parse_text(source: str) -> Any:
+        Path(source).read_bytes()
+        return [(1, text)], 1
+
+    def deny_cache_mkdir(directory: Path, *args: Any, **kwargs: Any) -> None:
+        if directory.parent == cache_root:
+            cache_attempts.append(directory)
+            raise PermissionError(errno.EACCES, "Cache directory write denied", str(directory))
+        mkdir(directory, *args, **kwargs)
+
+    state = w.AppState(indexer=indexer, search=FakeSearch(), runtime_info={})
+    handlers = w.build_handlers(state)
+    try:
+        _call(handlers, "runtime_allowed_roots", {"roots": [str(path.parent)], "restricted": True})
+        _call(handlers, "indexer_set_image_captioning", {"enabled": True})
+        monkeypatch.setattr(indexer, "_parse_docx", parse_text)
+        monkeypatch.setattr(Path, "mkdir", deny_cache_mkdir)
+        result = _call(handlers, "indexer_reindex", {"file_path": str(path)})
+        assert len(cache_attempts) == 1
+        assert result["status"] == "indexed"
+        with closing(sqlite3.connect(indexer.sqlite_path)) as conn:
+            chunks = conn.execute("SELECT raw_text FROM chunks WHERE doc_id = ?", (result["doc_id"],)).fetchall()
+        assert chunks == [(text,)]
+    finally:
+        indexer.close()
 
 
 @pytest.mark.skipif(sys.platform == "win32" or getattr(os, "getuid", lambda: 1)() == 0, reason="needs POSIX permissions")
