@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.8.5] - Unreleased
+
+- Honor Ave's Windows folder read approvals for indexing, previews, and watchers. On older Windows hosts, update Ave and approve folders in Extension settings. macOS and Linux retain existing behavior when the host method is unavailable.
+- Revoke a current Windows folder approval in Ave before removing the folder from Local Indexer.
+
 ## [0.8.4] - Unreleased
 
 Use Ave's worker state directory for the default scratch workspace, so Local Indexer can start with its background worker approval and no plugin-data write grant. User-chosen storage still goes through Ave's existing permission checks. Legacy index rebuilds read their SQLite copies in the plugin process.

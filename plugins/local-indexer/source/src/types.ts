@@ -11,6 +11,7 @@ export type {
 export type IndexMode = "auto" | "pdf" | "md" | "docx" | "pptx" | "xlsx" | "txt" | "html" | "image";
 
 export interface LocalIndexerWorkerOptions {
+  readonly approvedSourceRoots?: readonly string[];
   /**
    * 호스트-중재 워커 spawn primitive (`hostApi.spawnWorker`). 워커는 호스트가
    * (gate ON 이면 confined 로) 띄우고, plugin 과는 worker stdio control v1
@@ -231,11 +232,14 @@ export type FolderIndexStatus =
   | "needs_scan"
   | "empty"
   | "missing"
-  | "images_disabled";
+  | "images_disabled"
+  | "read_refused";
 
 export interface FolderIndexSummary {
   folder: string;
   status: FolderIndexStatus;
+  error?: string;
+  code?: string;
   totalFiles: number;
   indexedFiles: number;
   staleFiles: number;

@@ -108,6 +108,7 @@ function makeContext(hostRoot: string) {
     config: { scanFolders: [hostRoot] },
     log: vi.fn(),
     hostApi: {
+      listApprovedDirectoryReads: vi.fn(async (): Promise<readonly string[] | null> => null),
       addTask: vi.fn(),
       saveNote: vi.fn(),
       config: {

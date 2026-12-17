@@ -182,6 +182,7 @@ const FOLDER_STATUS_LABELS = Object.freeze({
   needs_scan: "\uC2A4\uCE94 \uD544\uC694",
   images_disabled: "\uC774\uBBF8\uC9C0 \uCEA1\uC158 \uAEBC\uC9D0",
   missing: "\uB204\uB77D",
+  read_refused: "읽기 승인 필요",
   empty: "\uBE44\uC5B4 \uC788\uC74C",
   unknown: "\uC54C \uC218 \uC5C6\uC74C",
 });
@@ -610,7 +611,7 @@ export async function mount(context) {
       const meta = document.createElement("div");
       meta.className = "folder-meta";
       const countSpan = document.createElement("span");
-      countSpan.textContent = `${displayIndexed} / ${displayTotal} 색인됨${failedNote}`;
+      countSpan.textContent = summary.error ?? `${displayIndexed} / ${displayTotal} 색인됨${failedNote}`;
       meta.appendChild(countSpan);
       if (ts) {
         const dot = document.createElement("span");
@@ -625,7 +626,7 @@ export async function mount(context) {
 
       const actions = document.createElement("div");
       actions.className = "folder-actions";
-      if (showRefresh) {
+      if (showRefresh && !summary.error) {
         const refreshBtn = document.createElement("button");
         refreshBtn.className = "sm ghost";
         refreshBtn.setAttribute("data-refresh-folder", summary.folder);

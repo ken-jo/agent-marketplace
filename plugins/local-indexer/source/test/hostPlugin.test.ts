@@ -11,7 +11,7 @@ const indexDocumentMock = vi.fn(async (filePath) => `doc:${filePath}`);
 const invalidateImageEntriesMock = vi.fn(() => 0);
 const localIndexerStartMock = vi.fn(async (_locations: { workspace?: string; allowedRoots?: string[] }) => {});
 const localIndexerStopMock = vi.fn(async () => {});
-const folderAutoIndexerEnsureWatchingMock = vi.fn(async () => {});
+const folderAutoIndexerEnsureWatchingMock = vi.fn(async (_folders: string[]) => {});
 const folderAutoIndexerStopMock = vi.fn(async () => {});
 const localIndexerPluginInstances: Array<{ started: boolean; opts?: any }> = [];
 // Spy hook used by the image-embedding handler tests below.
@@ -194,7 +194,7 @@ vi.mock("../src/folderIndexer.js", () => {
     }
 
     async ensureWatching() {
-      await folderAutoIndexerEnsureWatchingMock();
+      await folderAutoIndexerEnsureWatchingMock(this.folders);
       this.started = true;
     }
 
@@ -393,6 +393,8 @@ function makeContext(hostRoot, config = {}, options = {}) {
     stderr: auditSpy,
     hostApi: {
       pickFolders: pickFoldersMock,
+      listApprovedDirectoryReads: vi.fn(async (): Promise<readonly string[] | null> => null),
+      resolveMappedDriveRoot: vi.fn(async () => null),
       raiseAlert: vi.fn(async () => ({ status: "disabled_by_user" as const })),
       addTask: vi.fn(),
       saveNote: vi.fn(),
@@ -491,6 +493,172 @@ describe("hostPlugin createPlugin", () => {
     await rm(hostRoot, { recursive: true, force: true });
     vi.restoreAllMocks();
     vi.clearAllMocks();
+  });
+
+  it("keeps legacy registrations visible without granting watcher, worker, or purge access", async () => {
+    const legacy = join(fixtureUserHome(hostRoot), "Legacy");
+    const approved = join(fixtureUserHome(hostRoot), "Approved");
+    const workspace = join(hostRoot, "plugin-data", ".local-indexer-workspace");
+    await mkdir(workspace, { recursive: true });
+    await writeFile(join(workspace, "folders.json"), JSON.stringify({ folders: [legacy, approved] }));
+    await mkdir(approved, { recursive: true });
+    mockDocuments[0]!.path = join(legacy, "a.pdf");
+    const { ctx } = makeContext(hostRoot, { realtimeWatch: true, scanFolders: [legacy] });
+    ctx.hostApi.listApprovedDirectoryReads.mockResolvedValue([approved]);
+    const plugin = await createPlugin(ctx);
+    try {
+      await plugin.onPublished();
+      await vi.waitFor(() => expect(setAllowedRootsMock).toHaveBeenCalled());
+      expect(ctx.hostApi.listApprovedDirectoryReads).toHaveBeenCalledTimes(1);
+      expect(localIndexerPluginInstances.at(-1)?.opts?.approvedSourceRoots).toEqual([approved]);
+      expect(localIndexerStartMock.mock.calls[0]?.[0].allowedRoots).toContain(approved);
+      expect(localIndexerStartMock.mock.calls[0]?.[0].allowedRoots).not.toContain(legacy);
+      expect(folderAutoIndexerEnsureWatchingMock).toHaveBeenCalledWith([approved]);
+      expect(setAllowedRootsMock.mock.calls[0]?.[0]).not.toContain(legacy);
+      const listing = await plugin.handlers.index_folders();
+      expect(listing.folders).toEqual([legacy, approved]);
+      expect(listing.summaries[0]).toMatchObject({ status: "read_refused", code: "plugin-read-root-unapproved" });
+      await expect(plugin.handlers.index_scan()).rejects.toMatchObject({ code: "plugin-read-root-unapproved" });
+      await expect(plugin.handlers.index_folders_purge_orphans())
+        .rejects.toMatchObject({ code: "plugin-read-root-unapproved" });
+      expect(removeDocumentMock).not.toHaveBeenCalled();
+      await expect(plugin.handlers.index_folders({ action: "remove", folder: legacy }))
+        .resolves.toMatchObject({ removed: true, folders: [approved] });
+      expect(removeDocumentMock).toHaveBeenCalledWith("d1");
+    } finally {
+      await plugin.stop();
+    }
+  });
+
+  it("refuses unapproved single add, batch rows, and preview while accepting the exact approved folder", async () => {
+    const approved = join(fixtureUserHome(hostRoot), "Approved");
+    const child = join(approved, "Child");
+    const sibling = join(fixtureUserHome(hostRoot), "Approved-Sibling");
+    await mkdir(child, { recursive: true });
+    const { ctx } = makeContext(hostRoot, { scanFolders: [approved] });
+    ctx.hostApi.listApprovedDirectoryReads.mockResolvedValue([approved]);
+    const plugin = await createPlugin(ctx);
+    const refusal = { code: "plugin-read-root-unapproved" };
+    await expect(plugin.handlers.index_folders({ action: "add", folder: child })).rejects.toMatchObject(refusal);
+    expect(await plugin.handlers.index_preview_folder({ folder: child }))
+      .toMatchObject({ ...refusal, error: expect.any(String) });
+    expect(await plugin.handlers.index_folders({ action: "add", folders: [child, sibling, approved] }))
+      .toMatchObject({
+        failures: [{ folder: child, ...refusal }, { folder: sibling, ...refusal }],
+        skipped: [{ folder: approved }],
+      });
+    await expect(plugin.handlers.index_folders({ action: "remove", folder: approved }))
+      .rejects.toMatchObject({ code: "plugin-read-root-revocation-pending" });
+    await plugin.stop();
+  });
+
+  it("indexes a dropped file under an approved folder without widening to parents or siblings", async () => {
+    const home = fixtureUserHome(hostRoot);
+    const approved = join(home, "Approved");
+    const nested = join(approved, "Nested");
+    const sibling = join(home, "Approved-Sibling");
+    const file = join(nested, "notes.md");
+    await mkdir(nested, { recursive: true });
+    await mkdir(sibling, { recursive: true });
+    await writeFile(file, "# notes");
+    const { ctx } = makeContext(hostRoot);
+    ctx.hostApi.listApprovedDirectoryReads.mockResolvedValue([approved]);
+    const plugin = await createPlugin(ctx);
+    try {
+      await expect(plugin.handlers.index_scan({ paths: ["~/Approved/Nested/notes.md"] }))
+        .resolves.toMatchObject({ indexed: 1 });
+      expect(indexDocumentMock).toHaveBeenCalledExactlyOnceWith(file);
+      expect(setAllowedRootsMock.mock.calls.at(-1)?.[0]).toContain(nested);
+      expect(setAllowedRootsMock.mock.calls.at(-1)?.[0]).not.toContain(home);
+      for (const target of [home, join(sibling, "notes.md")]) {
+        await expect(plugin.handlers.index_scan({ paths: [file, target] }))
+          .rejects.toMatchObject({ code: "plugin-read-root-unapproved" });
+      }
+      expect(indexDocumentMock).toHaveBeenCalledTimes(1);
+    } finally {
+      await plugin.stop();
+    }
+  });
+
+  it.each([
+    { platform: "win32", method: "missing", refused: true },
+    { platform: "linux", method: "missing", refused: false },
+    { platform: "darwin", method: "missing", refused: false },
+    { platform: "win32", method: "null", refused: false },
+  ])("activates on $platform with a $method grant method result", async ({ platform, method, refused }) => {
+    const folder = join(fixtureUserHome(hostRoot), "Documents");
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(folder, "a.md"), "# available");
+    const { ctx } = makeContext(hostRoot, { scanFolders: [folder] });
+    const { listApprovedDirectoryReads, ...legacyHostApi } = ctx.hostApi;
+    const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: platform });
+    let plugin: Awaited<ReturnType<typeof createPlugin>>;
+    try {
+      plugin = await createPlugin(method === "missing" ? { ...ctx, hostApi: legacyHostApi } : ctx);
+    } finally {
+      Object.defineProperty(process, "platform", platformDescriptor);
+    }
+    try {
+      await plugin.onPublished();
+      expect(localIndexerStartMock).toHaveBeenCalledTimes(1);
+      const preview = await plugin.handlers.index_preview_folder({ folder });
+      if (refused) {
+        expect(preview).toMatchObject({
+          code: "plugin-read-root-unapproved",
+          error: expect.stringMatching(/Update Ave.*Extension settings|Ave를 업데이트.*확장 설정/),
+        });
+        await expect(plugin.handlers.index_folders({ action: "remove", folder }))
+          .rejects.toMatchObject({ code: "plugin-read-root-unapproved" });
+      } else {
+        expect(preview).toMatchObject({ total: 1, byType: { md: 1 } });
+      }
+      expect(listApprovedDirectoryReads).toHaveBeenCalledTimes(method === "missing" ? 0 : 1);
+    } finally {
+      await plugin.stop();
+    }
+  });
+
+  it("retains the host refusal reason when the grant lookup rejects and never falls back to saved folders", async () => {
+    const folder = join(fixtureUserHome(hostRoot), "Documents");
+    await mkdir(folder, { recursive: true });
+    const { ctx } = makeContext(hostRoot, { scanFolders: [folder] });
+    ctx.hostApi.listApprovedDirectoryReads.mockRejectedValue({
+      code: "plugin-directory-read-refused",
+      detail: { reason: "plugin-read-root-changed" },
+    });
+    const plugin = await createPlugin(ctx);
+    try {
+      const listing = await plugin.handlers.index_folders();
+      expect(listing.folders).toEqual([folder]);
+      expect(listing.summaries[0]).toMatchObject({ code: "plugin-read-root-changed" });
+      expect(await plugin.handlers.index_preview_folder({ folder }))
+        .toMatchObject({ code: "plugin-read-root-changed" });
+      expect(localIndexerStartMock.mock.calls[0]?.[0].allowedRoots).not.toContain(folder);
+      expect(ctx.hostApi.listApprovedDirectoryReads).toHaveBeenCalledTimes(1);
+    } finally {
+      await plugin.stop();
+    }
+  });
+
+  it("surfaces a denied filesystem walk instead of treating the folder as empty during orphan purge", async () => {
+    const folder = join(fixtureUserHome(hostRoot), "Documents");
+    await mkdir(folder, { recursive: true });
+    mockDocuments[0]!.path = join(folder, "a.pdf");
+    lstatHook = (path, metadata) => {
+      if (path === folder) throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+      return metadata;
+    };
+    const { ctx } = makeContext(hostRoot, { scanFolders: [folder] });
+    ctx.hostApi.listApprovedDirectoryReads.mockResolvedValue([folder]);
+    const plugin = await createPlugin(ctx);
+    try {
+      await expect(plugin.handlers.index_folders_purge_orphans())
+        .rejects.toMatchObject({ code: "plugin-read-root-unverified" });
+      expect(removeDocumentMock).not.toHaveBeenCalled();
+    } finally {
+      await plugin.stop();
+    }
   });
 
   it("exposes lifecycle methods without host shutdown registration", async () => {
@@ -1076,6 +1244,23 @@ describe("hostPlugin createPlugin", () => {
         .filter(([name, payload]: [string, any]) => name === "index.warning" && payload.kind === "index-migration")
         .map(([, payload]: [string, any]) => payload.message);
     }
+
+    it("defers the rebuild and keeps legacy data when a saved source has no read approval", async () => {
+      const legacy = await legacyIndexFixture();
+      await savedFolders();
+      const { ctx } = makeContext(hostRoot);
+      ctx.hostApi.listApprovedDirectoryReads.mockResolvedValue([]);
+      const plugin = await createPlugin(ctx);
+      try {
+        const status = await settledMigration(plugin);
+        expect(status).toMatchObject({ phase: "kept-old", deferred: "folder-read-refused" });
+        expect(await readFile(join(legacy, "fts5.sqlite"), "utf-8")).toBe("pre-0.8.0 index");
+        expect(legacyIndexManifestMock).not.toHaveBeenCalled();
+        await expect(stat(ledgerPath())).rejects.toMatchObject({ code: "ENOENT" });
+      } finally {
+        await plugin.stop();
+      }
+    });
 
     it("rebuilds visibly and deletes the old index once the new one covers it", async () => {
       const legacy = await legacyIndexFixture();

@@ -435,6 +435,7 @@ export class LocalIndexerPlugin {
       env.CURL_CA_BUNDLE = corpCaPath;        // curl backend
       workerReadGrantPaths.push(corpCaPath);
     }
+    workerReadGrantPaths.push(...(this.options.approvedSourceRoots ?? []));
 
     // Host-mediated spawn over worker stdio control v1: the host resolves
     // this only after the worker answered `$/ai.agent-connector.ave/hello`. No socket, no port.
