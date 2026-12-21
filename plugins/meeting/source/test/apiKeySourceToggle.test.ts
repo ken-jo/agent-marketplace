@@ -18,8 +18,9 @@ import { ChangeStream } from "../src/changeStream.js";
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import createPlugin from "../src/hostPlugin.js";
 import type { HostFetchInit, PluginHostApi, PluginWorkerSpec, ResolveApiKeyResult, SpawnedPluginWorker } from "@ave/plugin-contract";
 
@@ -155,8 +156,8 @@ describe("STT key resolution — resolveApiKey contract", () => {
   it("segments direct and staged uploads before leased file STT", async () => {
     const priorFfmpeg = process.env.AVE_MEETING_FFMPEG_PATH;
     const priorFfprobe = process.env.AVE_MEETING_FFPROBE_PATH;
-    process.env.AVE_MEETING_FFMPEG_PATH = new URL(import.meta.url).pathname;
-    process.env.AVE_MEETING_FFPROBE_PATH = new URL(import.meta.url).pathname;
+    process.env.AVE_MEETING_FFMPEG_PATH = fileURLToPath(import.meta.url);
+    process.env.AVE_MEETING_FFPROBE_PATH = fileURLToPath(import.meta.url);
     try {
       const requests: HostFetchInit[] = [];
       vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
@@ -178,6 +179,7 @@ describe("STT key resolution — resolveApiKey contract", () => {
             for (const listener of stdout) listener("1\n");
           } else {
             const segment = (spec.args?.at(-1) ?? "").replace("%05d", "00000");
+            mkdirSync(dirname(segment), { recursive: true });
             const wav = Buffer.alloc(46);
             wav.write("RIFF", 0, "ascii");
             wav.writeUInt32LE(38, 4);
@@ -202,6 +204,7 @@ describe("STT key resolution — resolveApiKey contract", () => {
         release: async () => {}, onClosed: () => () => {},
       }));
       const { context } = makeContext({ resolveApiKey, spawnWorker });
+      context.pluginDataDir = join(context.pluginRoot, "data");
       const plugin = await createPlugin(context);
       const result = await plugin.handlers.meeting_upload_file({
         sessionId: "direct-17mb",

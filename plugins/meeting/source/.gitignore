@@ -5,4 +5,3 @@ coverage/
 *.tsbuildinfo
 .omc/
 package-lock.json
-vendor/ffmpeg/*/

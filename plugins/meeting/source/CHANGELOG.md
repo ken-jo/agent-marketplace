@@ -1,6 +1,12 @@
 # Changelog
 
-## [0.10.5] - Unreleased
+## [0.11.0] - Unreleased
+
+- Require Ave 0.17.0 and protocol 5. Ave installs and verifies FFmpeg on Windows, Linux and macOS.
+- Keep staged input read-only for workers. Import audio segments from each worker's state directory after exit.
+- Retire the startup installer and its network and background worker permissions. Clean up obsolete cache directories on publication.
+
+## [0.10.5]
 
 Declare the two effects the extension runs outside a tool call, so Ave can ask for them once when the extension is enabled instead of refusing them. `background:call-llm` covers the intermediate summaries made while a live recording streams audio, and the final summary written when the extension shuts down with a recording still open. `background:spawn-worker` covers the FFmpeg runtime check and install that starts once the extension is published.
 

@@ -29,7 +29,7 @@ export const ALERTS_RELEASE_VERSION = "0.11.0";
 /** First released app with protocol 5; new extension sources must use this floor. */
 export const PROTOCOL_5_RELEASE_VERSION = "0.15.0";
 /** The manifest fields a descriptor copies as the plugin's authority (design §5.2). */
-export const AUTHORITY_FIELDS = ["capabilities", "networkAccess", "hostSecrets", "pluginAccess", "auth", "requires", "dependencies", "sandbox"];
+export const AUTHORITY_FIELDS = ["capabilities", "networkAccess", "hostSecrets", "pluginAccess", "auth", "requires", "dependencies", "runtimeDependencies", "sandbox"];
 
 /** Top-level package directories and the kind each holds (design §3.1, §3.3). */
 /** Kinds explicitly retired by Ave; unknown kinds are validation errors. */

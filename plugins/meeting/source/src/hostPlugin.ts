@@ -17,12 +17,9 @@ import { SessionStore, type PersistedSession } from "./persistence/sessionStore.
 import { PrepStore } from "./persistence/prepStore.js";
 import { CategoryStore } from "./persistence/categoryStore.js";
 import {
-  FFMPEG_VENDOR_PLATFORM,
-  MediatedSpawnStartError,
-  ensureFfmpegRuntime,
-  ffmpegExecutableName,
-  ffmpegRuntimeLibraryEnv,
-  managedFfmpegPlatformDir,
+  cleanupFfmpegCache,
+  type MeetingWorkerSpec,
+  resolveFfmpegExecutable,
   runMediatedCommand,
 } from "./ffmpegRuntime.js";
 import { normalizeSessionCategory, projectSessionMetadata } from "./persistence/sessionMetadata.js";
@@ -36,12 +33,14 @@ import { randomUUID } from "node:crypto";
 import type { AlertInput, ApiKeyLease, HostFetchInit, PluginHostApi } from "@ave/plugin-contract";
 import { raiseWithDiagnostics } from "./alerts/alert-result.js";
 import { summaryReadyAlert } from "./alerts/meeting-summary-detector.js";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import {
   appendFileSync,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdtempSync,
+  renameSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -80,7 +79,6 @@ import type {
   AudioCaptureHandle,
   AudioCaptureRequest,
   FloatingPanelHandle,
-  PluginWorkerSpec,
   SpawnedPluginWorker,
 } from "@ave/plugin-contract";
 
@@ -130,7 +128,7 @@ type HostPluginContext = {
      * reach this member exists to remove, on the hosts least able to contain
      * it.
      */
-    spawnWorker?(spec: PluginWorkerSpec): Promise<SpawnedPluginWorker>;
+    spawnWorker?(spec: MeetingWorkerSpec): Promise<SpawnedPluginWorker>;
     /**
      * Host-owned audio capture (Ave >= 0.6.4). The host runs the renderer,
      * the worklet and the loopback wiring; this plugin supplies a sample rate,
@@ -206,39 +204,6 @@ export const STAGED_UPLOAD_TTL_MS = 30 * 60 * 1000;
 const STAGED_UPLOAD_DIR_PREFIX = "upload-";
 const STAGED_UPLOAD_FFPROBE_TIMEOUT_MS = 30_000;
 const STAGED_UPLOAD_FFMPEG_TIMEOUT_MS = 45 * 60 * 1000;
-let ffmpegManagedPlatformDir: string | null = null;
-
-function resolveFfmpegExecutable(name: "ffmpeg" | "ffprobe"): string {
-  const exe = ffmpegExecutableName(name);
-  const explicitPath =
-    name === "ffmpeg"
-      ? process.env.AVE_MEETING_FFMPEG_PATH
-      : process.env.AVE_MEETING_FFPROBE_PATH;
-  const explicitDir = process.env.AVE_MEETING_FFMPEG_DIR;
-  const candidates = [
-    explicitPath,
-    explicitDir ? join(explicitDir, exe) : undefined,
-    explicitDir ? join(explicitDir, "bin", exe) : undefined,
-    ffmpegManagedPlatformDir ? join(ffmpegManagedPlatformDir, "bin", exe) : undefined,
-    ffmpegManagedPlatformDir ? join(ffmpegManagedPlatformDir, exe) : undefined,
-    join(__dirname, "vendor", "ffmpeg", FFMPEG_VENDOR_PLATFORM, "bin", exe),
-    join(__dirname, "vendor", "ffmpeg", FFMPEG_VENDOR_PLATFORM, exe),
-  ].filter((candidate): candidate is string => typeof candidate === "string" && candidate.length > 0);
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
-  }
-  return name;
-}
-
-function missingFfmpegMessage(name: "ffmpeg" | "ffprobe"): string {
-  const exe = ffmpegExecutableName(name);
-  return (
-    `${name} executable is required for >25MB uploads; ` +
-    `expected plugin-managed binary at pluginDataDir/vendor/ffmpeg/${FFMPEG_VENDOR_PLATFORM}/bin/${exe}, ` +
-    `bundled binary at dist/vendor/ffmpeg/${FFMPEG_VENDOR_PLATFORM}/bin/${exe}, ` +
-    "or install FFmpeg on PATH"
-  );
-}
 const STAGED_SEGMENT_MIME = "audio/wav";
 
 /**
@@ -573,50 +538,33 @@ interface FfmpegToolRun {
   readonly args: readonly string[];
   readonly workerId: string;
   readonly spawnWorker: NonNullable<HostPluginContext["hostApi"]["spawnWorker"]>;
-  /** Extra paths the tool reads or writes; the host grants nothing from argv. */
-  readonly readPaths?: readonly string[];
-  readonly writePaths?: readonly string[];
+  readonly dataDir: string;
   readonly timeoutMs: number;
   readonly signal?: AbortSignal;
 }
 
 async function runFfmpegTool(run: FfmpegToolRun): Promise<{ stdout: string; stderr: string }> {
-  const executable = resolveFfmpegExecutable(run.tool);
-  // `resolveFfmpegExecutable` answers with the BARE NAME when it found no
-  // bundled or managed runtime, which means "let PATH decide" — a real source
-  // (`ensureFfmpegRuntime` calls it `path`). Keeping the distinction lets a
-  // failure to start be reported as the missing runtime it usually is, rather
-  // than as a generic spawn error.
-  const relyingOnPath = executable === run.tool || executable === `${run.tool}.exe`;
-
-  try {
-    return await runMediatedCommand({
-      spawnWorker: run.spawnWorker,
-      workerId: run.workerId,
-      command: executable,
-      args: run.args,
-      env: ffmpegRuntimeLibraryEnv(executable),
-      readPaths: [...(relyingOnPath ? [] : [executable]), ...(run.readPaths ?? [])],
-      writePaths: run.writePaths,
-      timeoutMs: run.timeoutMs,
-      signal: run.signal,
-      label: run.tool,
-    });
-  } catch (err) {
-    // Only a START failure becomes "please install FFmpeg". A tool that ran
-    // and exited non-zero has already given its own verdict, and overwriting
-    // it here would report a corrupt input file as a missing runtime.
-    if (err instanceof MediatedSpawnStartError && relyingOnPath) {
-      throw new Error(missingFfmpegMessage(run.tool));
-    }
-    throw err;
-  }
+  const command = resolveFfmpegExecutable(run.tool);
+  const readPaths = [run.dataDir];
+  if (typeof command === "string" && isAbsolute(command)) readPaths.push(command);
+  return runMediatedCommand({
+    spawnWorker: run.spawnWorker,
+    workerId: run.workerId,
+    command,
+    args: run.args,
+    readPaths,
+    stateDirectory: run.tool === "ffmpeg",
+    timeoutMs: run.timeoutMs,
+    signal: run.signal,
+    label: run.tool,
+  });
 }
 
 export async function runFfprobeDurationSec(
   inputPath: string,
   opts: {
     workerId: string;
+    dataDir: string;
     spawnWorker: NonNullable<HostPluginContext["hostApi"]["spawnWorker"]>;
     signal?: AbortSignal;
     timeoutMs?: number;
@@ -637,7 +585,7 @@ export async function runFfprobeDurationSec(
     ],
     workerId: opts.workerId,
     spawnWorker: opts.spawnWorker,
-    readPaths: [inputPath],
+    dataDir: opts.dataDir,
     timeoutMs: opts.timeoutMs ?? STAGED_UPLOAD_FFPROBE_TIMEOUT_MS,
     signal: opts.signal,
   });
@@ -650,14 +598,22 @@ export async function runFfprobeDurationSec(
 
 export async function runFfmpegSegmenter(
   inputPath: string,
-  outputPattern: string,
+  segmentDir: string,
   opts: {
     workerId: string;
+    dataDir: string;
     spawnWorker: NonNullable<HostPluginContext["hostApi"]["spawnWorker"]>;
     signal?: AbortSignal;
     timeoutMs?: number;
   },
 ): Promise<void> {
+  // AVE_WORKER_STATE_DIR is injected into the environment, not expanded
+  // in argv. Use the sibling layout documented by PluginWorkerSpec.
+  if (!/^meeting-ffmpeg-[0-9]+$/u.test(opts.workerId)) throw new Error("Invalid FFmpeg worker id");
+  const workers = join(dirname(opts.dataDir), "workers");
+  const stateDir = join(workers, opts.workerId);
+  const prefix = randomUUID() + "-";
+  const outputPattern = join(stateDir, prefix + "%05d.wav");
   await runFfmpegTool({
     tool: "ffmpeg",
     args: [
@@ -691,13 +647,27 @@ export async function runFfmpegSegmenter(
     ],
     workerId: opts.workerId,
     spawnWorker: opts.spawnWorker,
-    readPaths: [inputPath],
-    // The segmenter writes `segment-%05d.wav` into this directory, so the
-    // DIRECTORY is the grant — the files do not exist yet to be named.
-    writePaths: [dirname(outputPattern)],
+    dataDir: opts.dataDir,
     timeoutMs: opts.timeoutMs ?? STAGED_UPLOAD_FFMPEG_TIMEOUT_MS,
     signal: opts.signal,
   });
+
+  // Import only this invocation's regular files after exit. Slots persist
+  // across restarts and can contain output from interrupted uploads.
+  for (const dir of [workers, stateDir, segmentDir]) {
+    if (!lstatSync(dir).isDirectory()) throw new Error("Invalid FFmpeg output directory");
+  }
+  const limit = Math.ceil(STAGED_UPLOAD_MAX_DURATION_SEC / STAGED_UPLOAD_SEGMENT_SEC) + 1;
+  for (let i = 0; i <= limit; i++) {
+    const suffix = String(i).padStart(5, "0") + ".wav";
+    const source = join(stateDir, prefix + suffix);
+    const stat = lstatSync(source, { throwIfNoEntry: false });
+    if (!stat) return;
+    if (i === limit || !stat.isFile() || stat.nlink !== 1 || stat.size > STT_AUDIO_MAX_BYTES) {
+      throw new Error("Invalid FFmpeg segment");
+    }
+    renameSync(source, join(segmentDir, "segment-" + suffix));
+  }
 }
 
 
@@ -1226,67 +1196,6 @@ export default async function createPlugin(context: HostPluginContext) {
     invalidate("meeting.summary.created", payload);
     raiseSummaryAlert(payload);
   };
-  ffmpegManagedPlatformDir = managedFfmpegPlatformDir(context.pluginDataDir);
-
-  // Unset until the first check is scheduled. NOT scheduled here: this factory
-  // also runs for a replacement generation that is still preparing, and the
-  // host refuses `spawnWorker` and `hostFetch` to that generation
-  // (`plugin_hostapi_denied`, "unavailable while a replacement generation is
-  // preparing") — every boot logged two WARN lines for a check that could not
-  // run yet. The check starts from `onPublished`, or from the first use that
-  // needs the runtime, whichever comes first.
-  let ffmpegRuntimeReady: Promise<unknown> | undefined;
-  const scheduleFfmpegRuntimeCheck = () => {
-    ffmpegRuntimeReady = ensureFfmpegRuntime({
-      pluginDataDir: context.pluginDataDir,
-      pluginDistDir: __dirname,
-      // The runtime archive comes off the internet, and a plugin child has no
-      // direct egress. Bound here rather than read inside: one place decides
-      // where the plugin's network goes.
-      hostFetch: requireHostFetch(),
-      // Same rule for processes. Installing the runtime runs `tar`/`unzip`/
-      // `otool` and then the new binaries themselves; a confined child has no
-      // `child_process`, and the host is what declares the grants each of
-      // those runs gets.
-      spawnWorker: requireSpawnWorker(),
-      diagnostic,
-    }).catch((err) => {
-      const message = (err as Error).message;
-      diagnostic("warn", "meeting_ffmpeg_runtime.unavailable", {
-        platform: FFMPEG_VENDOR_PLATFORM,
-        error: message,
-      });
-      throw err;
-    });
-    void ffmpegRuntimeReady.catch(() => { /* reported to stderr */ });
-  };
-  const requireFfmpegRuntime = async () => {
-    // A tool can be called after publication but before `onPublished` ran.
-    if (!ffmpegRuntimeReady) scheduleFfmpegRuntimeCheck();
-    const attempt = ffmpegRuntimeReady;
-    try {
-      await attempt;
-    } catch {
-      // One retry per failed attempt: the first caller to see the failure
-      // schedules it, and a concurrent caller joins that retry rather than
-      // starting a second install. (ensureFfmpegRuntime coalesces as well.)
-      if (ffmpegRuntimeReady === attempt) scheduleFfmpegRuntimeCheck();
-      await ffmpegRuntimeReady;
-    }
-  };
-  if (process.env.VITEST === "true") {
-    // Settled, so neither `onPublished` nor a first use schedules a check.
-    ffmpegRuntimeReady = Promise.resolve();
-    diagnostic("info", "meeting_ffmpeg_runtime.skipped", {
-      reason: "vitest",
-      platform: FFMPEG_VENDOR_PLATFORM,
-    });
-  }
-  /** Start the check once the generation is live. Not awaited: it may download. */
-  const warmFfmpegRuntime = () => {
-    if (!ffmpegRuntimeReady) scheduleFfmpegRuntimeCheck();
-  };
-
   // §9.2 Track B: configSchema-declared keys 는 호스트의 `hostApi.config.get`
   // accessor 로 읽는다. 과거 코드는 존재하지 않는 `hostApi.getConfig` 를
   // 가리키고 있어 (호스트 SDK 의 실제 surface 는 `hostApi.config.{get,set,onChange}`)
@@ -2015,31 +1924,6 @@ export default async function createPlugin(context: HostPluginContext) {
   const activeSessions = new Set<string>();
   const stagedUploads = new Map<string, StagedUploadState>();
   /**
-   * The mediated spawn, or a refusal.
-   *
-   * Read at the CALL SITE rather than captured once at activation, so a host
-   * that publishes the member gets it and one that does not gets a message
-   * naming the version rather than a `TypeError`. There is no other branch on
-   * purpose: reaching for `child_process.spawn` here would restore the ambient
-   * reach the member exists to remove, on exactly the hosts least able to
-   * contain it.
-   */
-  /**
-   * The mediated egress, or a refusal — the same shape as
-   * {@link requireSpawnWorker} and for the same reason. A direct-socket branch
-   * here would be direct egress, which is the whole of ambient axis 1.
-   */
-  function requireHostFetch(): NonNullable<HostPluginContext["hostApi"]["hostFetch"]> {
-    const hostFetch = hostApi.hostFetch;
-    if (!hostFetch) {
-      throw new Error(
-        "[meeting] requires a host with hostApi.hostFetch to install the FFmpeg runtime; host-mediated egress is not optional.",
-      );
-    }
-    return hostFetch.bind(hostApi);
-  }
-
-  /**
    * Opening a link in the user's browser, through the host.
    *
    * The plugin used to reach `shell.openExternal` by resolving the `electron`
@@ -2450,7 +2334,6 @@ export default async function createPlugin(context: HostPluginContext) {
 
   async function runStagedUploadSession(state: StagedUploadState) {
     try {
-      await requireFfmpegRuntime();
       throwIfStagedUploadAborted(state);
 
       recorder.start(state.sessionId, state.context);
@@ -2466,6 +2349,7 @@ export default async function createPlugin(context: HostPluginContext) {
       throwIfStagedUploadAborted(state);
       const durationSec = await runFfprobeDurationSec(state.inputPath, {
         workerId: ffmpegWorkerId("ffprobe", state.workerSlot),
+        dataDir: context.pluginDataDir,
         spawnWorker: requireSpawnWorker(),
         signal: state.abortController?.signal,
         timeoutMs: STAGED_UPLOAD_FFPROBE_TIMEOUT_MS,
@@ -2481,8 +2365,9 @@ export default async function createPlugin(context: HostPluginContext) {
 
       mkdirSync(state.segmentDir, { recursive: true });
       throwIfStagedUploadAborted(state);
-      await runFfmpegSegmenter(state.inputPath, join(state.segmentDir, "segment-%05d.wav"), {
+      await runFfmpegSegmenter(state.inputPath, state.segmentDir, {
         workerId: ffmpegWorkerId("ffmpeg", state.workerSlot),
+        dataDir: context.pluginDataDir,
         spawnWorker: requireSpawnWorker(),
         signal: state.abortController?.signal,
         timeoutMs: STAGED_UPLOAD_FFMPEG_TIMEOUT_MS,
@@ -4668,11 +4553,13 @@ export default async function createPlugin(context: HostPluginContext) {
 
     },
 
-    // Host lifecycle: runs once this generation is the active pointer, when
-    // `spawnWorker` and `hostFetch` answer. The FFmpeg check belongs here, not
-    // in the factory (see `ffmpegRuntimeReady`).
+    // A preparing replacement must not touch the active generation's cache.
     onPublished: () => {
-      warmFfmpegRuntime();
+      try {
+        cleanupFfmpegCache(context.pluginDataDir);
+      } catch {
+        diagnostic("warn", "meeting_ffmpeg_cache.cleanup_failed");
+      }
     },
 
     stop: async () => {

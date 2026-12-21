@@ -1,6 +1,6 @@
-# Ave Meeting 0.10.3
+# Ave Meeting 0.11.0
 
-Requires Ave 0.14.2 / host protocol 5. Views use the MCP Apps SDK and standard host-context theme variables.
+Requires Ave 0.17.0 / host protocol 5. Views use the MCP Apps SDK and standard host-context theme variables.
 Snapshot tools and the app-only, cursor-based `meeting_wait_changes` refresh views without a private channel.
 Users or agents explicitly request prep, recording and summaries. Automatic calendar subscriptions are removed.
 Copying minutes/links requests clipboard write permission; refused writes show an error. No clipboard reads.
@@ -27,36 +27,17 @@ bun run clean
 
 ## 대형 파일 업로드용 FFmpeg
 
-25MB 초과 업로드는 파일을 chunk로 받은 뒤 FFmpeg/FFprobe로 오디오를 분할해 STT에 전달합니다. 익스텐션은 부팅할 때마다 현재 OS/CPU에 맞는 런타임 유무를 확인하고, 없으면 백그라운드로 `pluginDataDir/vendor/ffmpeg/<platform-arch>/bin`에 다운로드합니다. 익스텐션 시작 자체는 다운로드를 기다리지 않으며, 대형 업로드 실행 시점에는 설치 완료를 기다린 뒤 FFmpeg를 호출합니다.
+Ave installs the pinned FFmpeg and FFprobe pair from `runtimeDependencies` during installation or update. The host verifies the archive size, SHA-256 and library layout. License files stay with the binaries in the sealed root.
 
-실행 파일 탐색 순서:
+| Platform | Builds for x64 and arm64 | Archive license |
+| --- | --- | --- |
+| Windows | [BtbN shared](https://github.com/BtbN/FFmpeg-Builds/releases/tag/autobuild-2026-09-30-13-08) | LGPL v3 |
+| Linux | [Musetric static](https://github.com/musetric/ffmpeg-builds/releases/tag/ffmpeg-n8.1.2) | LGPL v2.1 |
+| macOS | [dfloresc shared](https://github.com/dfloresc/ffmpeg-macos-builds/releases/tag/v9.0.1-1) | LGPL v2.1 or later |
 
-1. `AVE_MEETING_FFMPEG_PATH` / `AVE_MEETING_FFPROBE_PATH`
-2. `AVE_MEETING_FFMPEG_DIR`
-3. `pluginDataDir/vendor/ffmpeg/<platform-arch>/bin`
-4. `dist/vendor/ffmpeg/<platform-arch>/bin`
-5. 시스템 `PATH`
+Set `AVE_MEETING_FFMPEG_PATH` and `AVE_MEETING_FFPROBE_PATH` to absolute paths, or use the bare names `ffmpeg` and `ffprobe` to select system PATH. `AVE_MEETING_FFMPEG_DIR` selects a directory containing both tools directly or in `bin/`. Host policy still applies. A failed seal check never selects a different executable.
 
-익스텐션 관리 런타임 기본 대상:
-
-- Windows: `win32-x64`, `win32-arm64` — BtbN `lgpl-shared`
-- Linux: `linux-x64`, `linux-arm64` — BtbN `lgpl-shared`
-- macOS: `darwin-x64`, `darwin-arm64` — ColorsWind macOS LGPL shared build
-
-기본 아카이브는 플랫폼마다 고정된 릴리스 태그(BtbN 은 월말 autobuild, 2년 보존)와 그 아카이브의 sha256 으로 `src/ffmpegRuntime.ts` 에 고정되어 있습니다. 다운로드는 호스트의 `hostFetch` 를 거쳐 8 MiB HTTP Range 조각으로 받고(호스트 응답 상한 16 MiB), 압축 해제 전에 sha256 을 확인합니다. 맞지 않으면 설치를 거부하고 아카이브를 지웁니다.
-
-자동 다운로드를 끄려면 `AVE_MEETING_FFMPEG_AUTO_INSTALL=0`을 설정하세요. 특정 사내 미러나 검증된 빌드를 쓰려면 `AVE_MEETING_FFMPEG_VENDOR_URL` 또는 `AVE_MEETING_FFMPEG_VENDOR_<PLATFORM>_URL`로 HTTPS artifact URL을 지정할 수 있습니다. 이 URL 은 매니페스트 `networkAccess` 가 허용한 호스트에 있어야 하고, 같은 릴리스 디렉터리에 그 아카이브 항목이 있는 `checksums.sha256` 이 있어야 합니다(BtbN 릴리스 형식). 항목이 없거나 파일이 없으면 설치를 거부합니다. `gpl`, `gpl-shared`, `nonfree` artifact로 바꾸지 마세요.
-
-로컬 개발에서 미리 vendor에 설치하려면:
-
-```bash
-bun run install:ffmpeg
-bun run install:ffmpeg -- --platform linux-x64
-bun run install:ffmpeg -- --all
-bun run build
-```
-
-배포 산출물에는 명시적으로 vendoring한 런타임만 `dist/vendor/ffmpeg`에 복사됩니다. 일반 마켓플레이스 설치는 첫 부팅 다운로드 경로를 사용합니다.
+The worker reads staged input under Meeting data and writes WAV files in its private state directory. The host must transfer those files into the current staged upload after exit. Release requires Ave support for both dependency commands and this transfer. The #1109 install API alone is insufficient.
 
 ## 제공 Extension API
 
