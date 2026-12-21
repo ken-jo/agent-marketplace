@@ -5,6 +5,9 @@
       "items": {
         "enum": [
           "ai.agent-connector.ave/host/attachFloatingPanel",
+          "ai.agent-connector.ave/host/authDeviceCode/authorize",
+          "ai.agent-connector.ave/host/authDeviceCode/clear",
+          "ai.agent-connector.ave/host/authDeviceCode/fetch",
           "ai.agent-connector.ave/host/authRedirect/close",
           "ai.agent-connector.ave/host/authRedirect/open",
           "ai.agent-connector.ave/host/authRedirect/wait",
@@ -16,6 +19,7 @@
           "ai.agent-connector.ave/host/getSecret",
           "ai.agent-connector.ave/host/hasRoutineBySource",
           "ai.agent-connector.ave/host/hostFetch",
+          "ai.agent-connector.ave/host/listApprovedDirectoryReads",
           "ai.agent-connector.ave/host/listAudioInputDevices",
           "ai.agent-connector.ave/host/openAuthPartitionViewer",
           "ai.agent-connector.ave/host/openAuthWindow",
@@ -98,8 +102,17 @@
                 "lease-audience-denied",
                 "credential-conflict",
                 "worker-transport-unsupported",
+                "managed-python-unverified",
+                "plugin-directory-read-refused",
                 "worker-control-failed",
                 "worker-already-running",
+                "oauth-device-human-required",
+                "oauth-device-encrypted-storage-unavailable",
+                "oauth-device-denied",
+                "oauth-device-expired",
+                "oauth-device-canceled",
+                "oauth-device-unsupported",
+                "oauth-device-failed",
                 "host-internal"
               ]
             },
@@ -153,8 +166,17 @@
         "lease-audience-denied",
         "credential-conflict",
         "worker-transport-unsupported",
+        "managed-python-unverified",
+        "plugin-directory-read-refused",
         "worker-control-failed",
         "worker-already-running",
+        "oauth-device-human-required",
+        "oauth-device-encrypted-storage-unavailable",
+        "oauth-device-denied",
+        "oauth-device-expired",
+        "oauth-device-canceled",
+        "oauth-device-unsupported",
+        "oauth-device-failed",
         "host-internal"
       ]
     },
@@ -215,8 +237,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -292,6 +323,364 @@
           "$ref": "#/$defs/types/WireFloatingPanelHandle"
         }
       },
+      "ai.agent-connector.ave/host/authDeviceCode/authorize": {
+        "description": "Discover and authorize a public client; credentials remain encrypted in the host.",
+        "errors": {
+          "description": "The boundary's own refusals (plugin-inactive, path-unknown, path-not-dispatchable, path-not-implemented, argument-marshalling-rejected, result-marshalling-rejected, payload-too-large, rate-limited, host-internal) can reply to any call; this member's implementation raises effect-boundary-denied, oauth-device-human-required, oauth-device-encrypted-storage-unavailable, oauth-device-denied, oauth-device-expired, oauth-device-canceled, oauth-device-unsupported, oauth-device-failed.",
+          "properties": {
+            "code": {
+              "type": "integer"
+            },
+            "data": {
+              "allOf": [
+                {
+                  "if": {
+                    "properties": {
+                      "code": {
+                        "const": "rate-limited"
+                      }
+                    },
+                    "required": [
+                      "code"
+                    ]
+                  },
+                  "then": {
+                    "properties": {
+                      "retryAfterMs": {
+                        "maximum": 5000,
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "retryAfterMs"
+                    ]
+                  }
+                }
+              ],
+              "properties": {
+                "code": {
+                  "enum": [
+                    "plugin-inactive",
+                    "path-unknown",
+                    "path-not-dispatchable",
+                    "path-not-implemented",
+                    "argument-marshalling-rejected",
+                    "result-marshalling-rejected",
+                    "payload-too-large",
+                    "subscription-unknown",
+                    "rate-limited",
+                    "effect-boundary-denied",
+                    "manifest-integrity-violation",
+                    "detached-operation",
+                    "plugin-storage",
+                    "plugin-storage-encryption-unavailable",
+                    "lease-unavailable",
+                    "lease-audience-denied",
+                    "credential-conflict",
+                    "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
+                    "worker-control-failed",
+                    "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
+                    "host-internal"
+                  ]
+                },
+                "detail": {
+                  "type": "object"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "retryAfterMs": {
+                  "maximum": 5000,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "code",
+                "name"
+              ],
+              "type": "object"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "message",
+            "data"
+          ],
+          "type": "object"
+        },
+        "params": {
+          "properties": {
+            "options": {
+              "$ref": "#/$defs/types/WireDeviceCodeAuthorizationOptions"
+            }
+          },
+          "required": [
+            "options"
+          ],
+          "type": "object"
+        },
+        "result": {
+          "properties": {
+            "handle": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "handle"
+          ],
+          "type": "object"
+        }
+      },
+      "ai.agent-connector.ave/host/authDeviceCode/clear": {
+        "description": "Revoke this incarnation's handle and remove its persisted credentials.",
+        "errors": {
+          "description": "The boundary's own refusals (plugin-inactive, path-unknown, path-not-dispatchable, path-not-implemented, argument-marshalling-rejected, result-marshalling-rejected, payload-too-large, rate-limited, host-internal) can reply to any call; this member's implementation raises effect-boundary-denied.",
+          "properties": {
+            "code": {
+              "type": "integer"
+            },
+            "data": {
+              "allOf": [
+                {
+                  "if": {
+                    "properties": {
+                      "code": {
+                        "const": "rate-limited"
+                      }
+                    },
+                    "required": [
+                      "code"
+                    ]
+                  },
+                  "then": {
+                    "properties": {
+                      "retryAfterMs": {
+                        "maximum": 5000,
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "retryAfterMs"
+                    ]
+                  }
+                }
+              ],
+              "properties": {
+                "code": {
+                  "enum": [
+                    "plugin-inactive",
+                    "path-unknown",
+                    "path-not-dispatchable",
+                    "path-not-implemented",
+                    "argument-marshalling-rejected",
+                    "result-marshalling-rejected",
+                    "payload-too-large",
+                    "subscription-unknown",
+                    "rate-limited",
+                    "effect-boundary-denied",
+                    "manifest-integrity-violation",
+                    "detached-operation",
+                    "plugin-storage",
+                    "plugin-storage-encryption-unavailable",
+                    "lease-unavailable",
+                    "lease-audience-denied",
+                    "credential-conflict",
+                    "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
+                    "worker-control-failed",
+                    "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
+                    "host-internal"
+                  ]
+                },
+                "detail": {
+                  "type": "object"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "retryAfterMs": {
+                  "maximum": 5000,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "code",
+                "name"
+              ],
+              "type": "object"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "message",
+            "data"
+          ],
+          "type": "object"
+        },
+        "params": {
+          "properties": {
+            "options": {
+              "properties": {
+                "handle": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "handle"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "options"
+          ],
+          "type": "object"
+        },
+        "result": {
+          "type": "null"
+        }
+      },
+      "ai.agent-connector.ave/host/authDeviceCode/fetch": {
+        "description": "Fetch only the exact authorized resource through the host network policy.",
+        "errors": {
+          "description": "The boundary's own refusals (plugin-inactive, path-unknown, path-not-dispatchable, path-not-implemented, argument-marshalling-rejected, result-marshalling-rejected, payload-too-large, rate-limited, host-internal) can reply to any call; this member's implementation raises effect-boundary-denied, oauth-device-human-required, oauth-device-encrypted-storage-unavailable, oauth-device-denied, oauth-device-expired, oauth-device-canceled, oauth-device-unsupported, oauth-device-failed.",
+          "properties": {
+            "code": {
+              "type": "integer"
+            },
+            "data": {
+              "allOf": [
+                {
+                  "if": {
+                    "properties": {
+                      "code": {
+                        "const": "rate-limited"
+                      }
+                    },
+                    "required": [
+                      "code"
+                    ]
+                  },
+                  "then": {
+                    "properties": {
+                      "retryAfterMs": {
+                        "maximum": 5000,
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "retryAfterMs"
+                    ]
+                  }
+                }
+              ],
+              "properties": {
+                "code": {
+                  "enum": [
+                    "plugin-inactive",
+                    "path-unknown",
+                    "path-not-dispatchable",
+                    "path-not-implemented",
+                    "argument-marshalling-rejected",
+                    "result-marshalling-rejected",
+                    "payload-too-large",
+                    "subscription-unknown",
+                    "rate-limited",
+                    "effect-boundary-denied",
+                    "manifest-integrity-violation",
+                    "detached-operation",
+                    "plugin-storage",
+                    "plugin-storage-encryption-unavailable",
+                    "lease-unavailable",
+                    "lease-audience-denied",
+                    "credential-conflict",
+                    "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
+                    "worker-control-failed",
+                    "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
+                    "host-internal"
+                  ]
+                },
+                "detail": {
+                  "type": "object"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "retryAfterMs": {
+                  "maximum": 5000,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "code",
+                "name"
+              ],
+              "type": "object"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "message",
+            "data"
+          ],
+          "type": "object"
+        },
+        "params": {
+          "properties": {
+            "options": {
+              "$ref": "#/$defs/types/WireDeviceCodeFetchOptions"
+            }
+          },
+          "required": [
+            "options"
+          ],
+          "type": "object"
+        },
+        "result": {
+          "$ref": "#/$defs/types/WireHttpResponse"
+        }
+      },
       "ai.agent-connector.ave/host/authRedirect/close": {
         "description": "Release the listener. Idempotent.",
         "errors": {
@@ -348,8 +737,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -461,8 +859,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -575,8 +982,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -694,8 +1110,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -802,8 +1227,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -907,8 +1341,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -1050,8 +1493,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -1159,8 +1611,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -1297,8 +1758,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -1405,8 +1875,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -1510,8 +1989,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -1560,6 +2048,123 @@
         },
         "result": {
           "$ref": "#/$defs/types/WireHttpResponse"
+        }
+      },
+      "ai.agent-connector.ave/host/listApprovedDirectoryReads": {
+        "description": "Exact source roots held by this incarnation. Null means this holder does not use directory read grants.",
+        "errors": {
+          "description": "The boundary's own refusals (plugin-inactive, path-unknown, path-not-dispatchable, path-not-implemented, argument-marshalling-rejected, result-marshalling-rejected, payload-too-large, rate-limited, host-internal) can reply to any call; this member's implementation raises plugin-directory-read-refused.",
+          "properties": {
+            "code": {
+              "type": "integer"
+            },
+            "data": {
+              "allOf": [
+                {
+                  "if": {
+                    "properties": {
+                      "code": {
+                        "const": "rate-limited"
+                      }
+                    },
+                    "required": [
+                      "code"
+                    ]
+                  },
+                  "then": {
+                    "properties": {
+                      "retryAfterMs": {
+                        "maximum": 5000,
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "retryAfterMs"
+                    ]
+                  }
+                }
+              ],
+              "properties": {
+                "code": {
+                  "enum": [
+                    "plugin-inactive",
+                    "path-unknown",
+                    "path-not-dispatchable",
+                    "path-not-implemented",
+                    "argument-marshalling-rejected",
+                    "result-marshalling-rejected",
+                    "payload-too-large",
+                    "subscription-unknown",
+                    "rate-limited",
+                    "effect-boundary-denied",
+                    "manifest-integrity-violation",
+                    "detached-operation",
+                    "plugin-storage",
+                    "plugin-storage-encryption-unavailable",
+                    "lease-unavailable",
+                    "lease-audience-denied",
+                    "credential-conflict",
+                    "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
+                    "worker-control-failed",
+                    "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
+                    "host-internal"
+                  ]
+                },
+                "detail": {
+                  "type": "object"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "retryAfterMs": {
+                  "maximum": 5000,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "code",
+                "name"
+              ],
+              "type": "object"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "message",
+            "data"
+          ],
+          "type": "object"
+        },
+        "params": {
+          "properties": {},
+          "type": "object"
+        },
+        "result": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "ai.agent-connector.ave/host/listAudioInputDevices": {
@@ -1618,8 +2223,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -1719,8 +2333,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -1835,8 +2458,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -2059,8 +2691,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -2164,8 +2805,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -2277,8 +2927,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -2390,8 +3049,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -2686,8 +3354,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -2795,8 +3472,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -2850,7 +3536,7 @@
       "ai.agent-connector.ave/host/spawnWorker": {
         "description": "Spawn a plugin worker, host-mediated and (when the OS-tool sandbox gate is ON) confined. The worker talks to the plugin only over its standard streams, as the spec's `control` declares (see {@link PluginWorkerControl}); the host never allocates a socket or a port for it.",
         "errors": {
-          "description": "The boundary's own refusals (plugin-inactive, path-unknown, path-not-dispatchable, path-not-implemented, argument-marshalling-rejected, result-marshalling-rejected, payload-too-large, rate-limited, host-internal) can reply to any call; this member's implementation raises effect-boundary-denied, worker-transport-unsupported, worker-control-failed, worker-already-running.",
+          "description": "The boundary's own refusals (plugin-inactive, path-unknown, path-not-dispatchable, path-not-implemented, argument-marshalling-rejected, result-marshalling-rejected, payload-too-large, rate-limited, host-internal) can reply to any call; this member's implementation raises effect-boundary-denied, worker-transport-unsupported, managed-python-unverified, plugin-directory-read-refused, worker-control-failed, worker-already-running.",
           "properties": {
             "code": {
               "type": "integer"
@@ -2903,8 +3589,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -3210,8 +3905,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -3386,8 +4090,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -3491,8 +4204,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -3596,8 +4318,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -3701,8 +4432,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -3806,8 +4546,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -3911,8 +4660,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -4023,8 +4781,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -4141,8 +4908,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -4254,8 +5030,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -4376,8 +5161,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -4485,8 +5279,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -4597,8 +5400,17 @@
                     "lease-audience-denied",
                     "credential-conflict",
                     "worker-transport-unsupported",
+                    "managed-python-unverified",
+                    "plugin-directory-read-refused",
                     "worker-control-failed",
                     "worker-already-running",
+                    "oauth-device-human-required",
+                    "oauth-device-encrypted-storage-unavailable",
+                    "oauth-device-denied",
+                    "oauth-device-expired",
+                    "oauth-device-canceled",
+                    "oauth-device-unsupported",
+                    "oauth-device-failed",
                     "host-internal"
                   ]
                 },
@@ -5546,6 +6358,9 @@
               "authCookiePartition": {
                 "type": "string"
               },
+              "deviceCodeAuth": {
+                "type": "boolean"
+              },
               "reasoning": {
                 "type": "string"
               }
@@ -5595,6 +6410,12 @@
           "routineTemplates": {
             "items": {
               "$ref": "#/$defs/types/PluginContributionDeclaration"
+            },
+            "type": "array"
+          },
+          "runtimeDependencies": {
+            "items": {
+              "$ref": "#/$defs/types/PluginRuntimeDependencyDeclaration"
             },
             "type": "array"
           },
@@ -5676,6 +6497,17 @@
           "string",
           "number"
         ]
+      },
+      "McpUiHostCapability": {
+        "enum": [
+          "serverResources",
+          "serverTools",
+          "message",
+          "updateModelContext",
+          "downloadFile",
+          "openLinks"
+        ],
+        "type": "string"
       },
       "PluginAccessSpec": {
         "properties": {
@@ -6043,6 +6875,45 @@
         ],
         "type": "object"
       },
+      "PluginDependencyArtifact": {
+        "properties": {
+          "archive": {
+            "enum": [
+              "zip",
+              "tar.gz",
+              "tar.xz",
+              "file"
+            ],
+            "type": "string"
+          },
+          "executables": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "size": {
+            "type": "number"
+          },
+          "stripComponents": {
+            "type": "number"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "sha256",
+          "size",
+          "archive",
+          "executables"
+        ],
+        "type": "object"
+      },
       "PluginFirstTaskCopy": {
         "properties": {
           "actionLabel": {
@@ -6225,6 +7096,52 @@
         },
         "required": [
           "command"
+        ],
+        "type": "object"
+      },
+      "PluginRuntimeDependencyDeclaration": {
+        "properties": {
+          "artifacts": {
+            "properties": {
+              "darwin-arm64": {
+                "$ref": "#/$defs/types/PluginDependencyArtifact"
+              },
+              "darwin-x64": {
+                "$ref": "#/$defs/types/PluginDependencyArtifact"
+              },
+              "linux-arm64": {
+                "$ref": "#/$defs/types/PluginDependencyArtifact"
+              },
+              "linux-x64": {
+                "$ref": "#/$defs/types/PluginDependencyArtifact"
+              },
+              "win32-arm64": {
+                "$ref": "#/$defs/types/PluginDependencyArtifact"
+              },
+              "win32-x64": {
+                "$ref": "#/$defs/types/PluginDependencyArtifact"
+              }
+            },
+            "type": "object"
+          },
+          "id": {
+            "type": "string"
+          },
+          "license": {
+            "type": "string"
+          },
+          "optional": {
+            "type": "boolean"
+          },
+          "sourceUrl": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "license",
+          "sourceUrl",
+          "artifacts"
         ],
         "type": "object"
       },
@@ -6483,6 +7400,12 @@
             },
             "type": "object"
           },
+          "hostCapabilities": {
+            "items": {
+              "$ref": "#/$defs/types/McpUiHostCapability"
+            },
+            "type": "array"
+          },
           "permissions": {
             "properties": {
               "camera": {
@@ -6624,6 +7547,9 @@
               "authCookiePartition": {
                 "type": "string"
               },
+              "deviceCodeAuth": {
+                "type": "boolean"
+              },
               "reasoning": {
                 "type": "string"
               }
@@ -6675,6 +7601,12 @@
           "routineTemplates": {
             "items": {
               "$ref": "#/$defs/types/PluginContributionDeclaration"
+            },
+            "type": "array"
+          },
+          "runtimeDependencies": {
+            "items": {
+              "$ref": "#/$defs/types/PluginRuntimeDependencyDeclaration"
             },
             "type": "array"
           },
@@ -7018,6 +7950,62 @@
         },
         "type": "object"
       },
+      "WireDeviceCodeAuthorizationOptions": {
+        "properties": {
+          "clientId": {
+            "type": "string"
+          },
+          "dpop": {
+            "const": "required",
+            "type": "string"
+          },
+          "issuer": {
+            "type": "string"
+          },
+          "resource": {
+            "type": "string"
+          },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "issuer",
+          "clientId",
+          "resource"
+        ],
+        "type": "object"
+      },
+      "WireDeviceCodeFetchOptions": {
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "handle": {
+            "type": "string"
+          },
+          "headers": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "method": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "handle",
+          "url"
+        ],
+        "type": "object"
+      },
       "WireFloatingPanelHandle": {
         "properties": {
           "handleId": {
@@ -7322,8 +8310,8 @@
       }
     }
   },
-  "$id": "https://ave.agent-connector.ai/schemas/plugin-host-protocol/5/v0.15.0/protocol.schema.json",
+  "$id": "https://ave.agent-connector.ai/schemas/plugin-host-protocol/5/v0.16.0/protocol.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Generated by scripts/generate-plugin-host-protocol-schema.ts from Ave 0.15.0; do not edit. Each method names its params, its result and the errors it may reply with, and a method whose registration or handle outlives the reply names the payload of every notifications/ai.agent-connector.ave/subscription frame for it under events; each notification names its params. docs/design/plugin-hostapi-protocol.md describes the protocol.",
+  "description": "Generated by scripts/generate-plugin-host-protocol-schema.ts from Ave 0.16.0; do not edit. Each method names its params, its result and the errors it may reply with, and a method whose registration or handle outlives the reply names the payload of every notifications/ai.agent-connector.ave/subscription frame for it under events; each notification names its params. docs/design/plugin-hostapi-protocol.md describes the protocol.",
   "title": "Ave plugin host protocol 5"
 }

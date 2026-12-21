@@ -1,7 +1,7 @@
 {
   "repository": "ken-jo/ave",
-  "ref": "v0.15.0",
-  "commit": "acfe06385cde9084f48f3cf880d6a09294aa37f9",
+  "ref": "9bbb928b225da05014043f410195e80970a42b49",
+  "commit": "9bbb928b225da05014043f410195e80970a42b49",
   "files": {
     "agent-plugin-components.js": {
       "build": {

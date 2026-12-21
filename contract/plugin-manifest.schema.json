@@ -216,6 +216,14 @@
                   },
                   "permissions": {
                     "$ref": "#/definitions/mcpUiResourcePermissions"
+                  },
+                  "hostCapabilities": {
+                    "type": "array",
+                    "description": "Host bridge operations requested by this resource. Omission grants none; existing per-invocation permission checks still apply.",
+                    "uniqueItems": true,
+                    "items": {
+                      "enum": ["serverResources", "serverTools", "message", "updateModelContext", "downloadFile", "openLinks"]
+                    }
                   }
                 }
               }
@@ -342,6 +350,10 @@
                 "allowPrivateNetworks": {
                   "type": "boolean",
                   "description": "Governance opt-in for allow-listed intranet/private-network (RFC1918/ULA) egress. Applies to host-mediated hostApi.hostFetch and explicitly documented browser/direct intranet exceptions; link-local and metadata addresses remain denied by host guards. Loopback is a separate axis this flag neither grants nor requires — declare the loopback literal in allowedDomains instead."
+                },
+                "deviceCodeAuth": {
+                  "type": "boolean",
+                  "description": "Explicit opt-in for host-owned device authorization. Requires external-auth-consumer and the existing network allow-list."
                 },
                 "authCookiePartition": {
                   "type": "string",
@@ -706,6 +718,74 @@
               "minLength": 1,
               "maxLength": 4,
               "description": "Optional short text (1-4 chars) rendered inside the plugin grid avatar — e.g. 'AB', 'MTG'. Takes precedence over `icon` when both are declared. Use when no Lucide glyph matches the plugin's domain identity."
+            },
+            "runtimeDependencies": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 16,
+              "description": "Pinned native artifacts the host installs, verifies and seals for this plugin. No plugin code runs during the install. Requires requires.minAppVersion 0.17.0 or later.",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "id",
+                  "license",
+                  "sourceUrl",
+                  "artifacts"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_]{0,31}$",
+                    "not": {
+                      "pattern": "[\\r\\n]"
+                    }
+                  },
+                  "license": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "description": "SPDX expression shown with the install plan."
+                  },
+                  "sourceUrl": {
+                    "type": "string",
+                    "pattern": "^https://",
+                    "not": {
+                      "pattern": "[\\r\\n]"
+                    },
+                    "maxLength": 2048
+                  },
+                  "artifacts": {
+                    "type": "object",
+                    "minProperties": 1,
+                    "additionalProperties": false,
+                    "properties": {
+                      "win32-x64": {
+                        "$ref": "#/definitions/runtimeDependencyArtifact"
+                      },
+                      "win32-arm64": {
+                        "$ref": "#/definitions/runtimeDependencyArtifact"
+                      },
+                      "darwin-x64": {
+                        "$ref": "#/definitions/runtimeDependencyArtifact"
+                      },
+                      "darwin-arm64": {
+                        "$ref": "#/definitions/runtimeDependencyArtifact"
+                      },
+                      "linux-x64": {
+                        "$ref": "#/definitions/runtimeDependencyArtifact"
+                      },
+                      "linux-arm64": {
+                        "$ref": "#/definitions/runtimeDependencyArtifact"
+                      }
+                    }
+                  },
+                  "optional": {
+                    "type": "boolean",
+                    "description": "true: a missing platform key makes the dependency unavailable instead of failing the install."
+                  }
+                }
+              }
             },
             "python": {
               "type": "object",
@@ -1110,6 +1190,7 @@
                 "llmKeySource": false,
                 "packageName": false,
                 "python": false,
+                "runtimeDependencies": false,
                 "configSchema": false,
                 "uiSlots": false,
                 "sandbox": false,
@@ -1141,6 +1222,73 @@
     }
   },
   "definitions": {
+    "runtimeDependencyArtifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "url",
+        "sha256",
+        "size",
+        "archive",
+        "executables"
+      ],
+      "properties": {
+        "url": {
+          "type": "string",
+          "pattern": "^https://",
+          "not": {
+            "pattern": "[\\r\\n]"
+          },
+          "maxLength": 2048,
+          "description": "https URL of the pinned download. Its host is the dependency's origin; a change of host waits for the user's review."
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "not": {
+            "pattern": "[\\r\\n]"
+          },
+          "description": "Lower-case hex SHA-256 of the downloaded bytes. A mismatch is always refused."
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Exact byte length of the download."
+        },
+        "archive": {
+          "type": "string",
+          "enum": [
+            "zip",
+            "tar.gz",
+            "tar.xz",
+            "file"
+          ],
+          "description": "file is a single executable written to the one executables path."
+        },
+        "stripComponents": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 8,
+          "description": "Leading path segments dropped from every archive entry. Not allowed with file."
+        },
+        "executables": {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 32,
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "not": {
+              "pattern": "[\\r\\n]"
+            }
+          },
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Logical executable name to its POSIX-relative path inside the extracted root."
+        }
+      }
+    },
     "pluginOnboarding": {
       "type": "object",
       "additionalProperties": false,

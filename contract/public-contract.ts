@@ -68,15 +68,19 @@ export function isValidPluginId(value: unknown): value is string {
 export interface AgentPluginPackageManifest {
   $schema: typeof AGENT_PLUGINS_SCHEMA_URL;
   name: string;
-  version: string;
-  description: string;
-  extensions?: Record<string, unknown> & {
+  version?: string;
+  description?: string;
+  author?: { name?: string; email?: string; url?: string };
+  homepage?: string;
+  repository?: string;
+  license?: string;
+  keywords?: string[];
+  extensions?: {
     "ai.agent-connector.ave"?: {
       displayName?: string;
       icon?: string;
       iconText?: string;
       requires?: { minAppVersion: string };
-      process?: PluginProcessEntry;
       mcpAuth?: Record<string, { auth: "api-key"; apiKeyEnv?: string; apiKeyHeader?: string }>;
     };
   };
@@ -165,9 +169,20 @@ export function flattenAgentPluginsManifest(document: unknown): PluginManifest {
   return flat as unknown as PluginManifest;
 }
 
+/** Host bridge operations a resource may request; omission grants none. */
+export type McpUiHostCapability =
+  | "serverResources"
+  | "serverTools"
+  | "message"
+  | "updateModelContext"
+  | "downloadFile"
+  | "openLinks";
+
 /** One signed first-party `ui://` resource declaration. */
 export interface PluginUiResourceDecl {
   uri: string;
+  /** Only declared, supported host operations are advertised and registered. */
+  hostCapabilities?: McpUiHostCapability[];
   csp?: {
     connectDomains?: string[];
     resourceDomains?: string[];
@@ -311,6 +326,57 @@ export interface DependencySpec {
   versionRange?: string;
   required?: boolean;
 }
+
+/** An OS and architecture key of {@link PluginRuntimeDependencyDeclaration.artifacts}. */
+export type PluginDependencyPlatform =
+  | "win32-x64"
+  | "win32-arm64"
+  | "darwin-x64"
+  | "darwin-arm64"
+  | "linux-x64"
+  | "linux-arm64";
+
+/** One pinned download of a runtime dependency, for one OS and architecture. */
+export interface PluginDependencyArtifact {
+  /** An `https` URL. Its host is the dependency's origin: a change of host waits for the user's review. */
+  url: string;
+  /** Lower-case hex SHA-256 of the downloaded bytes. A mismatch is always refused. */
+  sha256: string;
+  /** Exact byte length of the download. */
+  size: number;
+  /** `file` is a single executable, written to the one `executables` path. */
+  archive: "zip" | "tar.gz" | "tar.xz" | "file";
+  /** Leading path segments dropped from every archive entry. Not allowed with `file`. @optional */
+  stripComponents?: number;
+  /** Logical executable name to its POSIX-relative path inside the extracted root. */
+  executables: Record<string, string>;
+}
+
+/** A pinned native dependency the host installs, verifies and seals for the plugin. */
+export interface PluginRuntimeDependencyDeclaration {
+  /** `^[a-z][a-z0-9_]{0,31}$`, unique in the plugin. */
+  id: string;
+  /** SPDX expression shown with the install plan. */
+  license: string;
+  /** `https` URL of the dependency's source. */
+  sourceUrl: string;
+  /** Pinned artifacts keyed by OS and architecture. */
+  artifacts: Partial<Record<PluginDependencyPlatform, PluginDependencyArtifact>>;
+  /** True: a missing platform key makes the dependency unavailable instead of failing the install. @optional */
+  optional?: boolean;
+}
+
+/** A dependency's state for {@link PluginHostApi.runtimeDependencies}: names only, never host paths. */
+export type PluginRuntimeDependencyState =
+  | { state: "ready"; executables: string[] }
+  | {
+      state: "unavailable";
+      reason:
+        | "dependency-not-ready"
+        | "dependency-platform-unsupported"
+        | "dependency-seal-mismatch"
+        | "dependency-origin-review";
+    };
 
 export interface PluginAccessTarget {
   pluginId: string;
@@ -541,6 +607,8 @@ export interface PluginManifestFields {
      * axis this flag neither grants nor requires — see `allowedDomains` above.
      */
     allowPrivateNetworks?: boolean;
+    /** Explicit opt-in for host-owned device authorization; requires external-auth-consumer. */
+    deviceCodeAuth?: boolean;
     /**
      * Opt-in: the sub-namespace of this plugin's own auth partition
      * (`persist:plugin-auth:<pluginId>:<sub>`) whose harvested session cookies
@@ -651,6 +719,20 @@ export interface PluginManifestFields {
     /** Optional interpreter override for self-managed runtimes. */
     interpreter?: string;
   };
+  /**
+   * Pinned native artifacts the host installs for this plugin: at install,
+   * at update and when a start finds a root missing. The host downloads only
+   * the artifact for the running OS and architecture, checks its `size` and
+   * `sha256` before it decompresses anything, extracts it under the archive
+   * rules, checks that its shared libraries resolve from the binary's own
+   * folder, and seals it in a host-owned root that no run-time grant can
+   * write. No plugin code runs while it does so. Workers reach a sealed
+   * executable through `spawnWorker({ command: { dependency, executable } })`.
+   * Requires Ave 0.17.0 or later: earlier hosts reject the key, so a plugin
+   * declaring it sets `requires.minAppVersion` to `"0.17.0"` or later.
+   * @optional
+   */
+  runtimeDependencies?: PluginRuntimeDependencyDeclaration[];
   /**
    * #893 — Declarative allowlist of host-owned secret keys this plugin is
    * allowed to read via `hostApi.getSecret(key)`. The runtime gate matches
@@ -1061,6 +1143,10 @@ export type McpRuntimeSpec =
     };
 
 export interface McpOAuthMetadata {
+  /** Explicit grant selection; omission retains authorization code with PKCE. */
+  grantType?: "authorization-code" | "device-code";
+  /** Require sender-constrained tokens and reject unsupported servers. */
+  dpop?: "required";
   /** RFC 8707 resource identifier for the target MCP server. */
   resource?: string;
   /** RFC 9728 protected resource metadata URL, when advertised by the server/catalog. */
@@ -1466,6 +1552,34 @@ export interface HostFetchInit extends RequestInit {
   auth?: { lease: string };
 }
 
+/** Fixed sanitized failure identities exposed by host-owned device authorization. */
+export type DeviceCodeAuthorizationErrorCode =
+  | "oauth-device-human-required"
+  | "oauth-device-encrypted-storage-unavailable"
+  | "oauth-device-denied"
+  | "oauth-device-expired"
+  | "oauth-device-canceled"
+  | "oauth-device-unsupported"
+  | "oauth-device-failed";
+
+export interface DeviceCodeAuthorizationOptions {
+  issuer: string;
+  clientId: string;
+  resource: string;
+  scopes?: string[];
+  dpop?: "required";
+  signal?: AbortSignal;
+}
+
+export interface DeviceCodeFetchOptions {
+  handle: string;
+  url: string;
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+  signal?: AbortSignal;
+}
+
 export interface PluginHostApi {
   /**
    * Sandboxed filesystem API scoped to this plugin's host-only storage
@@ -1568,7 +1682,9 @@ export interface PluginHostApi {
    * host's `$/ai.agent-connector.ave/hello`; a worker that does not is stopped and the call
    * rejects with `worker-control-failed`. A host whose extension backend cannot
    * run the declared mode refuses before creating the process with
-   * `worker-transport-unsupported`. Reusing a workerId that is running or
+   * `worker-transport-unsupported`. If the host cannot verify its managed
+   * Python interpreter for a confined worker, it throws `managed-python-unverified`.
+   * Reusing a workerId that is running or
    * stopping rejects with `worker-already-running`.
    *
    * OPTIONAL: undefined on host builds that predate this primitive — guard with
@@ -1607,6 +1723,16 @@ export interface PluginHostApi {
   openAuthWindow(
     options: OpenAuthWindowCookieOptions,
   ): Promise<AuthWindowCookie[]>;
+
+  /** Host-owned device authorization and opaque credential use. Recognized authorization failures expose a sanitized {@link DeviceCodeAuthorizationErrorCode} on `code`. */
+  authDeviceCode: {
+    /** Discover and authorize a public client; credentials remain encrypted in the host. */
+    authorize(options: DeviceCodeAuthorizationOptions): Promise<{ handle: string }>;
+    /** Fetch only the exact authorized resource through the host network policy. */
+    fetch(options: DeviceCodeFetchOptions): Promise<Response>;
+    /** Revoke this incarnation's handle and remove its persisted credentials. */
+    clear(options: { handle: string }): Promise<void>;
+  };
 
   /**
    * A host-owned loopback listener that catches ONE OAuth authorization-code
@@ -1680,6 +1806,8 @@ export interface PluginHostApi {
    * than queued.
    */
   pickFolders(): Promise<{ canceled: boolean; folders: string[] }>;
+  /** Exact source roots held by this incarnation. Null means this holder does not use directory read grants. */
+  listApprovedDirectoryReads?(): Promise<readonly string[] | null>;
 
   /**
    * The UNC path behind a Windows mapped drive (`"Z:"` → `"\\\\server\\share"`),
