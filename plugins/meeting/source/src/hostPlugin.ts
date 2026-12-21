@@ -18,7 +18,6 @@ import { PrepStore } from "./persistence/prepStore.js";
 import { CategoryStore } from "./persistence/categoryStore.js";
 import {
   cleanupFfmpegCache,
-  type MeetingWorkerSpec,
   resolveFfmpegExecutable,
   runMediatedCommand,
 } from "./ffmpegRuntime.js";
@@ -33,14 +32,12 @@ import { randomUUID } from "node:crypto";
 import type { AlertInput, ApiKeyLease, HostFetchInit, PluginHostApi } from "@ave/plugin-contract";
 import { raiseWithDiagnostics } from "./alerts/alert-result.js";
 import { summaryReadyAlert } from "./alerts/meeting-summary-detector.js";
-import { dirname, isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import {
   appendFileSync,
   copyFileSync,
   existsSync,
-  lstatSync,
   mkdtempSync,
-  renameSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -79,7 +76,6 @@ import type {
   AudioCaptureHandle,
   AudioCaptureRequest,
   FloatingPanelHandle,
-  SpawnedPluginWorker,
 } from "@ave/plugin-contract";
 
 /**
@@ -128,7 +124,8 @@ type HostPluginContext = {
      * reach this member exists to remove, on the hosts least able to contain
      * it.
      */
-    spawnWorker?(spec: MeetingWorkerSpec): Promise<SpawnedPluginWorker>;
+    spawnWorker?: PluginHostApi["spawnWorker"];
+    publishWorkerOutput?: PluginHostApi["publishWorkerOutput"];
     /**
      * Host-owned audio capture (Ave >= 0.6.4). The host runs the renderer,
      * the worklet and the loopback wiring; this plugin supplies a sample rate,
@@ -603,18 +600,20 @@ export async function runFfmpegSegmenter(
     workerId: string;
     dataDir: string;
     spawnWorker: NonNullable<HostPluginContext["hostApi"]["spawnWorker"]>;
+    publishWorkerOutput: PluginHostApi["publishWorkerOutput"];
     signal?: AbortSignal;
     timeoutMs?: number;
   },
 ): Promise<void> {
+  if (!opts.publishWorkerOutput) throw new Error("[meeting] Please update Ave to publish FFmpeg worker output.");
   // AVE_WORKER_STATE_DIR is injected into the environment, not expanded
   // in argv. Use the sibling layout documented by PluginWorkerSpec.
   if (!/^meeting-ffmpeg-[0-9]+$/u.test(opts.workerId)) throw new Error("Invalid FFmpeg worker id");
-  const workers = join(dirname(opts.dataDir), "workers");
-  const stateDir = join(workers, opts.workerId);
-  const prefix = randomUUID() + "-";
-  const outputPattern = join(stateDir, prefix + "%05d.wav");
-  await runFfmpegTool({
+  const stateDir = join(dirname(opts.dataDir), "workers", opts.workerId);
+  // Ave keeps the source. Reuse names in this exclusive slot and collect only
+  // the files FFmpeg lists on stdout for this invocation, never stale files.
+  const outputPattern = join(stateDir, "segment-%05d.wav");
+  const { stdout } = await runFfmpegTool({
     tool: "ffmpeg",
     args: [
       "-nostdin",
@@ -643,6 +642,10 @@ export async function runFfmpegSegmenter(
       String(STAGED_UPLOAD_SEGMENT_SEC),
       "-reset_timestamps",
       "1",
+      "-segment_list_type",
+      "flat",
+      "-segment_list",
+      "pipe:1",
       outputPattern,
     ],
     workerId: opts.workerId,
@@ -652,21 +655,16 @@ export async function runFfmpegSegmenter(
     signal: opts.signal,
   });
 
-  // Import only this invocation's regular files after exit. Slots persist
-  // across restarts and can contain output from interrupted uploads.
-  for (const dir of [workers, stateDir, segmentDir]) {
-    if (!lstatSync(dir).isDirectory()) throw new Error("Invalid FFmpeg output directory");
-  }
+  // Even 481 names with CRLF fit in the runner's 10,000-character window.
   const limit = Math.ceil(STAGED_UPLOAD_MAX_DURATION_SEC / STAGED_UPLOAD_SEGMENT_SEC) + 1;
-  for (let i = 0; i <= limit; i++) {
-    const suffix = String(i).padStart(5, "0") + ".wav";
-    const source = join(stateDir, prefix + suffix);
-    const stat = lstatSync(source, { throwIfNoEntry: false });
-    if (!stat) return;
-    if (i === limit || !stat.isFile() || stat.nlink !== 1 || stat.size > STT_AUDIO_MAX_BYTES) {
-      throw new Error("Invalid FFmpeg segment");
-    }
-    renameSync(source, join(segmentDir, "segment-" + suffix));
+  const names = stdout.trimEnd().split(/\r?\n/u);
+  if (names.length > limit || names.some((name, i) => name !== "segment-" + String(i).padStart(5, "0") + ".wav")) {
+    throw new Error("Invalid FFmpeg segment list");
+  }
+  const destination = relative(opts.dataDir, segmentDir).split(sep).join("/");
+  for (const name of names) {
+    opts.signal?.throwIfAborted();
+    await opts.publishWorkerOutput(destination + "/" + name, opts.workerId, name);
   }
 }
 
@@ -2369,6 +2367,7 @@ export default async function createPlugin(context: HostPluginContext) {
         workerId: ffmpegWorkerId("ffmpeg", state.workerSlot),
         dataDir: context.pluginDataDir,
         spawnWorker: requireSpawnWorker(),
+        publishWorkerOutput: hostApi.publishWorkerOutput?.bind(hostApi),
         signal: state.abortController?.signal,
         timeoutMs: STAGED_UPLOAD_FFMPEG_TIMEOUT_MS,
       });

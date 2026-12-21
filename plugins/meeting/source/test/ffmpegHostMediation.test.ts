@@ -1,16 +1,15 @@
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi, afterEach } from "vitest";
 import {
   cleanupFfmpegCache,
-  type MeetingWorkerSpec,
   MediatedSpawnStartError,
   resolveFfmpegExecutable,
   runMediatedCommand,
 } from "../src/ffmpegRuntime.js";
-import type { SpawnedPluginWorker } from "@ave/plugin-contract";
+import type { PluginWorkerSpec, SpawnedPluginWorker } from "@ave/plugin-contract";
 import {
   STAGED_UPLOAD_MAX_ACTIVE,
   ffmpegWorkerId,
@@ -41,9 +40,9 @@ function makeHandle(): Handle {
 }
 
 function stubSpawn(drive: (handle: Handle) => void) {
-  const specs: MeetingWorkerSpec[] = [];
+  const specs: PluginWorkerSpec[] = [];
   const handle = makeHandle();
-  const spawnWorker = vi.fn(async (spec: MeetingWorkerSpec) => {
+  const spawnWorker = vi.fn(async (spec: PluginWorkerSpec) => {
     specs.push(spec);
     // A macrotask, NOT a microtask. The caller subscribes in the continuation
     // of its own `await` on this promise, and that continuation is a microtask
@@ -175,7 +174,7 @@ describe("dependency workers", () => {
     expect(resolveFfmpegExecutable("ffprobe")).toBe("ffprobe");
   });
 
-  it("moves only this run's segments out of the worker slot after exit", async () => {
+  it("publishes only this run's listed segments through the host after exit", async () => {
     vi.stubEnv("AVE_MEETING_FFMPEG_PATH", undefined);
     vi.stubEnv("AVE_MEETING_FFMPEG_DIR", undefined);
     const root = mkdtempSync(join(tmpdir(), "meeting-state-"));
@@ -186,20 +185,31 @@ describe("dependency workers", () => {
       const state = join(root, "workers", workerId);
       mkdirSync(state, { recursive: true });
       mkdirSync(dest, { recursive: true });
-      writeFileSync(join(state, "old-00000.wav"), "previous");
+      writeFileSync(join(state, "segment-00002.wav"), "previous");
+      const publishWorkerOutput = vi.fn(async (relPath: string, id: string, fileName: string) => {
+        copyFileSync(join(root, "workers", id, fileName), join(dataDir, relPath));
+      });
       const { spawnWorker, specs } = stubSpawn((handle) => {
         const pattern = specs[0]!.args!.at(-1)!;
         expect(dirname(pattern)).toBe(state);
         writeFileSync(pattern.replace("%05d", "00000"), "first");
         writeFileSync(pattern.replace("%05d", "00001"), "second");
+        handle.emitStdout("segment-00000.wav\r\nsegment-");
+        handle.emitStdout("00001.wav\r\n");
+        expect(publishWorkerOutput).not.toHaveBeenCalled();
         handle.emitExit(0);
       });
-      await runFfmpegSegmenter(join(dataDir, "source"), dest, { dataDir, workerId, spawnWorker });
+      await runFfmpegSegmenter(join(dataDir, "source"), dest, { dataDir, workerId, spawnWorker, publishWorkerOutput });
       expect(specs[0]).toMatchObject({
         command: { dependency: "ffmpeg", executable: "ffmpeg" },
         allowReadPaths: [dataDir], allowWritePaths: [], stateDirectory: true,
       });
-      expect(readdirSync(state)).toEqual(["old-00000.wav"]);
+      expect(specs[0]!.args!.slice(-5, -1)).toEqual(["-segment_list_type", "flat", "-segment_list", "pipe:1"]);
+      expect(publishWorkerOutput.mock.calls).toEqual([
+        ["staged-uploads/upload-test/segments/segment-00000.wav", workerId, "segment-00000.wav"],
+        ["staged-uploads/upload-test/segments/segment-00001.wav", workerId, "segment-00001.wav"],
+      ]);
+      expect(readFileSync(join(state, "segment-00000.wav"), "utf8")).toBe("first");
       expect(readFileSync(join(dest, "segment-00000.wav"), "utf8")).toBe("first");
       expect(readFileSync(join(dest, "segment-00001.wav"), "utf8")).toBe("second");
     } finally {
@@ -207,10 +217,28 @@ describe("dependency workers", () => {
     }
   });
 
+  it("rejects an invalid list before publishing even its first segment", async () => {
+    const { spawnWorker } = stubSpawn((h) => { h.emitStdout("segment-00000.wav\n../other.wav\n"); h.emitExit(0); });
+    const publishWorkerOutput = vi.fn();
+    await expect(runFfmpegSegmenter("in.m4a", join(tmpdir(), "segments"), {
+      workerId: "meeting-ffmpeg-0", dataDir: tmpdir(), spawnWorker, publishWorkerOutput,
+    })).rejects.toThrow(/Invalid FFmpeg segment list/u);
+    expect(publishWorkerOutput).not.toHaveBeenCalled();
+  });
+
+  it("stops publication at the first host refusal", async () => {
+    const { spawnWorker } = stubSpawn((h) => { h.emitStdout("segment-00000.wav\nsegment-00001.wav\n"); h.emitExit(0); });
+    const publishWorkerOutput = vi.fn().mockRejectedValue(new Error("Worker output publication refused"));
+    await expect(runFfmpegSegmenter("in.m4a", join(tmpdir(), "segments"), {
+      workerId: "meeting-ffmpeg-0", dataDir: tmpdir(), spawnWorker, publishWorkerOutput,
+    })).rejects.toThrow(/publication refused/u);
+    expect(publishWorkerOutput).toHaveBeenCalledTimes(1);
+  });
+
   it("propagates a failed segmenter exit", async () => {
     const { spawnWorker } = stubSpawn((handle) => handle.emitExit(1));
     await expect(runFfmpegSegmenter("in.m4a", "segments", {
-      workerId: "meeting-ffmpeg-0", dataDir: tmpdir(), spawnWorker,
+      workerId: "meeting-ffmpeg-0", dataDir: tmpdir(), spawnWorker, publishWorkerOutput: vi.fn(),
     })).rejects.toThrow(/exited with code 1/u);
   });
 });

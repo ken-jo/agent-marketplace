@@ -4,14 +4,9 @@ import type { PluginWorkerSpec, SpawnedPluginWorker } from "@ave/plugin-contract
 
 type Tool = "ffmpeg" | "ffprobe";
 
-// #1109 declares the dependency, but its public worker spec still types
-// command as a string. Keep the pending worker extension local to Meeting.
-export type MeetingWorkerSpec = Omit<PluginWorkerSpec, "command"> & {
-  readonly command: string | { dependency: "ffmpeg"; executable: Tool };
-};
-export type MediatedSpawn = (spec: MeetingWorkerSpec) => Promise<SpawnedPluginWorker>;
+export type MediatedSpawn = (spec: PluginWorkerSpec) => Promise<SpawnedPluginWorker>;
 
-export function resolveFfmpegExecutable(tool: Tool): MeetingWorkerSpec["command"] {
+export function resolveFfmpegExecutable(tool: Tool): PluginWorkerSpec["command"] {
   const path = tool === "ffmpeg" ? process.env.AVE_MEETING_FFMPEG_PATH : process.env.AVE_MEETING_FFPROBE_PATH;
   const exe = process.platform === "win32" ? tool + ".exe" : tool;
   if (path === tool || path === exe) return path; // explicitly use system PATH
@@ -76,7 +71,7 @@ export interface MediatedCommandRun {
   readonly spawnWorker: MediatedSpawn;
   /** Unique among RUNNING workers — the host refuses a duplicate id. */
   readonly workerId: string;
-  readonly command: MeetingWorkerSpec["command"];
+  readonly command: PluginWorkerSpec["command"];
   readonly args: readonly string[];
   /** Paths the child may read. The host grants nothing from argv. */
   readonly readPaths?: readonly string[];

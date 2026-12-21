@@ -2,8 +2,8 @@
 
 ## [0.11.0] - Unreleased
 
-- Require Ave 0.17.0 and protocol 5. Ave installs and verifies FFmpeg on Windows, Linux and macOS.
-- Keep staged input read-only for workers. Import audio segments from each worker's state directory after exit.
+- Require Ave 0.17.0 and protocol 5. Sealed FFmpeg launch requires Windows. Linux and macOS need explicitly configured host tools.
+- Keep staged input read-only for workers. After exit, Ave publishes copies of the listed audio segments and retains the originals in the worker slot.
 - Retire the startup installer and its network and background worker permissions. Clean up obsolete cache directories on publication.
 
 ## [0.10.5]

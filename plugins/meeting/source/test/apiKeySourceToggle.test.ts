@@ -17,7 +17,7 @@ import { ChangeStream } from "../src/changeStream.js";
  * pipeline-level instance fixtures still use it explicitly.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -38,6 +38,7 @@ type HostApi = {
   callLlm?: (prompt: string, options?: { maxTokens?: number; systemPrompt?: string }) => Promise<string>;
   hostFetch?: PluginHostApi["hostFetch"];
   spawnWorker?: PluginHostApi["spawnWorker"];
+  publishWorkerOutput?: PluginHostApi["publishWorkerOutput"];
 };
 
 function makeContext(opts: {
@@ -194,6 +195,7 @@ describe("STT key resolution — resolveApiKey contract", () => {
             wav.write("data", 36, "ascii");
             wav.writeUInt32LE(2, 40);
             writeFileSync(segment, wav);
+            for (const listener of stdout) listener("segment-00000.wav\n");
           }
           for (const listener of exit) listener({ code: 0, signal: null, reason: "exited" });
         }, 0);
@@ -205,6 +207,9 @@ describe("STT key resolution — resolveApiKey contract", () => {
       }));
       const { context } = makeContext({ resolveApiKey, spawnWorker });
       context.pluginDataDir = join(context.pluginRoot, "data");
+      context.hostApi.publishWorkerOutput = async (relPath, workerId, fileName) => {
+        copyFileSync(join(context.pluginRoot, "workers", workerId, fileName), join(context.pluginDataDir, relPath));
+      };
       const plugin = await createPlugin(context);
       const result = await plugin.handlers.meeting_upload_file({
         sessionId: "direct-17mb",

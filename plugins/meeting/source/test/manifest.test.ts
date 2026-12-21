@@ -60,7 +60,9 @@ describe("plugin.json manifest", () => {
 
   it("pins both FFmpeg tools on each supported architecture", () => {
     const { extensions } = JSON.parse(readFileSync(MANIFEST_PATH, "utf8"));
-    const [ffmpeg] = extensions["ai.agent-connector.ave"].runtimeDependencies;
+    const ave = extensions["ai.agent-connector.ave"];
+    expect(ave.requires).toMatchObject({ minAppVersion: "0.17.0", hostProtocol: "5" });
+    const [ffmpeg] = ave.runtimeDependencies;
     expect(ffmpeg.id).toBe("ffmpeg");
     for (const os of ["win32", "linux", "darwin"]) {
       for (const arch of ["x64", "arm64"]) {

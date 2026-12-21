@@ -35,9 +35,9 @@ Ave installs the pinned FFmpeg and FFprobe pair from `runtimeDependencies` durin
 | Linux | [Musetric static](https://github.com/musetric/ffmpeg-builds/releases/tag/ffmpeg-n8.1.2) | LGPL v2.1 |
 | macOS | [dfloresc shared](https://github.com/dfloresc/ffmpeg-macos-builds/releases/tag/v9.0.1-1) | LGPL v2.1 or later |
 
-Set `AVE_MEETING_FFMPEG_PATH` and `AVE_MEETING_FFPROBE_PATH` to absolute paths, or use the bare names `ffmpeg` and `ffprobe` to select system PATH. `AVE_MEETING_FFMPEG_DIR` selects a directory containing both tools directly or in `bin/`. Host policy still applies. A failed seal check never selects a different executable.
+Ave #1124 supports sealed dependency commands on Windows only. On Linux and macOS, Ave returns `dependency-launch-unsupported` unless you explicitly select host programs for both tools. Set `AVE_MEETING_FFMPEG_PATH` and `AVE_MEETING_FFPROBE_PATH` to absolute paths, or use the bare names `ffmpeg` and `ffprobe` to select system PATH. `AVE_MEETING_FFMPEG_DIR` selects a directory containing both tools directly or in `bin/`. Host policy still applies. A failed seal check never selects a different executable.
 
-The worker reads staged input under Meeting data and writes WAV files in its private state directory. The host must transfer those files into the current staged upload after exit. Release requires Ave support for both dependency commands and this transfer. The #1109 install API alone is insufficient.
+The worker reads staged input under Meeting data and writes WAV files in its private state directory. After FFmpeg exits successfully, Meeting calls `publishWorkerOutput` for each segment listed by that run. Ave atomically copies each file into the staged upload and leaves the source in worker state. Each slot reuses its numbered filenames, so audio can remain there across restarts until overwritten.
 
 ## 제공 Extension API
 
