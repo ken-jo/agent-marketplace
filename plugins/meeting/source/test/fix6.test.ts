@@ -21,7 +21,7 @@ function node(textContent = "", classes: string[] = []) {
 
 describe("recorder locale repaint", () => {
   it("repaints every label on the real en to ko host-context callback", () => {
-    const appSource = readFileSync(new URL("../src/ui/mcp-app.mjs", import.meta.url), "utf8").replace(/^import .*\n/, "").replaceAll("export ", "");
+    const appSource = readFileSync(new URL("../src/ui/mcp-app.mjs", import.meta.url), "utf8").replace(/^import .*\r?\n/, "").replaceAll("export ", "");
     const applyHostContext = runInNewContext(appSource + "\napplyHostContext");
     for (const state of ["initial", "ready", "empty", "unavailable"]) {
       let context = {locale: "en", theme: "light", styles: {variables: {}}};
