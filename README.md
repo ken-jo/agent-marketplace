@@ -26,7 +26,7 @@ An indexed version absent from the published base can be corrected without chang
 
 ## Ave contract
 
-Ave 0.15.0 is the first protocol-5 app release. The release input is [`tools/ave-release.json`](tools/ave-release.json), pinned to the Ave #1109 merge commit pending the first 0.17.0 release; both `sources.json` files are generated provenance and record its resolved commit. Regenerate from a local Ave checkout that has the tag:
+Ave 0.15.0 is the first protocol-5 app release. [`tools/ave-release.json`](tools/ave-release.json) pins the Ave #1124 merge commit pending the expected 0.17.0 release. It includes the dependency installer from #1109, Windows dependency commands and worker output publication. Both generated `sources.json` files record the resolved commit. Regenerate from a local Ave checkout containing the pinned revision.
 
 ```sh
 node tools/vendor.mjs sync --app <Ave-checkout>

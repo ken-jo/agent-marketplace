@@ -21128,6 +21128,26 @@ function isWindowsPathKindHelperUnavailable(error) {
   return false;
 }
 
+// src/shared/windows-native-host.ts
+import { getBuiltinModule } from "node:process";
+var windowsHelper;
+var NATIVE_HOST_TYPE = getBuiltinModule("node:os").type();
+var nativeReplyDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+function decodeWindowsNativeReply(reply) {
+  return nativeReplyDecoder.decode(reply);
+}
+function isWindowsNativeHost() {
+  return NATIVE_HOST_TYPE === "Windows_NT";
+}
+function assertWindowsNativeHost() {
+  if (!isWindowsNativeHost())
+    throw new Error("Native Windows access requires a Windows host");
+}
+function runWindowsNative(operation) {
+  assertWindowsNativeHost();
+  return operation();
+}
+
 // src/shared/subagent-policy.ts
 var SUBAGENT_MAX_ROUNDS_DEFAULT = 60;
 
@@ -27346,25 +27366,6 @@ function windowsPeImageDigest(bytes) {
   return hash.digest("hex");
 }
 
-// src/shared/windows-native-host.ts
-import { getBuiltinModule } from "node:process";
-var NATIVE_HOST_TYPE = getBuiltinModule("node:os").type();
-var nativeReplyDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-function decodeWindowsNativeReply(reply) {
-  return nativeReplyDecoder.decode(reply);
-}
-function isWindowsNativeHost() {
-  return NATIVE_HOST_TYPE === "Windows_NT";
-}
-function assertWindowsNativeHost() {
-  if (!isWindowsNativeHost())
-    throw new Error("Native Windows access requires a Windows host");
-}
-function runWindowsNative(operation) {
-  assertWindowsNativeHost();
-  return operation();
-}
-
 // src/main/host-resources.ts
 var resources;
 function getHostResources() {
@@ -27779,10 +27780,17 @@ function requestNative(helper, mode, flags, paths, decode, input, identify, onSp
     const timeout = deadline === undefined ? TOOL_TIMEOUT_POLICY.windowsAclRequestMs : Math.floor(deadline - performance.now());
     if (timeout <= 0)
       throw Object.assign(new Error("Windows path facts request timed out before launch"), { code: "ETIMEDOUT" });
+    const read = windowsHelper?.read(timeout);
+    const native = read?.sync(args, MAX_PATH_FACTS_OUTPUT_BYTES, input);
+    if (native) {
+      if (native.status !== 0)
+        throw Object.assign(new Error("Windows path facts helper failed"), { status: native.status });
+      return decodeReply(native.stdout);
+    }
     const started = onSpawnTiming ? performance.now() : undefined;
     let reply;
     try {
-      reply = execFileSync(helper, args, { windowsHide: true, timeout, maxBuffer: MAX_PATH_FACTS_OUTPUT_BYTES, input });
+      reply = execFileSync(helper, args, { windowsHide: true, timeout: read?.remaining() ?? timeout, maxBuffer: MAX_PATH_FACTS_OUTPUT_BYTES, input });
     } finally {
       if (started !== undefined)
         onSpawnTiming?.("spawn-path-kind", performance.now() - started);
@@ -28307,6 +28315,7 @@ var fileLockQueues = new Map;
 
 // src/shared/ave-home-authority.ts
 var EFFECT_ROOT = Symbol("Ave home authority root");
+var MAX_WRITE_SUBMISSION_BYTES = 1024 * 1024;
 
 // src/shared/ave-home-configuration-access.ts
 var OWNERSHIP_KEY = Symbol.for("ave.configuration-ownership");
@@ -28721,6 +28730,13 @@ var HOSTAPI_PATH_CONTRACTS = {
     lifetime: "none",
     errors: ["effect-boundary-denied", "lease-unavailable", "lease-audience-denied", "credential-conflict"]
   },
+  publishWorkerOutput: {
+    params: ["relPath", "workerId", "fileName"],
+    arguments: "plain-json",
+    result: "void",
+    lifetime: "none",
+    errors: ["plugin-storage", "effect-boundary-denied"]
+  },
   spawnWorker: {
     params: ["spec"],
     arguments: "plain-json",
@@ -28729,6 +28745,7 @@ var HOSTAPI_PATH_CONTRACTS = {
     errors: [
       "effect-boundary-denied",
       "worker-transport-unsupported",
+      "dependency-launch-unsupported",
       "managed-python-unverified",
       "plugin-directory-read-refused",
       "worker-control-failed",
@@ -30423,6 +30440,7 @@ var HOSTAPI_EFFECT_BY_PATH = {
     async: true,
     targetFromArgs: firstStringArg
   },
+  publishWorkerOutput: { kind: "storageWrite", async: true, targetFromArgs: firstStringArg },
   "storage.writeJson": {
     kind: "storageWrite",
     async: true,
