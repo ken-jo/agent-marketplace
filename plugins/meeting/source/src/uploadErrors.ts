@@ -59,6 +59,7 @@ const messages = {
     "FFmpeg가 잘못된 오디오 구간 목록을 반환했습니다. 업로드한 파일은 전사되지 않았습니다.",
   ],
   "file-too-large": ["The audio file is too large. Choose a smaller file.", "오디오 파일이 너무 큽니다. 더 작은 파일을 선택하세요."],
+  "file-read-failed": ["Could not read the file. Please select a readable file again.", "파일을 읽을 수 없습니다. 읽을 수 있는 파일을 다시 선택하세요."],
   "duration-limit": ["Choose a recording of four hours or less.", "재생 길이가 4시간 이하인 파일을 선택하세요."],
   "stt-key-unavailable": ["Check your speech-to-text API key in settings.", "설정에서 음성 전사 API 키를 확인하세요."],
   "stt-key-is-url": ["Move the endpoint URL to sttBaseUrl and re-enter the API key.", "엔드포인트 URL을 sttBaseUrl로 옮기고 API 키를 다시 입력하세요."],

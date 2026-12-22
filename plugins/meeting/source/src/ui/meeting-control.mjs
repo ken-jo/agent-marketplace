@@ -1,6 +1,6 @@
 
 
-import { isUploadErrorCode, uploadErrorText } from "../uploadErrors.ts";
+import { isUploadErrorCode, UploadError, uploadErrorText } from "../uploadErrors.ts";
 import { connectView, applyHostContext, watchChanges } from "./mcp-app.mjs";
 import { shouldRefreshView, createErrorConsumer, createPendingChanges, endedSessionToOpen, endedSessionToNotify, deferCompletionNavigation } from "./viewUpdates.ts";
 import {
@@ -3637,6 +3637,14 @@ function pickNearestIndex(list) {
 }
 
 
+async function readLocalFile(read) {
+  try {
+    return await read();
+  } catch {
+    throw new UploadError("file-read-failed");
+  }
+}
+
 function fileToBase64(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -3704,7 +3712,7 @@ async function* readFileTransferChunks(file, chunkBytes, signal, paceMs = 0) {
       await waitForUploadPace(paceMs, signal);
     }
     throwIfUploadAborted(signal);
-    const buf = await file.slice(offset, offset + chunkBytes).arrayBuffer();
+    const buf = await readLocalFile(() => file.slice(offset, offset + chunkBytes).arrayBuffer());
     throwIfUploadAborted(signal);
     yield new Uint8Array(buf);
     index += 1;
@@ -3848,8 +3856,6 @@ async function mount() {
   let activeFloatingSessionId = null;
   const initialState = await bridge.callTool("meeting_view_state", {});
   const consumeError = createErrorConsumer(initialState.lastError);
-  // A change notification can arrive after the upload handler has settled.
-  let lastUploadSessionId = null;
   function uploadMessage(failure) {
     const locale = bridge.app.getHostContext()?.locale ?? "ko";
     // Older validation results use an exact error tag instead of a code.
@@ -3862,8 +3868,7 @@ async function mount() {
     const state = await bridge.callTool("meeting_view_state", {});
     if (consumeError(state.lastError)) {
       const failure = state.lastError.value;
-      const upload = isUploadErrorCode(failure?.code)
-        || (lastUploadSessionId !== null && failure?.sessionId === lastUploadSessionId);
+      const upload = failure?.mode === "upload" || isUploadErrorCode(failure?.code);
       showErrorToast(upload ? uploadMessage(failure) : "회의 처리 중 오류가 발생했습니다. 설정과 전사를 확인하세요.");
     }
     const editing = !!scope.querySelector('.summary[data-summary-mode="edit"], .summary[data-summary-mode="busy"], .summary[data-summary-mode="regen"], .prompt-overlay');
@@ -4723,10 +4728,9 @@ async function mount() {
         return;
       }
       const sessionId = crypto.randomUUID?.() ?? `upload-${Date.now()}`;
-      lastUploadSessionId = sessionId;
       if (file.size <= LARGE_UPLOAD_INLINE_MAX_BYTES) {
         // ≤25MB: 기존 inline base64 + meeting_upload_file 경로 그대로.
-        const bytesBase64 = await fileToBase64(file);
+        const bytesBase64 = await readLocalFile(() => fileToBase64(file));
         statusEl.textContent = "업로드 + 전사 + 요약 중…";
         const result = await bridge.callTool("meeting_upload_file", {
           sessionId,

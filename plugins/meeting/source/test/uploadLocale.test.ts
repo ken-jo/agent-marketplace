@@ -60,8 +60,7 @@ cases.push(
   { locale: "en-US", code: "file-too-large", expected: "The audio file is too large. Choose a smaller file.", mib: 16, mode: "legacy tag" },
 );
 
-it.each(cases)("renders $locale upload status and toast for $code ($mib MiB, $mode)", async (test) => {
-  const { locale, code, expected, mib, mode } = test;
+async function mountView(locale: string, mode?: string, code?: string) {
   vi.useFakeTimers();
   const nodes: ElementStub[] = [];
   vi.stubGlobal("document", {
@@ -81,6 +80,10 @@ it.each(cases)("renders $locale upload status and toast for $code ($mib MiB, $mo
   let lastError: unknown = null;
   let wake: (result: unknown) => void;
   const change = new Promise(resolve => { wake = resolve; });
+  function notify(value: unknown) {
+    lastError = { sequence: 1, value };
+    wake({ structuredContent: { cursor: "test:1", changes: [{ kind: "meeting.error" }] } });
+  }
   sdk.callServerTool.mockImplementation(async ({ name, arguments: args }) => {
     if (name === "meeting_stage_upload_begin" || name === "meeting_upload_file") sessionId = args.sessionId;
     switch (name) {
@@ -94,8 +97,7 @@ it.each(cases)("renders $locale upload status and toast for $code ($mib MiB, $mo
       case "meeting_upload_file": {
         const failure = mode === "legacy tag" ? { error: "file-too-large" }
           : { ...(code === undefined ? {} : { code }), error: "opaque detail /private/path" };
-        lastError = { sequence: 1, value: { sessionId: mode === "unrelated toast" ? "recording" : sessionId, ...failure } };
-        wake({ structuredContent: { cursor: "test:1", changes: [{ kind: "meeting.error" }] } });
+        notify(mode === "unrelated toast" ? { sessionId: "recording" } : { sessionId, mode: "upload", ...failure });
         if (mode === "thrown") throw Object.assign(new Error(failure.error), failure);
         const isError = mode === "envelope";
         const result = { ok: false, ...failure };
@@ -110,14 +112,52 @@ it.each(cases)("renders $locale upload status and toast for $code ($mib MiB, $mo
   await vi.advanceTimersByTimeAsync(0);
   const input = nodes.find(node => node.listeners.has("change"))!;
   const status = nodes.find(node => node.className === "pm-status")!;
+  const select = (file: unknown) => input.listeners.get("change")!({ target: { files: [file] } });
+  const toast = () => nodes.find(node => node.className === "toast-error")?.textContent;
+  return { select, status, toast, notify };
+}
+
+it("localizes a future upload error in an observing view", async () => {
+  const { notify, toast } = await mountView("en-US");
+  notify({ sessionId: "other-view", mode: "upload", code: "ffmpeg-new-refusal" });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(toast()).toBe(generic[0]);
+});
+
+it("asks for a readable file when a staged chunk cannot be read", async () => {
+  const { select, status } = await mountView("en-US");
+  select({ name: "audio.wav", size: 26 * 1024 * 1024, slice: () => ({
+    arrayBuffer: async () => { throw new Error("read failed"); },
+  }) });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(status.textContent).toBe("Could not read the file. Please select a readable file again.");
+});
+
+it.each([
+  ["en-US", "Could not read the file. Please select a readable file again."],
+  ["ko-KR", "파일을 읽을 수 없습니다. 읽을 수 있는 파일을 다시 선택하세요."],
+])("asks for a readable file in %s when a local read fails", async (locale, expected) => {
+  const { select, status } = await mountView(locale);
+  vi.stubGlobal("FileReader", class {
+    onerror?: () => void;
+    readAsDataURL() { this.onerror?.(); }
+  });
+  select({ name: "audio.wav", size: 1 });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(status.textContent).toBe(expected);
+});
+
+it.each(cases)("renders $locale upload status and toast for $code ($mib MiB, $mode)", async (test) => {
+  const { locale, code, expected, mib, mode } = test;
+  const { select, status, toast } = await mountView(locale, mode, code);
   const size = mib * 1024 * 1024;
   const file = { name: "audio.wav", size, slice: (start: number, end: number) => ({
     arrayBuffer: async () => new ArrayBuffer(Math.min(size, end) - start),
   }) };
-  input.listeners.get("change")!({ target: { files: [file] } });
+  select(file);
   await vi.advanceTimersByTimeAsync(13_000);
   expect.soft(status.textContent).toBe(expected);
-  expect.soft(nodes.find(node => node.className === "toast-error")?.textContent).toBe(
+  expect.soft(toast()).toBe(
     mode === "unrelated toast" ? "회의 처리 중 오류가 발생했습니다. 설정과 전사를 확인하세요." : expected,
   );
 });

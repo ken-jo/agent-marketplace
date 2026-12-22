@@ -25,6 +25,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import createPlugin from "../src/hostPlugin.js";
+import { SessionStore } from "../src/persistence/sessionStore.js";
 import type { HostFetchInit, PluginHostApi, PluginWorkerSpec, ResolveApiKeyResult, SpawnedPluginWorker } from "@ave/plugin-contract";
 
 type HostApi = {
@@ -290,6 +291,70 @@ describe("STT key resolution — resolveApiKey contract", () => {
     return { plugin, stage, finish };
   }
 
+  it.each(["direct", "staged"])("reserves the failed %s session until lease cleanup finishes", async route => {
+    const { root, context, spawn, resolveApiKey, fetch } = stagedWorkerContext();
+    context.hostApi.spawnWorker = spawn;
+    let unblock!: () => void;
+    const release = vi.fn(() => new Promise<void>(resolve => { unblock = resolve; }));
+    resolveApiKey.mockResolvedValueOnce({
+      ok: true, exposure: "lease", leaseId: "held", vendor: "openai", release, onClosed: () => () => {},
+    });
+    fetch.mockRejectedValueOnce(new Error("transport aborted"));
+    const { plugin, stage, finish } = await stagedUploads(context);
+    const upload = (sessionId: string) => plugin.handlers.meeting_upload_file({
+      sessionId, file: { name: "audio.wav", bytesBase64: "AQ==" },
+    });
+    const id = "held-upload";
+    try {
+      // The initial save is best effort. Admission must work without a persisted session.
+      vi.spyOn(SessionStore.prototype, "save").mockImplementationOnce(() => { throw new Error("write failed"); });
+      const pending = route === "direct" ? upload(id) : finish(await stage(id));
+      await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
+      expect(await plugin.handlers.meeting_session_detail({ sessionId: id })).toBeNull();
+      expect.soft((await plugin.handlers.meeting_view_state()).activeSessions).toContain(id);
+      await expect(upload("independent")).resolves.toMatchObject({ mode: "upload" });
+      resolveApiKey.mockResolvedValue({ ok: false, reason: "no-host-vendor" });
+      const retry = upload(id);
+      unblock();
+      await expect(retry).resolves.toEqual({ ok: false, error: "session-busy" });
+      await expect(pending).resolves.toMatchObject({ code: "upload-failed" });
+      await expect(upload(id)).resolves.toMatchObject({ code: "stt-key-unavailable" });
+    } finally {
+      unblock?.();
+      await plugin.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a direct upload cancelled during STT and reports upload-cancelled", async () => {
+    const { root, context } = stagedWorkerContext();
+    let signal: AbortSignal | null | undefined;
+    let rejectFetch!: (error: Error) => void;
+    context.hostApi.hostFetch = async (_, init) => {
+      signal = init?.signal;
+      return new Promise<Response>((_, reject) => { rejectFetch = reject; });
+    };
+    const { plugin } = await stagedUploads(context);
+    const sessionId = "cancel-direct";
+    try {
+      const pending = plugin.handlers.meeting_upload_file({
+        sessionId, file: { name: "audio.wav", bytesBase64: "AQ==" },
+      });
+      await vi.waitFor(() => expect(signal).toBeDefined());
+      await plugin.handlers.meeting_cancel({ sessionId });
+      expect(signal?.aborted).toBe(true);
+      expect.soft((await plugin.handlers.meeting_view_state()).activeSessions).toContain(sessionId);
+      rejectFetch(new Error("aborted"));
+      await expect(pending).rejects.toThrow(/abort/i);
+      expect(await plugin.handlers.meeting_view_state()).toMatchObject({
+        activeSessions: [], lastError: { value: { sessionId, code: "upload-cancelled", mode: "upload" } },
+      });
+    } finally {
+      await plugin.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("keeps staging write paths out of upload failures", async () => {
     const { root, context } = stagedWorkerContext();
     const { plugin, stage } = await stagedUploads(context);
@@ -304,7 +369,7 @@ describe("STT key resolution — resolveApiKey contract", () => {
       mkdirSync(input);
       await expect(plugin.handlers.meeting_stage_upload_chunk({ uploadId, offset: 1, bytesBase64: "AQ==" }))
         .resolves.toEqual({ ok: false, error: "upload-failed", code: "upload-failed" });
-      expect(await plugin.handlers.meeting_view_state()).toMatchObject({ lastError: { value: { sessionId, code: "upload-failed" } } });
+      expect(await plugin.handlers.meeting_view_state()).toMatchObject({ lastError: { value: { sessionId, code: "upload-failed", mode: "upload" } } });
       await plugin.handlers.meeting_stage_upload_cancel({ uploadId });
       expect(readdirSync(staging)).toEqual([]);
     } finally {
@@ -362,7 +427,7 @@ describe("STT key resolution — resolveApiKey contract", () => {
       const state = JSON.parse(JSON.stringify(await plugin.handlers.meeting_view_state()));
       const { changes } = await plugin.handlers.meeting_wait_changes({ cursor, waitMs: 0 });
       expect(changes).toContainEqual({ kind: "meeting.error" });
-      expect(state.lastError.value).toEqual({ sessionId, code });
+      expect(state.lastError.value).toEqual({ sessionId, code, mode: "upload" });
       expect(write).toHaveBeenCalledWith(JSON.stringify({ plugin: "meeting", level: "warn", code }) + "\n");
       expect(JSON.stringify(write.mock.calls)).not.toMatch(/host detail|private|ffmpeg-new-refusal|constructor/);
       expect(state.activeSessions).toEqual([]);
@@ -394,7 +459,7 @@ describe("STT key resolution — resolveApiKey contract", () => {
       const result = route === "staged" ? await finish(await stage(sessionId)) :
         await plugin.handlers.meeting_upload_file({ sessionId, file: { name: "audio.wav", bytesBase64: "AQ==" } });
       expect(result).toEqual({ ok: false, error: code, code });
-      expect(await plugin.handlers.meeting_view_state()).toMatchObject({ lastError: { value: { sessionId, code } } });
+      expect(await plugin.handlers.meeting_view_state()).toMatchObject({ lastError: { value: { sessionId, code, mode: "upload" } } });
       expect(fetch).not.toHaveBeenCalled();
     } finally {
       await plugin.stop();

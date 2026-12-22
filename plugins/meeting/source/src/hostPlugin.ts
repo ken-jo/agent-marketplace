@@ -1800,7 +1800,21 @@ export default async function createPlugin(context: HostPluginContext) {
   };
   // Upload handlers publish one sanitized snapshot after cleanup. Recording
   // errors still use the recorder and provider notifications below.
-  const uploadSessions = new Set<string>();
+  const uploadSessions = new Map<string, AbortController>();
+
+  function reserveUpload(sessionId: string) {
+    const controller = new AbortController();
+    activeSessions.add(sessionId);
+    uploadSessions.set(sessionId, controller);
+    return controller;
+  }
+
+  // Only the upload's finally releases the id, even after cancellation.
+  function releaseUpload(sessionId: string) {
+    activeSessions.delete(sessionId);
+    uploadSessions.delete(sessionId);
+  }
+
   async function sttProviderFactory(
     { sessionId, signal }: { sessionId: string; signal: AbortSignal },
   ): Promise<import("./providers.js").SttProvider> {
@@ -2459,7 +2473,7 @@ export default async function createPlugin(context: HostPluginContext) {
 
   function failTransfer(sessionId: string) {
     const code = "upload-failed";
-    invalidate("meeting.error", { sessionId, code });
+    invalidate("meeting.error", { sessionId, mode: "upload", code });
     diagnostic("warn", code);
     return { ok: false, error: code, code };
   }
@@ -2469,20 +2483,19 @@ export default async function createPlugin(context: HostPluginContext) {
     // (including publication) can supply a known refusal, never display text.
     const code = cancelled ? "upload-cancelled"
       : error instanceof UploadError ? error.code : workerRefusalCode(error);
-    invalidate("meeting.error", { sessionId, code });
+    invalidate("meeting.error", { sessionId, mode: "upload", code });
     invalidate("meeting.ended", { sessionId, cancelled: true });
     if (cancelled) {
       if (error instanceof MediatedCommandStoppedError) throw error;
-      throw new Error("staged upload aborted");
+      throw new Error("upload aborted");
     }
     diagnostic("warn", code);
     return { ok: false, error: code, code, ...(code === "file-too-large" && { maxBytes: STT_AUDIO_MAX_BYTES }) };
   }
 
   async function runStagedUploadSession(state: StagedUploadState) {
-    uploadSessions.add(state.sessionId);
+    state.abortController = reserveUpload(state.sessionId);
     try {
-      throwIfStagedUploadAborted(state);
       // Choose from the slots free now, and reserve before another finish can run.
       const workerSlot = nextWorkerSlot();
       state.workerSlot = workerSlot;
@@ -2490,7 +2503,6 @@ export default async function createPlugin(context: HostPluginContext) {
       recovery.lastReservation = ++reservationSequence;
 
       recorder.start(state.sessionId, state.context);
-      activeSessions.add(state.sessionId);
       invalidate("meeting.started", { sessionId: state.sessionId, mode: "upload" });
       diagnostic("info", "meeting_stage_upload.finish.start", {
         sessionId: state.sessionId,
@@ -2579,7 +2591,6 @@ export default async function createPlugin(context: HostPluginContext) {
       });
       await releaseSessionStt(state.sessionId);
       throwIfStagedUploadAborted(state);
-      activeSessions.delete(state.sessionId);
       pushChunkLimiter.forget(state.sessionId);
       invalidate("meeting.ended", { sessionId: state.sessionId });
 
@@ -2608,7 +2619,6 @@ export default async function createPlugin(context: HostPluginContext) {
         finalSummary: final,
       };
     } catch (err) {
-      activeSessions.delete(state.sessionId);
       pushChunkLimiter.forget(state.sessionId);
 
       try {
@@ -2634,8 +2644,8 @@ export default async function createPlugin(context: HostPluginContext) {
 
       return failUpload(state.sessionId, err, state.abortController?.signal.aborted);
     } finally {
-      uploadSessions.delete(state.sessionId);
       cleanupStagedUpload(state.uploadId);
+      releaseUpload(state.sessionId);
     }
   }
 
@@ -4119,7 +4129,6 @@ export default async function createPlugin(context: HostPluginContext) {
         }
         state.lastActivityAt = Date.now();
         state.status = "finishing";
-        state.abortController = new AbortController();
         return runStagedUploadSession(state);
       },
 
@@ -4208,7 +4217,7 @@ export default async function createPlugin(context: HostPluginContext) {
             lengthTier: uploadTier, fileName, mimeType: file.mimeType,
             declaredSize: bytes.length, receivedBytes: bytes.length,
             dir, inputPath, segmentDir, createdAt: now, lastActivityAt: now,
-            status: "finishing", abortController: new AbortController(),
+            status: "finishing",
           };
           stagedUploads.set(uploadId, state);
           return runStagedUploadSession(state);
@@ -4217,10 +4226,9 @@ export default async function createPlugin(context: HostPluginContext) {
         // Open a session, push the whole file as one batch, finalise, then
         // emit the same lifecycle events as a streaming session so downstream
         // consumers (notification, task ingestion) work uniformly.
-        uploadSessions.add(body.sessionId);
+        const { signal } = reserveUpload(body.sessionId);
         try {
           recorder.start(body.sessionId, body.context);
-          activeSessions.add(body.sessionId);
           invalidate("meeting.started", { sessionId: body.sessionId, mode: "upload" });
           diagnostic("info", "meeting_upload_file.start", {
             sessionId: body.sessionId,
@@ -4233,9 +4241,9 @@ export default async function createPlugin(context: HostPluginContext) {
             mimeType: file.mimeType,
             fileName,
           });
-          await recorder.stop(body.sessionId, uploadTier ? { lengthTier: uploadTier } : undefined);
+          await recorder.stop(body.sessionId, { lengthTier: uploadTier, signal });
           await releaseSessionStt(body.sessionId);
-          activeSessions.delete(body.sessionId);
+          signal.throwIfAborted();
           pushChunkLimiter.forget(body.sessionId);
           invalidate("meeting.ended", { sessionId: body.sessionId });
 
@@ -4263,7 +4271,6 @@ export default async function createPlugin(context: HostPluginContext) {
             finalSummary: final,
           };
         } catch (err) {
-          activeSessions.delete(body.sessionId);
           pushChunkLimiter.forget(body.sessionId);
 
           try {
@@ -4287,9 +4294,9 @@ export default async function createPlugin(context: HostPluginContext) {
             // Best-effort cleanup only; preserve the original failure.
           }
 
-          return failUpload(body.sessionId, err);
+          return failUpload(body.sessionId, err, signal.aborted);
         } finally {
-          uploadSessions.delete(body.sessionId);
+          releaseUpload(body.sessionId);
         }
       },
 
@@ -4504,6 +4511,12 @@ export default async function createPlugin(context: HostPluginContext) {
       meeting_cancel: async (payload?: unknown) => {
         const body = (payload ?? {}) as { sessionId?: string };
         assertSessionId(body.sessionId);
+        const upload = uploadSessions.get(body.sessionId);
+        if (upload) {
+          upload.abort();
+          await releaseSessionStt(body.sessionId);
+          return { ok: true };
+        }
         // Drop the session WITHOUT calling summaryProvider — saves LLM cost
         // when the user cancels mid-recording. Also removes the persisted
         // session JSON so the cancelled meeting doesn't show in 회의록 list.
