@@ -37,7 +37,7 @@ Meeting leaves older installer caches in place. Upgrading does not scan or delet
 | Linux | [Musetric static](https://github.com/musetric/ffmpeg-builds/releases/tag/ffmpeg-n8.1.2) | LGPL v2.1 |
 | macOS | [dfloresc shared](https://github.com/dfloresc/ffmpeg-macos-builds/releases/tag/v9.0.1-1) | LGPL v2.1 or later |
 
-With Ave #1131, Meeting uses the sealed FFmpeg and FFprobe pair by default on Windows, Linux and macOS.
+With Ave #1131, Meeting uses the sealed FFmpeg and FFprobe pair by default on Windows, Linux and macOS. If Ave reports `dependency-seal-mismatch`, Meeting stops the upload and asks you to reinstall the FFmpeg dependency. It never retries or switches to a host program after a seal mismatch.
 
 To opt into host programs, set `AVE_MEETING_FFMPEG_PATH` and `AVE_MEETING_FFPROBE_PATH` to absolute paths, or use the bare names `ffmpeg` and `ffprobe` to select system PATH. `AVE_MEETING_FFMPEG_DIR` selects a directory containing both tools directly or in `bin/`. Host policy still applies.
 

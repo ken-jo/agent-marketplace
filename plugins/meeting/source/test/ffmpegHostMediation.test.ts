@@ -165,6 +165,40 @@ describe("runFfprobeDurationSec", () => {
 });
 
 describe("dependency workers", () => {
+  it("requests a reinstall on a probe seal mismatch regardless of the host message", async () => {
+    vi.stubEnv("AVE_MEETING_FFPROBE_PATH", undefined);
+    vi.stubEnv("AVE_MEETING_FFMPEG_DIR", undefined);
+    const spawnWorker = vi.fn().mockRejectedValue(Object.assign(new Error("unexpected image"), {
+      code: "dependency-seal-mismatch",
+    }));
+    await expect(runFfprobeDurationSec("source", {
+      dataDir: tmpdir(), workerId: "meeting-ffprobe-0", spawnWorker,
+    })).rejects.toThrow(/FFmpeg.*재설치/u);
+    expect(spawnWorker).toHaveBeenCalledOnce();
+  });
+
+  it("ends a decode on a seal mismatch before publication or another launch", async () => {
+    vi.stubEnv("AVE_MEETING_FFMPEG_PATH", undefined);
+    vi.stubEnv("AVE_MEETING_FFMPEG_DIR", undefined);
+    const spawnWorker = vi.fn().mockRejectedValue({ code: "dependency-seal-mismatch", message: "changed" });
+    const publishWorkerOutput = vi.fn();
+    await expect(runFfmpegSegmenter("source", "segments", {
+      workerId: "meeting-ffmpeg-0", dataDir: tmpdir(), spawnWorker, publishWorkerOutput,
+    })).rejects.toThrow(/FFmpeg.*재설치/u);
+    expect(spawnWorker).toHaveBeenCalledOnce();
+    expect(publishWorkerOutput).not.toHaveBeenCalled();
+  });
+
+  it("keeps a different refusal code even if the message mentions dependency-seal-mismatch", async () => {
+    const spawnWorker = vi.fn().mockRejectedValue(Object.assign(new Error("dependency-seal-mismatch"), {
+      code: "worker-already-running",
+    }));
+    await expect(runFfprobeDurationSec("source", {
+      dataDir: tmpdir(), workerId: "meeting-ffprobe-0", spawnWorker,
+    })).rejects.toThrow("ffprobe failed to start: dependency-seal-mismatch");
+    expect(spawnWorker).toHaveBeenCalledOnce();
+  });
+
   it("requests the sealed probe by name and supports an explicit system PATH choice", async () => {
     vi.stubEnv("AVE_MEETING_FFPROBE_PATH", undefined);
     vi.stubEnv("AVE_MEETING_FFMPEG_DIR", undefined);

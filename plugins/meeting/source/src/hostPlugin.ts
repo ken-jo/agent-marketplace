@@ -18,6 +18,7 @@ import { PrepStore } from "./persistence/prepStore.js";
 import { CategoryStore } from "./persistence/categoryStore.js";
 import {
   disposeFfmpegSegments,
+  FfmpegSealMismatchError,
   MediatedCommandStoppedError,
   resolveFfmpegExecutable,
   runMediatedCommand,
@@ -625,6 +626,8 @@ export async function runFfmpegSegmenter(
   try {
     await decodeAndPublish(inputPath, segmentDir, opts);
   } catch (error) {
+    // Ave rejected the seal before launch. There is no partial output to dispose.
+    if (error instanceof FfmpegSealMismatchError) throw error;
     if (error instanceof MediatedCommandStoppedError) {
       // stop() detached the exit listener without confirming release of the ID.
       opts.deferCleanup?.();

@@ -50,6 +50,13 @@ export async function disposeFfmpegSegments(spawnWorker: MediatedSpawn, workerId
 // Ave drops the exit subscription on stop. The worker ID may still be reserved.
 export class MediatedCommandStoppedError extends Error {}
 
+export class FfmpegSealMismatchError extends Error {
+  constructor() {
+    super("FFmpeg 의존성의 무결성을 확인할 수 없습니다. Ave에서 FFmpeg 의존성을 재설치하세요.");
+    this.name = "FfmpegSealMismatchError";
+  }
+}
+
 export class MediatedSpawnStartError extends Error {
   constructor(command: string, cause: unknown) {
     super(`${command} failed to start: ${cause instanceof Error ? cause.message : String(cause)}`);
@@ -94,6 +101,10 @@ export async function runMediatedCommand(
     });
   } catch (err) {
     if (run.signal?.aborted) throw new Error(`${label} aborted`);
+    if (typeof run.command !== "string" && err && typeof err === "object"
+      && "code" in err && err.code === "dependency-seal-mismatch") {
+      throw new FfmpegSealMismatchError();
+    }
     throw new MediatedSpawnStartError(label, err);
   }
 
