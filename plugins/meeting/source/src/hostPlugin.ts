@@ -367,10 +367,15 @@ export function ffmpegWorkerId(tool: "ffmpeg" | "ffprobe", slot: number): string
   return `meeting-${tool}-${slot}`;
 }
 
-export function takeFfmpegWorkerSlot(inUse: ReadonlySet<number>): number {
+export function takeFfmpegWorkerSlot(inUse: ReadonlySet<number>, pendingRecovery?: ReadonlySet<number>): number {
+  let fallback: number | undefined;
   for (let slot = 0; slot < STAGED_UPLOAD_MAX_ACTIVE; slot += 1) {
-    if (!inUse.has(slot)) return slot;
+    if (inUse.has(slot)) continue;
+    if (!pendingRecovery?.has(slot)) return slot;
+    fallback ??= slot;
   }
+  // Reserve a pending slot only when no clean slot is free. Probing still waits for cleanup.
+  if (fallback !== undefined) return fallback;
   // Unreachable while the active-upload cap and this pool are the same number.
   // A throw rather than a queue: if they have drifted apart, waiting would hide
   // the drift behind a hang.
@@ -2369,13 +2374,25 @@ export default async function createPlugin(context: HostPluginContext) {
   // No background worker grant. Recover both slots after restart, then only
   // slots with unconfirmed cleanup. Never sweep another upload's live slot.
   const pendingRecovery = new Set(Array.from({ length: STAGED_UPLOAD_MAX_ACTIVE }, (_, slot) => slot));
-  let recovery: Promise<void> | undefined;
-  async function recoverWorkerSlots(): Promise<void> {
+  const recovering = new Map<number, Promise<void>>();
+
+  function nextWorkerSlot(): number {
+    const inUse = new Set([...stagedUploads.values()].map((active) => active.workerSlot));
+    return takeFfmpegWorkerSlot(inUse, pendingRecovery);
+  }
+
+  function recoverWorkerSlots(assigned: number): Promise<void> | undefined {
     const spawn = requireSpawnWorker();
     for (const slot of pendingRecovery) {
-      await disposeFfmpegSegments(spawn, ffmpegWorkerId("ffmpeg", slot));
-      pendingRecovery.delete(slot);
+      if (recovering.has(slot)) continue;
+      const cleanup = disposeFfmpegSegments(spawn, ffmpegWorkerId("ffmpeg", slot))
+        .then(() => { pendingRecovery.delete(slot); })
+        .finally(() => { recovering.delete(slot); });
+      recovering.set(slot, cleanup);
+      // A refusal on another slot leaves it pending. Its owner still sees the rejection.
+      if (slot !== assigned) void cleanup.catch(() => {});
     }
+    return recovering.get(assigned);
   }
 
   async function runStagedUploadSession(state: StagedUploadState) {
@@ -2395,9 +2412,8 @@ export default async function createPlugin(context: HostPluginContext) {
       throwIfStagedUploadAborted(state);
       if (!hostApi.publishWorkerOutput) throw new Error("[meeting] Please update Ave to publish FFmpeg worker output.");
       if (pendingRecovery.size) {
-        recovery ??= recoverWorkerSlots().finally(() => { recovery = undefined; });
         try {
-          await recovery;
+          await recoverWorkerSlots(state.workerSlot);
         } catch (error) {
           throwIfStagedUploadAborted(state);
           throw error;
@@ -3936,9 +3952,7 @@ export default async function createPlugin(context: HostPluginContext) {
         const uploadTier =
           pickLengthTier(body.lengthTier) ?? pickLengthTier(body.context?.lengthTier);
         const uploadId = randomUUID();
-        const workerSlot = takeFfmpegWorkerSlot(
-          new Set([...stagedUploads.values()].map((active) => active.workerSlot)),
-        );
+        const workerSlot = nextWorkerSlot();
         const dir = mkdtempSync(join(stagedUploadsDir, STAGED_UPLOAD_DIR_PREFIX));
         const inputPath = join(dir, "source");
         const segmentDir = join(dir, "segments");
@@ -4102,9 +4116,7 @@ export default async function createPlugin(context: HostPluginContext) {
             return { ok: false, error: "too-many-active-uploads", maxActive: STAGED_UPLOAD_MAX_ACTIVE };
           }
           const uploadId = randomUUID();
-          const workerSlot = takeFfmpegWorkerSlot(
-            new Set([...stagedUploads.values()].map((active) => active.workerSlot)),
-          );
+          const workerSlot = nextWorkerSlot();
           const dir = mkdtempSync(join(stagedUploadsDir, STAGED_UPLOAD_DIR_PREFIX));
           const inputPath = join(dir, "source");
           const segmentDir = join(dir, "segments");

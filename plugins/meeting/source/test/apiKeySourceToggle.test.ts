@@ -259,21 +259,44 @@ describe("STT key resolution — resolveApiKey contract", () => {
     }
   });
 
-  it("recovers a cancelled decode after Ave releases the worker ID", async () => {
-    const resolveApiKey = vi.fn();
+  it("keeps slot 1 usable while a cancelled decode in slot 0 awaits cleanup", async () => {
+    const resolveApiKey = vi.fn(async (): Promise<ResolveApiKeyResult> => ({
+      ok: true, exposure: "lease", leaseId: "lease-upload", vendor: "openai",
+      release: async () => {}, onClosed: () => () => {},
+    }));
     const { root, context } = makeContext({ resolveApiKey });
     context.pluginDataDir = join(root, "data");
-    const fetch = vi.fn();
-    const publish = vi.fn();
+    const fetch = vi.fn(async () => new Response(JSON.stringify({ text: "transcribed" })));
+    const publish = vi.fn(async (relPath: string, workerId: string, fileName: string) => {
+      copyFileSync(join(root, "workers", workerId, fileName), join(context.pluginDataDir, relPath));
+    });
     context.hostApi.hostFetch = fetch;
     context.hostApi.publishWorkerOutput = publish;
-    const spawn = uploadWorker(root, 1, "hold");
+    const spawn = uploadWorker(root, 1);
+    const hold = uploadWorker(root, 1, "hold");
     const partial = join(root, "workers", "meeting-ffmpeg-0", "segment-00000.wav");
-    let slot: "free" | "reserved" | "released" = "free";
+    let slot: "free" | "reserved" | "recovering" | "released" = "free";
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    const probes: string[] = [];
+    let recoveries = 0;
     context.hostApi.spawnWorker = async (spec) => {
-      if (slot === "released" && spec.workerId.includes("ffprobe")) throw new Error("reached next probe");
-      if (slot === "reserved" && spec.workerId === "meeting-ffmpeg-0") throw new Error("worker-already-running");
-      if (spec.command !== process.execPath && spec.workerId === "meeting-ffmpeg-0") slot = "reserved";
+      if (spec.workerId.includes("ffprobe")) {
+        probes.push(spec.workerId);
+        if (spec.workerId === "meeting-ffprobe-0") expect(existsSync(partial)).toBe(false);
+      }
+      if (spec.workerId === "meeting-ffmpeg-0") {
+        if (slot === "reserved") throw new Error("worker-already-running");
+        if (slot === "recovering") {
+          expect(spec.command).toBe(process.execPath);
+          recoveries++;
+          await released;
+        }
+        if (slot === "free" && spec.command !== process.execPath) {
+          slot = "reserved";
+          return hold(spec);
+        }
+      }
       return spawn(spec);
     };
     const plugin = await createPlugin(context);
@@ -284,23 +307,46 @@ describe("STT key resolution — resolveApiKey contract", () => {
       await plugin.handlers.meeting_stage_upload_chunk({ uploadId, offset: 0, bytesBase64: "AQ==" });
       return { uploadId };
     }
+    const finish = plugin.handlers.meeting_stage_upload_finish;
     try {
       const upload = await stage("cancel-decode");
-      const pending = plugin.handlers.meeting_stage_upload_finish(upload);
+      const other = await stage("already-staged");
+      const pending = finish(upload);
       await vi.waitFor(() => expect(existsSync(partial)).toBe(true));
       await plugin.handlers.meeting_stage_upload_cancel(upload);
       await expect(pending).rejects.toThrow("ffmpeg aborted");
-      await expect(plugin.handlers.meeting_stage_upload_finish(await stage("busy"))).rejects.toThrow(/worker-already-running/);
-      expect(existsSync(partial)).toBe(true);
-      // Stop at the next probe so a fresh decode cannot overwrite the evidence.
-      slot = "released";
-      await expect(plugin.handlers.meeting_stage_upload_finish(await stage("retry"))).rejects.toThrow(/reached next probe/);
-      expect(existsSync(partial)).toBe(false);
+      await expect(finish(await stage("busy"))).rejects.toThrow(/worker-already-running/);
+      expect(probes).toEqual(["meeting-ffprobe-0"]);
       expect(publish).not.toHaveBeenCalled();
       expect(resolveApiKey).not.toHaveBeenCalled();
       expect(fetch).not.toHaveBeenCalled();
+
+      await expect(finish(other)).resolves.toMatchObject({ sessionId: "already-staged", mode: "upload" });
+      expect(existsSync(partial)).toBe(true);
+      expect(fetch).toHaveBeenCalledTimes(1);
+
+      // With both slots idle, prefer clean slot 1. Slot 0 must wait for its own disposer.
+      const clean = await stage("clean");
+      const retryUpload = await stage("retry");
+      slot = "recovering";
+      const cleanFinish = finish(clean);
+      await vi.waitFor(() => expect(recoveries).toBe(1));
+      const retry = finish(retryUpload);
+      await expect(cleanFinish).resolves.toMatchObject({ sessionId: "clean", mode: "upload" });
+      expect(recoveries).toBe(1);
+      expect(existsSync(partial)).toBe(true);
+      expect(probes).toEqual(["meeting-ffprobe-0", "meeting-ffprobe-1", "meeting-ffprobe-1"]);
+      expect(fetch).toHaveBeenCalledTimes(2);
+
+      slot = "released";
+      release();
+      await expect(retry).resolves.toMatchObject({ sessionId: "retry", mode: "upload" });
+      expect(probes.at(-1)).toBe("meeting-ffprobe-0");
+      expect(existsSync(partial)).toBe(false);
+      expect(fetch).toHaveBeenCalledTimes(3);
       expect(readdirSync(join(context.pluginDataDir, "staged-uploads"))).toEqual([]);
     } finally {
+      release();
       await plugin.stop();
       rmSync(root, { recursive: true, force: true });
     }
