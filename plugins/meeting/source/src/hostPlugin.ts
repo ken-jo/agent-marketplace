@@ -340,12 +340,8 @@ interface StagedUploadState {
   createdAt: number;
   lastActivityAt: number;
   status: "receiving" | "finishing";
-  /**
-   * Which pair of worker ids this upload's FFmpeg runs use. See
-   * {@link takeFfmpegWorkerSlot} — it is a SLOT, held for the upload's
-   * lifetime, not a value derived per run.
-   */
-  workerSlot: number;
+  /** Reserved from the start of finishing until cleanupStagedUpload removes this state. */
+  workerSlot?: number;
   abortController?: AbortController;
 }
 
@@ -353,7 +349,7 @@ interface StagedUploadState {
  * `spawnWorker` refuses a second worker with an id that is already running, and
  * two staged uploads run at once by design — so the id cannot be a constant.
  * Nor can it be fresh per run: the host's registry would then name runs that no
- * longer exist. A slot held for the upload's lifetime is both stable and
+ * longer exist. A slot held throughout finishing is both stable and
  * unique, and the pool is sized to the cap the uploads already have.
  *
  * The two tools get SEPARATE id families rather than sharing the slot's id.
@@ -2377,7 +2373,10 @@ export default async function createPlugin(context: HostPluginContext) {
   const recovering = new Map<number, Promise<void>>();
 
   function nextWorkerSlot(): number {
-    const inUse = new Set([...stagedUploads.values()].map((active) => active.workerSlot));
+    const inUse = new Set<number>();
+    for (const active of stagedUploads.values()) {
+      if (active.workerSlot !== undefined) inUse.add(active.workerSlot);
+    }
     return takeFfmpegWorkerSlot(inUse, pendingRecovery);
   }
 
@@ -2398,6 +2397,9 @@ export default async function createPlugin(context: HostPluginContext) {
   async function runStagedUploadSession(state: StagedUploadState) {
     try {
       throwIfStagedUploadAborted(state);
+      // Choose from the slots free now, and reserve before another finish can run.
+      const workerSlot = nextWorkerSlot();
+      state.workerSlot = workerSlot;
 
       recorder.start(state.sessionId, state.context);
       activeSessions.add(state.sessionId);
@@ -2413,7 +2415,7 @@ export default async function createPlugin(context: HostPluginContext) {
       if (!hostApi.publishWorkerOutput) throw new Error("[meeting] Please update Ave to publish FFmpeg worker output.");
       if (pendingRecovery.size) {
         try {
-          await recoverWorkerSlots(state.workerSlot);
+          await recoverWorkerSlots(workerSlot);
         } catch (error) {
           throwIfStagedUploadAborted(state);
           throw error;
@@ -2421,7 +2423,7 @@ export default async function createPlugin(context: HostPluginContext) {
       }
       throwIfStagedUploadAborted(state);
       const durationSec = await runFfprobeDurationSec(state.inputPath, {
-        workerId: ffmpegWorkerId("ffprobe", state.workerSlot),
+        workerId: ffmpegWorkerId("ffprobe", workerSlot),
         dataDir: context.pluginDataDir,
         spawnWorker: requireSpawnWorker(),
         signal: state.abortController?.signal,
@@ -2439,8 +2441,8 @@ export default async function createPlugin(context: HostPluginContext) {
       mkdirSync(state.segmentDir, { recursive: true });
       throwIfStagedUploadAborted(state);
       await runFfmpegSegmenter(state.inputPath, state.segmentDir, {
-        workerId: ffmpegWorkerId("ffmpeg", state.workerSlot),
-        deferCleanup: () => { pendingRecovery.add(state.workerSlot); },
+        workerId: ffmpegWorkerId("ffmpeg", workerSlot),
+        deferCleanup: () => { pendingRecovery.add(workerSlot); },
         dataDir: context.pluginDataDir,
         spawnWorker: requireSpawnWorker(),
         publishWorkerOutput: hostApi.publishWorkerOutput.bind(hostApi),
@@ -3952,7 +3954,6 @@ export default async function createPlugin(context: HostPluginContext) {
         const uploadTier =
           pickLengthTier(body.lengthTier) ?? pickLengthTier(body.context?.lengthTier);
         const uploadId = randomUUID();
-        const workerSlot = nextWorkerSlot();
         const dir = mkdtempSync(join(stagedUploadsDir, STAGED_UPLOAD_DIR_PREFIX));
         const inputPath = join(dir, "source");
         const segmentDir = join(dir, "segments");
@@ -3962,7 +3963,6 @@ export default async function createPlugin(context: HostPluginContext) {
         const now = Date.now();
         stagedUploads.set(uploadId, {
           uploadId,
-          workerSlot,
           sessionId: body.sessionId,
           context: body.context,
           lengthTier: uploadTier,
@@ -4116,14 +4116,13 @@ export default async function createPlugin(context: HostPluginContext) {
             return { ok: false, error: "too-many-active-uploads", maxActive: STAGED_UPLOAD_MAX_ACTIVE };
           }
           const uploadId = randomUUID();
-          const workerSlot = nextWorkerSlot();
           const dir = mkdtempSync(join(stagedUploadsDir, STAGED_UPLOAD_DIR_PREFIX));
           const inputPath = join(dir, "source");
           const segmentDir = join(dir, "segments");
           writeFileSync(inputPath, bytes);
           const now = Date.now();
           const state: StagedUploadState = {
-            uploadId, workerSlot, sessionId: body.sessionId, context: body.context,
+            uploadId, sessionId: body.sessionId, context: body.context,
             lengthTier: uploadTier, fileName, mimeType: file.mimeType,
             declaredSize: bytes.length, receivedBytes: bytes.length,
             dir, inputPath, segmentDir, createdAt: now, lastActivityAt: now,

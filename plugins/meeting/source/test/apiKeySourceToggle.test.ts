@@ -278,11 +278,14 @@ describe("STT key resolution — resolveApiKey contract", () => {
     let slot: "free" | "reserved" | "recovering" | "released" = "free";
     let release!: () => void;
     const released = new Promise<void>((resolve) => { release = resolve; });
+    let finishA!: () => void;
+    const allowA = new Promise<void>((resolve) => { finishA = resolve; });
     const probes: string[] = [];
     let recoveries = 0;
     context.hostApi.spawnWorker = async (spec) => {
       if (spec.workerId.includes("ffprobe")) {
         probes.push(spec.workerId);
+        if (spec.workerId === "meeting-ffprobe-1") await allowA;
         if (spec.workerId === "meeting-ffprobe-0") expect(existsSync(partial)).toBe(false);
       }
       if (spec.workerId === "meeting-ffmpeg-0") {
@@ -300,9 +303,9 @@ describe("STT key resolution — resolveApiKey contract", () => {
       return spawn(spec);
     };
     const plugin = await createPlugin(context);
-    async function stage(sessionId: string) {
+    async function stage(sessionId: string, size = 1) {
       const { uploadId } = await plugin.handlers.meeting_stage_upload_begin({
-        sessionId, file: { name: "audio.wav", size: 1 },
+        sessionId, file: { name: "audio.wav", size },
       }) as { uploadId: string };
       await plugin.handlers.meeting_stage_upload_chunk({ uploadId, offset: 0, bytesBase64: "AQ==" });
       return { uploadId };
@@ -315,37 +318,51 @@ describe("STT key resolution — resolveApiKey contract", () => {
       await vi.waitFor(() => expect(existsSync(partial)).toBe(true));
       await plugin.handlers.meeting_stage_upload_cancel(upload);
       await expect(pending).rejects.toThrow("ffmpeg aborted");
-      await expect(finish(await stage("busy"))).rejects.toThrow(/worker-already-running/);
       expect(probes).toEqual(["meeting-ffprobe-0"]);
       expect(publish).not.toHaveBeenCalled();
       expect(resolveApiKey).not.toHaveBeenCalled();
       expect(fetch).not.toHaveBeenCalled();
 
-      await expect(finish(other)).resolves.toMatchObject({ sessionId: "already-staged", mode: "upload" });
+      // A holds slot 1. A second finish can only try the still-reserved slot 0.
+      const a = finish(other);
+      await vi.waitFor(() => expect(probes.at(-1)).toBe("meeting-ffprobe-1"));
+      await expect(finish(await stage("busy"))).rejects.toThrow(/worker-already-running/);
+      expect(probes).toHaveLength(2);
+
+      // B starts sending chunks while A is running, but finishes after A frees slot 1.
+      const b = await stage("later", 2);
+      finishA();
+      await expect(a).resolves.toMatchObject({ sessionId: "already-staged", mode: "upload" });
+      await plugin.handlers.meeting_stage_upload_chunk({ ...b, offset: 1, bytesBase64: "Ag==" });
+      await expect(finish(b)).resolves.toMatchObject({ sessionId: "later", mode: "upload" });
+      expect(probes).toEqual(["meeting-ffprobe-0", "meeting-ffprobe-1", "meeting-ffprobe-1"]);
       expect(existsSync(partial)).toBe(true);
-      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(fetch).toHaveBeenCalledTimes(2);
 
       // With both slots idle, prefer clean slot 1. Slot 0 must wait for its own disposer.
       const clean = await stage("clean");
       const retryUpload = await stage("retry");
       slot = "recovering";
       const cleanFinish = finish(clean);
-      await vi.waitFor(() => expect(recoveries).toBe(1));
       const retry = finish(retryUpload);
       await expect(cleanFinish).resolves.toMatchObject({ sessionId: "clean", mode: "upload" });
       expect(recoveries).toBe(1);
       expect(existsSync(partial)).toBe(true);
-      expect(probes).toEqual(["meeting-ffprobe-0", "meeting-ffprobe-1", "meeting-ffprobe-1"]);
-      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(probes.slice(3)).toEqual(["meeting-ffprobe-1"]);
+      expect(fetch).toHaveBeenCalledTimes(3);
 
       slot = "released";
       release();
       await expect(retry).resolves.toMatchObject({ sessionId: "retry", mode: "upload" });
-      expect(probes.at(-1)).toBe("meeting-ffprobe-0");
+      expect(probes.slice(3)).toEqual(["meeting-ffprobe-1", "meeting-ffprobe-0"]);
+      expect(publish.mock.calls.map(([, id]) => id)).toEqual([
+        "meeting-ffmpeg-1", "meeting-ffmpeg-1", "meeting-ffmpeg-1", "meeting-ffmpeg-0",
+      ]);
       expect(existsSync(partial)).toBe(false);
-      expect(fetch).toHaveBeenCalledTimes(3);
+      expect(fetch).toHaveBeenCalledTimes(4);
       expect(readdirSync(join(context.pluginDataDir, "staged-uploads"))).toEqual([]);
     } finally {
+      finishA();
       release();
       await plugin.stop();
       rmSync(root, { recursive: true, force: true });
