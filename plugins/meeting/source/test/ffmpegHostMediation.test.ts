@@ -44,6 +44,11 @@ function stubSpawn(drive: (handle: Handle) => void) {
   const handle = makeHandle();
   const spawnWorker = vi.fn(async (spec: PluginWorkerSpec) => {
     specs.push(spec);
+    if (spec.command === process.execPath) {
+      const cleanup = makeHandle();
+      setTimeout(() => cleanup.emitExit(0), 0);
+      return cleanup;
+    }
     // A macrotask, NOT a microtask. The caller subscribes in the continuation
     // of its own `await` on this promise, and that continuation is a microtask
     // queued after anything scheduled from inside here — so a `queueMicrotask`
@@ -209,12 +214,28 @@ describe("dependency workers", () => {
         ["staged-uploads/upload-test/segments/segment-00000.wav", workerId, "segment-00000.wav"],
         ["staged-uploads/upload-test/segments/segment-00001.wav", workerId, "segment-00001.wav"],
       ]);
-      expect(readFileSync(join(state, "segment-00000.wav"), "utf8")).toBe("first");
+      expect(specs.at(-1)).toMatchObject({
+        workerId, command: process.execPath, allowReadPaths: [], allowWritePaths: [], stateDirectory: true,
+      });
       expect(readFileSync(join(dest, "segment-00000.wav"), "utf8")).toBe("first");
       expect(readFileSync(join(dest, "segment-00001.wav"), "utf8")).toBe("second");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it("waits for cancelled FFmpeg to exit before starting the slot disposer", async () => {
+    const controller = new AbortController();
+    const { spawnWorker, specs, handle } = stubSpawn(() => controller.abort());
+    const pending = runFfmpegSegmenter("in.m4a", "segments", {
+      workerId: "meeting-ffmpeg-0", dataDir: tmpdir(), spawnWorker,
+      publishWorkerOutput: vi.fn(), signal: controller.signal,
+    });
+    await vi.waitFor(() => expect(handle.stop).toHaveBeenCalledOnce());
+    expect(specs).toHaveLength(1);
+    handle.emitExit(null);
+    await expect(pending).rejects.toThrow(/aborted/);
+    expect(specs[1]).toMatchObject({ command: process.execPath, workerId: "meeting-ffmpeg-0" });
   });
 
   it("rejects an invalid list before publishing even its first segment", async () => {

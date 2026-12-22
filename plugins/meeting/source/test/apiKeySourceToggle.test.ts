@@ -19,6 +19,8 @@ import { ChangeStream } from "../src/changeStream.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import createPlugin from "../src/hostPlugin.js";
@@ -104,7 +106,7 @@ function makeContext(opts: {
   };
 }
 
-function uploadWorker(count: number) {
+function uploadWorker(root: string, count: number, failDecode = false) {
   return vi.fn(async (spec: PluginWorkerSpec): Promise<SpawnedPluginWorker> => {
     const stdout: Array<(chunk: string) => void> = [];
     const exit: Array<(info: { code: number | null; signal: NodeJS.Signals | null; reason: "exited" }) => void> = [];
@@ -115,7 +117,25 @@ function uploadWorker(count: number) {
       onStderr: () => {},
       onExit: (listener) => { exit.push(listener); },
     };
+    const cleanup = spec.command === process.execPath;
+    if (cleanup) {
+      expect(spec).toMatchObject({
+        control: "output-only-v1", stateDirectory: true, allowReadPaths: [], allowWritePaths: [],
+        env: { ELECTRON_RUN_AS_NODE: "1" },
+      });
+      expect(spec.args?.[0]).toBe("-e");
+      expect(spec.args?.[1]).not.toMatch(/[\r\n]/);
+      const dir = join(root, "workers", spec.workerId);
+      mkdirSync(dir, { recursive: true });
+      runInNewContext(spec.args![1]!, {
+        require: createRequire(import.meta.url), process: { env: { AVE_WORKER_STATE_DIR: dir } },
+      });
+    }
     setTimeout(() => {
+      if (cleanup) {
+        for (const listener of exit) listener({ code: 0, signal: null, reason: "exited" });
+        return;
+      }
       if (spec.workerId.includes("ffprobe")) {
         for (const listener of stdout) listener("1\n");
       } else {
@@ -140,7 +160,8 @@ function uploadWorker(count: number) {
           for (const listener of stdout) listener("segment-" + number + ".wav\n");
         }
       }
-      for (const listener of exit) listener({ code: 0, signal: null, reason: "exited" });
+      const code = failDecode && spec.workerId.includes("ffmpeg") ? 1 : 0;
+      for (const listener of exit) listener({ code, signal: null, reason: "exited" });
     }, 0);
     return worker;
   });
@@ -198,7 +219,8 @@ describe("STT key resolution — resolveApiKey contract", () => {
 
   it.each(["cancel", "refuse"] as const)("cleans staged audio on %s during publication before STT", async (action) => {
     const resolveApiKey = vi.fn();
-    const { root, context } = makeContext({ spawnWorker: uploadWorker(3), resolveApiKey });
+    const { root, context } = makeContext({ resolveApiKey });
+    context.hostApi.spawnWorker = uploadWorker(root, 3);
     context.pluginDataDir = join(root, "data");
     const fetch = vi.fn();
     context.hostApi.hostFetch = fetch;
@@ -229,13 +251,35 @@ describe("STT key resolution — resolveApiKey contract", () => {
       expect(fetch).not.toHaveBeenCalled();
       expect(readdirSync(join(context.pluginDataDir, "staged-uploads"))).toEqual([]);
       if (action === "cancel") expect(held).toBe(true);
+      expect(readdirSync(join(root, "workers", "meeting-ffmpeg-0"))).toEqual([]);
     } finally {
       await plugin.stop();
       rmSync(root, { recursive: true, force: true });
     }
   });
 
-  it("segments direct and staged uploads before leased file STT", async () => {
+  it("disposes partial output when FFmpeg fails without a usable list", async () => {
+    const { root, context } = makeContext({});
+    context.pluginDataDir = join(root, "data");
+    context.hostApi.spawnWorker = uploadWorker(root, 2, true);
+    const publish = vi.fn();
+    context.hostApi.publishWorkerOutput = publish;
+    const plugin = await createPlugin(context);
+    try {
+      const { uploadId } = await plugin.handlers.meeting_stage_upload_begin({
+        sessionId: "decode-error", file: { name: "audio.wav", size: 1 },
+      }) as { uploadId: string };
+      await plugin.handlers.meeting_stage_upload_chunk({ uploadId, offset: 0, bytesBase64: "AQ==" });
+      await expect(plugin.handlers.meeting_stage_upload_finish({ uploadId })).rejects.toThrow(/exited with code 1/);
+      expect(publish).not.toHaveBeenCalled();
+      expect(readdirSync(join(root, "workers", "meeting-ffmpeg-0"))).toEqual([]);
+    } finally {
+      await plugin.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("segments direct and staged uploads for leased STT and recovers both slots after restart", async () => {
     const priorFfmpeg = process.env.AVE_MEETING_FFMPEG_PATH;
     const priorFfprobe = process.env.AVE_MEETING_FFPROBE_PATH;
     process.env.AVE_MEETING_FFMPEG_PATH = fileURLToPath(import.meta.url);
@@ -246,12 +290,13 @@ describe("STT key resolution — resolveApiKey contract", () => {
         if (init) requests.push(init);
         return new Response(JSON.stringify({ text: "transcribed" }), { status: 200 });
       });
-      const spawnWorker = uploadWorker(1);
       const resolveApiKey = vi.fn(async (): Promise<ResolveApiKeyResult> => ({
         ok: true, exposure: "lease", leaseId: "lease-upload", vendor: "openai",
         release: async () => {}, onClosed: () => () => {},
       }));
-      const { context } = makeContext({ resolveApiKey, spawnWorker });
+      const { root, context } = makeContext({ resolveApiKey });
+      context.hostApi.spawnWorker = uploadWorker(root, 3);
+      const state = join(root, "workers", "meeting-ffmpeg-0");
       context.pluginDataDir = join(context.pluginRoot, "data");
       context.hostApi.publishWorkerOutput = async (relPath, workerId, fileName) => {
         copyFileSync(join(context.pluginRoot, "workers", workerId, fileName), join(context.pluginDataDir, relPath));
@@ -262,9 +307,9 @@ describe("STT key resolution — resolveApiKey contract", () => {
         file: { name: "recording.wav", bytesBase64: Buffer.alloc(17 * 1024 * 1024).toString("base64") },
       });
       expect(result).toMatchObject({ sessionId: "direct-17mb", mode: "upload" });
-      expect(spawnWorker).toHaveBeenCalledTimes(2);
+      expect.soft(readdirSync(state)).toEqual([]);
       expect(resolveApiKey).toHaveBeenCalledTimes(1);
-      expect(requests).toHaveLength(1);
+      expect(requests).toHaveLength(3);
       expect(requests[0]?.auth).toEqual({ lease: "lease-upload" });
       expect(requests[0]?.headers).toBeUndefined();
       const body = requests[0]?.body;
@@ -272,24 +317,36 @@ describe("STT key resolution — resolveApiKey contract", () => {
       expect((body as FormData).get("file")).toBeInstanceOf(Blob);
       expect(((body as FormData).get("file") as Blob).size).toBeLessThan(15 * 1024 * 1024);
 
+      await plugin.stop();
+      // A previous incarnation was interrupted mid-decode, leaving both slots dirty.
+      const other = join(root, "workers", "meeting-ffmpeg-1");
+      mkdirSync(other, { recursive: true });
+      for (const slot of [state, other]) {
+        writeFileSync(join(slot, "segment-00479.wav"), "previous audio");
+        writeFileSync(join(slot, "notes.txt"), "keep");
+      }
+      context.hostApi.spawnWorker = uploadWorker(root, 1);
+      const restarted = await createPlugin(context);
+      await restarted.onPublished();
       const stagedBytes = Buffer.alloc(26 * 1024 * 1024);
-      const begin = await plugin.handlers.meeting_stage_upload_begin({
+      const begin = await restarted.handlers.meeting_stage_upload_begin({
         sessionId: "staged-26mb", file: { name: "long.wav", size: stagedBytes.length },
       });
       expect(begin).toMatchObject({ ok: true });
       const uploadId = (begin as { uploadId: string }).uploadId;
       for (let offset = 0; offset < stagedBytes.length; offset += 2 * 1024 * 1024) {
-        await plugin.handlers.meeting_stage_upload_chunk({
+        await restarted.handlers.meeting_stage_upload_chunk({
           uploadId, offset,
           bytesBase64: stagedBytes.subarray(offset, offset + 2 * 1024 * 1024).toString("base64"),
         });
       }
-      const staged = await plugin.handlers.meeting_stage_upload_finish({ uploadId });
+      const staged = await restarted.handlers.meeting_stage_upload_finish({ uploadId });
       expect(staged).toMatchObject({ sessionId: "staged-26mb", mode: "upload" });
-      expect(spawnWorker).toHaveBeenCalledTimes(4);
+      for (const slot of [state, other]) expect(readdirSync(slot)).toEqual(["notes.txt"]);
+      await restarted.stop();
       expect(resolveApiKey).toHaveBeenCalledTimes(2);
-      expect(requests).toHaveLength(2);
-      expect(requests[1]?.auth).toEqual({ lease: "lease-upload" });
+      expect(requests).toHaveLength(4);
+      expect(requests[3]?.auth).toEqual({ lease: "lease-upload" });
     } finally {
       if (priorFfmpeg === undefined) delete process.env.AVE_MEETING_FFMPEG_PATH;
       else process.env.AVE_MEETING_FFMPEG_PATH = priorFfmpeg;

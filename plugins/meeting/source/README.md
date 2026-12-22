@@ -37,7 +37,9 @@ Ave installs the pinned FFmpeg and FFprobe pair from `runtimeDependencies` durin
 
 Ave #1124 supports sealed dependency commands on Windows only. On Linux and macOS, Ave returns `dependency-launch-unsupported` unless you explicitly select host programs for both tools. Set `AVE_MEETING_FFMPEG_PATH` and `AVE_MEETING_FFPROBE_PATH` to absolute paths, or use the bare names `ffmpeg` and `ffprobe` to select system PATH. `AVE_MEETING_FFMPEG_DIR` selects a directory containing both tools directly or in `bin/`. Host policy still applies. A failed seal check never selects a different executable.
 
-The worker reads staged input under Meeting data and writes WAV files in its private state directory. After FFmpeg exits successfully, Meeting calls `publishWorkerOutput` for each segment listed by that run. Ave atomically copies each file into the staged upload and leaves the source in worker state. Each slot reuses its numbered filenames, so audio can remain there across restarts until overwritten.
+The worker reads staged input under Meeting data and writes WAV files in its private state directory. After FFmpeg exits successfully, Meeting calls `publishWorkerOutput` for each segment listed by that run. Ave atomically copies each file into the staged upload and leaves the source in worker state. Cancellation keeps the directory and worker slot reserved until any pending copy settles.
+
+Before transcription, a host-supervised Node worker in the same slot deletes numbered segment WAVs. It also runs on decode or publication failure and cancellation. It uses only the slot's private state grant. Meeting has no background worker permission, so the first segmented upload after restart sweeps both slots before decoding to recover from an interrupted run. If the host refuses cleanup, the upload fails and files may remain until recovery succeeds.
 
 ## 제공 Extension API
 

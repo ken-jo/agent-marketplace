@@ -59,6 +59,29 @@ export function cleanupFfmpegCache(data: string): void {
   writeFileSync(marker, "", { flag: "wx", mode: 0o600 });
 }
 
+// Only the worker can write its state. Run fixed code under the same host
+// supervisor, with no upload input, data grant, shell, or caller-supplied path.
+// Windows container arguments must be single-line strings.
+const DISPOSE_SEGMENTS = [
+  'const fs = require("node:fs"), path = require("node:path");',
+  'const root = process.env.AVE_WORKER_STATE_DIR;',
+  'if (!root || !path.isAbsolute(root)) throw Error("Missing worker state");',
+  'for (const name of fs.readdirSync(root)) {',
+  'if (/^segment-[0-9]{5,}\\.wav$/.test(name)) fs.unlinkSync(path.join(root, name));',
+  '}',
+].join(" ");
+
+export async function disposeFfmpegSegments(spawnWorker: MediatedSpawn, workerId: string): Promise<void> {
+  await runMediatedCommand({
+    spawnWorker, workerId, stateDirectory: true,
+    command: process.execPath,
+    env: { ELECTRON_RUN_AS_NODE: "1" },
+    args: ["-e", DISPOSE_SEGMENTS],
+    timeoutMs: 30_000,
+    label: "FFmpeg segment cleanup",
+  });
+}
+
 export class MediatedSpawnStartError extends Error {
   constructor(command: string, cause: unknown) {
     super(`${command} failed to start: ${cause instanceof Error ? cause.message : String(cause)}`);
@@ -76,6 +99,7 @@ export interface MediatedCommandRun {
   /** Paths the child may read. The host grants nothing from argv. */
   readonly readPaths?: readonly string[];
   readonly stateDirectory?: boolean;
+  readonly env?: PluginWorkerSpec["env"];
   readonly timeoutMs: number;
   readonly signal?: AbortSignal;
   /** Name used in errors; defaults to the command. */
@@ -95,6 +119,7 @@ export async function runMediatedCommand(
       workerId: run.workerId,
       command: run.command,
       args: [...run.args],
+      ...(run.env && { env: run.env }),
       stateDirectory: run.stateDirectory ?? false,
       allowReadPaths: [...(run.readPaths ?? [])],
       allowWritePaths: [],
@@ -115,25 +140,41 @@ export async function runMediatedCommand(
       if (err) {
         // Stopped rather than left running: a rejection that leaves the
         // process alive turns a timeout into a leak the caller cannot see.
-        try { handle.stop(); } catch { /* already gone */ }
+        if (!stopping) {
+          try { handle.stop(); } catch { /* already gone */ }
+        }
         fail(err);
         return;
       }
       settle({ stdout, stderr });
     };
-    const abort = () => finish(new Error(`${label} aborted`));
-    const timer = setTimeout(
-      () => finish(new Error(`${label} timed out after ${run.timeoutMs}ms`)),
+    const abort = () => stop(new Error(`${label} aborted`));
+    // stop() only requests termination. A disposer that reuses the same
+    // state directory must wait for exit before it can acquire the slot.
+    let stopping: Error | undefined;
+    function stop(reason: Error): void {
+      if (settled || stopping) return;
+      if (!run.stateDirectory) return finish(reason);
+      stopping = reason;
+      clearTimeout(timer);
+      timer = setTimeout(() => finish(reason), 10_000);
+      try { handle.stop(); } catch { finish(reason); }
+    }
+    let timer = setTimeout(
+      () => stop(new Error(`${label} timed out after ${run.timeoutMs}ms`)),
       run.timeoutMs,
     );
-    run.signal?.addEventListener("abort", abort, { once: true });
-    if (run.signal?.aborted) { abort(); return; }
     if (handle.control !== "output-only-v1") { finish(new Error("Unexpected worker control mode")); return; }
     handle.onStdout((chunk) => { stdout = `${stdout}${chunk}`.slice(-10_000); });
     handle.onStderr((chunk) => { stderr = `${stderr}${chunk}`.slice(-10_000); });
     handle.onExit(({ code }) => {
-      if (code === 0) finish();
+      if (stopping) finish(stopping);
+      else if (code === 0) finish();
       else finish(new Error(`${label} exited with code ${code}: ${stderr.trim().slice(0, 500)}`));
     });
+    if (!settled) {
+      run.signal?.addEventListener("abort", abort, { once: true });
+      if (run.signal?.aborted) abort();
+    }
   });
 }

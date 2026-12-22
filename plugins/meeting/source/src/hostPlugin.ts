@@ -18,6 +18,7 @@ import { PrepStore } from "./persistence/prepStore.js";
 import { CategoryStore } from "./persistence/categoryStore.js";
 import {
   cleanupFfmpegCache,
+  disposeFfmpegSegments,
   resolveFfmpegExecutable,
   runMediatedCommand,
 } from "./ffmpegRuntime.js";
@@ -593,22 +594,36 @@ export async function runFfprobeDurationSec(
   return duration;
 }
 
+interface SegmenterOptions {
+  workerId: string;
+  dataDir: string;
+  spawnWorker: NonNullable<HostPluginContext["hostApi"]["spawnWorker"]>;
+  publishWorkerOutput: NonNullable<PluginHostApi["publishWorkerOutput"]>;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
 export async function runFfmpegSegmenter(
-  inputPath: string,
-  segmentDir: string,
-  opts: {
-    workerId: string;
-    dataDir: string;
-    spawnWorker: NonNullable<HostPluginContext["hostApi"]["spawnWorker"]>;
-    publishWorkerOutput: PluginHostApi["publishWorkerOutput"];
-    signal?: AbortSignal;
-    timeoutMs?: number;
-  },
+  inputPath: string, segmentDir: string, opts: SegmenterOptions,
 ): Promise<void> {
   if (!opts.publishWorkerOutput) throw new Error("[meeting] Please update Ave to publish FFmpeg worker output.");
+  if (!/^meeting-ffmpeg-[0-9]+$/u.test(opts.workerId)) throw new Error("Invalid FFmpeg worker id");
+  opts.signal?.throwIfAborted();
+  try {
+    await decodeAndPublish(inputPath, segmentDir, opts);
+  } finally {
+    // The list may be missing or incomplete. Sweep the slot independently
+    // of stdout and the cancelled upload signal, before any STT request.
+    await disposeFfmpegSegments(opts.spawnWorker, opts.workerId);
+  }
+}
+
+async function decodeAndPublish(
+  inputPath: string, segmentDir: string,
+  opts: SegmenterOptions,
+): Promise<void> {
   // AVE_WORKER_STATE_DIR is injected into the environment, not expanded
   // in argv. Use the sibling layout documented by PluginWorkerSpec.
-  if (!/^meeting-ffmpeg-[0-9]+$/u.test(opts.workerId)) throw new Error("Invalid FFmpeg worker id");
   const stateDir = join(dirname(opts.dataDir), "workers", opts.workerId);
   // Ave keeps the source. Reuse names in this exclusive slot and collect only
   // the files FFmpeg lists on stdout for this invocation, never stale files.
@@ -2334,6 +2349,16 @@ export default async function createPlugin(context: HostPluginContext) {
     return false;
   }
 
+  // No background worker grant. Recover all slots on the first upload tool
+  // call after restart, sharing the barrier so no sweep races a live decode.
+  let recovery: Promise<void> | undefined;
+  async function recoverWorkerSlots(): Promise<void> {
+    const spawn = requireSpawnWorker();
+    for (let slot = 0; slot < STAGED_UPLOAD_MAX_ACTIVE; slot++) {
+      await disposeFfmpegSegments(spawn, ffmpegWorkerId("ffmpeg", slot));
+    }
+  }
+
   async function runStagedUploadSession(state: StagedUploadState) {
     try {
       throwIfStagedUploadAborted(state);
@@ -2348,6 +2373,13 @@ export default async function createPlugin(context: HostPluginContext) {
         fileName: state.fileName,
       });
 
+      throwIfStagedUploadAborted(state);
+      if (!hostApi.publishWorkerOutput) throw new Error("[meeting] Please update Ave to publish FFmpeg worker output.");
+      recovery ??= recoverWorkerSlots().catch((error) => {
+        recovery = undefined;
+        throw error;
+      });
+      await recovery;
       throwIfStagedUploadAborted(state);
       const durationSec = await runFfprobeDurationSec(state.inputPath, {
         workerId: ffmpegWorkerId("ffprobe", state.workerSlot),
@@ -2371,7 +2403,7 @@ export default async function createPlugin(context: HostPluginContext) {
         workerId: ffmpegWorkerId("ffmpeg", state.workerSlot),
         dataDir: context.pluginDataDir,
         spawnWorker: requireSpawnWorker(),
-        publishWorkerOutput: hostApi.publishWorkerOutput?.bind(hostApi),
+        publishWorkerOutput: hostApi.publishWorkerOutput.bind(hostApi),
         signal: state.abortController?.signal,
         timeoutMs: STAGED_UPLOAD_FFMPEG_TIMEOUT_MS,
       });
