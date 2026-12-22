@@ -259,7 +259,7 @@ describe("STT key resolution — resolveApiKey contract", () => {
     }
   });
 
-  it("keeps slot 1 usable while a cancelled decode in slot 0 awaits cleanup", async () => {
+  function stagedWorkerContext() {
     const resolveApiKey = vi.fn(async (): Promise<ResolveApiKeyResult> => ({
       ok: true, exposure: "lease", leaseId: "lease-upload", vendor: "openai",
       release: async () => {}, onClosed: () => () => {},
@@ -273,6 +273,103 @@ describe("STT key resolution — resolveApiKey contract", () => {
     context.hostApi.hostFetch = fetch;
     context.hostApi.publishWorkerOutput = publish;
     const spawn = uploadWorker(root, 1);
+    return { root, context, spawn, publish, resolveApiKey, fetch };
+  }
+
+  async function stagedUploads(context: ReturnType<typeof makeContext>["context"]) {
+    const plugin = await createPlugin(context);
+    async function stage(sessionId: string, size = 1) {
+      const { uploadId } = await plugin.handlers.meeting_stage_upload_begin({
+        sessionId, file: { name: "audio.wav", size },
+      }) as { uploadId: string };
+      await plugin.handlers.meeting_stage_upload_chunk({ uploadId, offset: 0, bytesBase64: "AQ==" });
+      return { uploadId };
+    }
+    const finish = plugin.handlers.meeting_stage_upload_finish;
+    return { plugin, stage, finish };
+  }
+
+  it.each(["cancel", "failed exit", "rejected start"])("uses probe 1 while Ave holds probe 0 after %s", async (end) => {
+    const { root, context, spawn, publish, resolveApiKey, fetch } = stagedWorkerContext();
+    const probes: string[] = [];
+    const stop = vi.fn();
+    let exit: ((info: { code: number; signal: null; reason: "exited" }) => void) | undefined;
+    context.hostApi.spawnWorker = async (spec) => {
+      if (!spec.workerId.includes("ffprobe")) return spawn(spec);
+      probes.push(spec.workerId);
+      if (spec.workerId === "meeting-ffprobe-0") {
+        if (end === "rejected start" || probes.length > 1) throw new Error("worker-already-running");
+        return {
+          control: "output-only-v1", pid: 12345, stop,
+          onStdout() {}, onStderr() {}, onExit(listener) { exit = listener; },
+        };
+      }
+      expect(existsSync(spec.args!.at(-1)!)).toBe(true);
+      return spawn(spec);
+    };
+    const { plugin, stage, finish } = await stagedUploads(context);
+    try {
+      const a = await stage("probe-a");
+      const pending = finish(a);
+      if (end === "rejected start") {
+        await expect(pending).rejects.toThrow(/worker-already-running/);
+      } else {
+        await vi.waitFor(() => expect(exit).toBeDefined());
+      }
+      const b = await stage("probe-b");
+      if (end === "cancel") {
+        await plugin.handlers.meeting_stage_upload_cancel(a);
+        await expect(pending).rejects.toThrow("ffprobe aborted");
+        expect(stop).toHaveBeenCalledOnce();
+      } else if (end === "failed exit") {
+        exit!({ code: 1, signal: null, reason: "exited" });
+        await expect(pending).rejects.toThrow("ffprobe exited with code 1");
+      }
+      expect(publish).not.toHaveBeenCalled();
+      expect(resolveApiKey).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+      await expect(finish(b)).resolves.toMatchObject({ sessionId: "probe-b", mode: "upload" });
+      expect(probes).toEqual(["meeting-ffprobe-0", "meeting-ffprobe-1"]);
+      expect(publish.mock.calls.map(([, id]) => id)).toEqual(["meeting-ffmpeg-1"]);
+      expect(fetch).toHaveBeenCalledOnce();
+    } finally {
+      await plugin.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("propagates refusal with both probes held and reuses a released probe", async () => {
+    const { root, context, spawn, fetch, publish } = stagedWorkerContext();
+    const held = new Set(["meeting-ffprobe-0", "meeting-ffprobe-1"]);
+    const probes: string[] = [];
+    context.hostApi.spawnWorker = async (spec) => {
+      if (spec.workerId.includes("ffprobe")) probes.push(spec.workerId);
+      if (held.has(spec.workerId)) throw new Error("worker-already-running");
+      return spawn(spec);
+    };
+    const { plugin, stage, finish } = await stagedUploads(context);
+    try {
+      for (const session of ["first", "second", "both-held"]) {
+        await expect(finish(await stage(session))).rejects.toThrow(/worker-already-running/);
+      }
+      expect(probes).toEqual(["meeting-ffprobe-0", "meeting-ffprobe-1", "meeting-ffprobe-0"]);
+      expect(publish).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+
+      held.delete("meeting-ffprobe-1");
+      await expect(finish(await stage("released"))).resolves.toMatchObject({ sessionId: "released" });
+      // Successful admission clears probe 1. Prefer it over the older, still-held probe 0.
+      await expect(finish(await stage("again"))).resolves.toMatchObject({ sessionId: "again" });
+      expect(probes.slice(3)).toEqual(["meeting-ffprobe-1", "meeting-ffprobe-1"]);
+      expect(fetch).toHaveBeenCalledTimes(2);
+    } finally {
+      await plugin.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps slot 1 usable while a cancelled decode in slot 0 awaits cleanup", async () => {
+    const { root, context, spawn, publish, resolveApiKey, fetch } = stagedWorkerContext();
     const hold = uploadWorker(root, 1, "hold");
     const partial = join(root, "workers", "meeting-ffmpeg-0", "segment-00000.wav");
     let slot: "free" | "reserved" | "recovering" | "released" = "free";
@@ -302,15 +399,7 @@ describe("STT key resolution — resolveApiKey contract", () => {
       }
       return spawn(spec);
     };
-    const plugin = await createPlugin(context);
-    async function stage(sessionId: string, size = 1) {
-      const { uploadId } = await plugin.handlers.meeting_stage_upload_begin({
-        sessionId, file: { name: "audio.wav", size },
-      }) as { uploadId: string };
-      await plugin.handlers.meeting_stage_upload_chunk({ uploadId, offset: 0, bytesBase64: "AQ==" });
-      return { uploadId };
-    }
-    const finish = plugin.handlers.meeting_stage_upload_finish;
+    const { plugin, stage, finish } = await stagedUploads(context);
     try {
       const upload = await stage("cancel-decode");
       const other = await stage("already-staged");

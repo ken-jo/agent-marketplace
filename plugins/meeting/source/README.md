@@ -45,7 +45,7 @@ The worker reads staged input under Meeting data and writes WAV files in its pri
 
 Before transcription, a host-supervised Node worker deletes numbered segment WAVs using only the slot's private state grant. It also runs after a failed decode or publication and after a cancelled copy settles.
 
-Cancelling an active decode requests a stop and returns the cancellation immediately. Ave may still hold the worker ID. Meeting reserves a worker slot when an upload starts finishing, preferring a free, clean slot. Each segmented upload retries pending cleanup and waits only for its own slot before probing. If Ave refuses cleanup, that slot stays pending while the other slot can continue. Meeting has no background worker permission, so WAVs may remain until a later upload can clean the slot. The first segmented upload after restart checks both slots.
+Meeting reserves a worker slot when an upload starts finishing. Ave may still hold a probe or decode ID after cancellation, failure, timeout or a refused start. Meeting prefers a free slot with both IDs clear. If all free slots are pending, it tries the least recently reserved one. Only a successful probe on the same ID clears a pending probe. Each segmented upload retries pending WAV cleanup and waits only for its own slot before probing. If Ave refuses cleanup, that slot stays pending while the other slot can continue. Meeting has no background worker permission, so WAVs may remain until a later upload can clean the slot. The first segmented upload after restart checks both slots.
 
 ## 제공 Extension API
 

@@ -364,12 +364,26 @@ export function ffmpegWorkerId(tool: "ffmpeg" | "ffprobe", slot: number): string
   return `meeting-${tool}-${slot}`;
 }
 
-export function takeFfmpegWorkerSlot(inUse: ReadonlySet<number>, pendingRecovery?: ReadonlySet<number>): number {
+interface WorkerSlotRecovery {
+  lastReservation: number;
+  probePending: boolean;
+  cleanupPending: boolean;
+  recovering?: Promise<void>;
+}
+
+export function takeFfmpegWorkerSlot(inUse: ReadonlySet<number>, slots?: readonly WorkerSlotRecovery[]): number {
   let fallback: number | undefined;
+  let oldestReservation = Infinity;
   for (let slot = 0; slot < STAGED_UPLOAD_MAX_ACTIVE; slot += 1) {
     if (inUse.has(slot)) continue;
-    if (!pendingRecovery?.has(slot)) return slot;
-    fallback ??= slot;
+    const recovery = slots?.[slot];
+    if (!recovery?.probePending && !recovery?.cleanupPending) return slot;
+    // Avoid picking the same refused ID forever while another pending slot
+    // finishes startup cleanup or becomes available again.
+    if (recovery.lastReservation < oldestReservation) {
+      fallback = slot;
+      oldestReservation = recovery.lastReservation;
+    }
   }
   // Reserve a pending slot only when no clean slot is free. Probing still waits for cleanup.
   if (fallback !== undefined) return fallback;
@@ -535,6 +549,7 @@ function throwIfStagedUploadAborted(state: StagedUploadState): void {
  */
 interface FfmpegToolRun {
   readonly tool: "ffmpeg" | "ffprobe";
+  readonly recovery?: WorkerSlotRecovery;
   readonly args: readonly string[];
   readonly workerId: string;
   readonly spawnWorker: NonNullable<HostPluginContext["hostApi"]["spawnWorker"]>;
@@ -545,9 +560,10 @@ interface FfmpegToolRun {
 
 async function runFfmpegTool(run: FfmpegToolRun): Promise<{ stdout: string; stderr: string }> {
   const command = resolveFfmpegExecutable(run.tool);
+  if (run.signal?.aborted) throw new Error(`${run.tool} aborted`);
   const readPaths = [run.dataDir];
   if (typeof command === "string" && isAbsolute(command)) readPaths.push(command);
-  return runMediatedCommand({
+  const commandRun = runMediatedCommand({
     spawnWorker: run.spawnWorker,
     workerId: run.workerId,
     command,
@@ -558,12 +574,24 @@ async function runFfmpegTool(run: FfmpegToolRun): Promise<{ stdout: string; stde
     signal: run.signal,
     label: run.tool,
   });
+  if (run.tool !== "ffprobe" || !run.recovery) return commandRun;
+  // No probe disposer exists. When every free slot is pending, the next
+  // real probe on this ID tests admission. A WAV sweep cannot clear it.
+  try {
+    const result = await commandRun;
+    run.recovery.probePending = false;
+    return result;
+  } catch (error) {
+    if (!(error instanceof FfmpegSealMismatchError)) run.recovery.probePending = true;
+    throw error;
+  }
 }
 
 export async function runFfprobeDurationSec(
   inputPath: string,
   opts: {
     workerId: string;
+    recovery?: WorkerSlotRecovery;
     dataDir: string;
     spawnWorker: NonNullable<HostPluginContext["hostApi"]["spawnWorker"]>;
     signal?: AbortSignal;
@@ -572,6 +600,7 @@ export async function runFfprobeDurationSec(
 ): Promise<number> {
   const { stdout } = await runFfmpegTool({
     tool: "ffprobe",
+    recovery: opts.recovery,
     args: [
       "-v",
       "error",
@@ -2372,29 +2401,31 @@ export default async function createPlugin(context: HostPluginContext) {
 
   // No background worker grant. Recover both slots after restart, then only
   // slots with unconfirmed cleanup. Never sweep another upload's live slot.
-  const pendingRecovery = new Set(Array.from({ length: STAGED_UPLOAD_MAX_ACTIVE }, (_, slot) => slot));
-  const recovering = new Map<number, Promise<void>>();
+  let reservationSequence = 0;
+  const workerSlots: WorkerSlotRecovery[] = Array.from(
+    { length: STAGED_UPLOAD_MAX_ACTIVE },
+    () => ({ lastReservation: 0, probePending: false, cleanupPending: true }),
+  );
 
   function nextWorkerSlot(): number {
     const inUse = new Set<number>();
     for (const active of stagedUploads.values()) {
       if (active.workerSlot !== undefined) inUse.add(active.workerSlot);
     }
-    return takeFfmpegWorkerSlot(inUse, pendingRecovery);
+    return takeFfmpegWorkerSlot(inUse, workerSlots);
   }
 
   function recoverWorkerSlots(assigned: number): Promise<void> | undefined {
     const spawn = requireSpawnWorker();
-    for (const slot of pendingRecovery) {
-      if (recovering.has(slot)) continue;
-      const cleanup = disposeFfmpegSegments(spawn, ffmpegWorkerId("ffmpeg", slot))
-        .then(() => { pendingRecovery.delete(slot); })
-        .finally(() => { recovering.delete(slot); });
-      recovering.set(slot, cleanup);
+    for (const [slot, recovery] of workerSlots.entries()) {
+      if (!recovery.cleanupPending || recovery.recovering) continue;
+      recovery.recovering = disposeFfmpegSegments(spawn, ffmpegWorkerId("ffmpeg", slot))
+        .then(() => { recovery.cleanupPending = false; })
+        .finally(() => { recovery.recovering = undefined; });
       // A refusal on another slot leaves it pending. Its owner still sees the rejection.
-      if (slot !== assigned) void cleanup.catch(() => {});
+      if (slot !== assigned) void recovery.recovering.catch(() => {});
     }
-    return recovering.get(assigned);
+    return workerSlots[assigned]?.recovering;
   }
 
   async function runStagedUploadSession(state: StagedUploadState) {
@@ -2403,6 +2434,8 @@ export default async function createPlugin(context: HostPluginContext) {
       // Choose from the slots free now, and reserve before another finish can run.
       const workerSlot = nextWorkerSlot();
       state.workerSlot = workerSlot;
+      const recovery = workerSlots[workerSlot]!;
+      recovery.lastReservation = ++reservationSequence;
 
       recorder.start(state.sessionId, state.context);
       activeSessions.add(state.sessionId);
@@ -2416,7 +2449,7 @@ export default async function createPlugin(context: HostPluginContext) {
 
       throwIfStagedUploadAborted(state);
       if (!hostApi.publishWorkerOutput) throw new Error("[meeting] Please update Ave to publish FFmpeg worker output.");
-      if (pendingRecovery.size) {
+      if (workerSlots.some((slot) => slot.cleanupPending)) {
         try {
           await recoverWorkerSlots(workerSlot);
         } catch (error) {
@@ -2427,6 +2460,7 @@ export default async function createPlugin(context: HostPluginContext) {
       throwIfStagedUploadAborted(state);
       const durationSec = await runFfprobeDurationSec(state.inputPath, {
         workerId: ffmpegWorkerId("ffprobe", workerSlot),
+        recovery,
         dataDir: context.pluginDataDir,
         spawnWorker: requireSpawnWorker(),
         signal: state.abortController?.signal,
@@ -2445,7 +2479,7 @@ export default async function createPlugin(context: HostPluginContext) {
       throwIfStagedUploadAborted(state);
       await runFfmpegSegmenter(state.inputPath, state.segmentDir, {
         workerId: ffmpegWorkerId("ffmpeg", workerSlot),
-        deferCleanup: () => { pendingRecovery.add(workerSlot); },
+        deferCleanup: () => { recovery.cleanupPending = true; },
         dataDir: context.pluginDataDir,
         spawnWorker: requireSpawnWorker(),
         publishWorkerOutput: hostApi.publishWorkerOutput.bind(hostApi),
