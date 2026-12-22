@@ -300,7 +300,10 @@ describe("STT key resolution — resolveApiKey contract", () => {
     try {
       const cancelled = await stage("cancelled", 2);
       const other = await stage("other", 2);
+      await plugin.handlers.batch_processing_audio({ sessionId: "cancelled" });
+      expect((await plugin.handlers.meeting_view_state()).activeSessions).toContain("cancelled");
       await expect(plugin.handlers.meeting_cancel({ sessionId: "cancelled" })).resolves.toEqual({ ok: true });
+      expect((await plugin.handlers.meeting_view_state()).activeSessions).not.toContain("cancelled");
       await expect(append(cancelled.uploadId)).rejects.toThrow("staged upload not found");
       await expect(append(other.uploadId)).resolves.toMatchObject({ complete: true });
       await expect(stage("cancelled", 2)).resolves.toMatchObject({ uploadId: expect.any(String) });
