@@ -1,7 +1,7 @@
 {
   "repository": "ken-jo/ave",
-  "ref": "148f092d47db4a14e93d5c5d47dd3d76d3a0b56f",
-  "commit": "148f092d47db4a14e93d5c5d47dd3d76d3a0b56f",
+  "ref": "f70a656750dc7c5a631eee01d5cf8d7159da6e0d",
+  "commit": "f70a656750dc7c5a631eee01d5cf8d7159da6e0d",
   "files": {
     "public-contract.ts": {
       "from": "src/plugins/public-contract.ts"

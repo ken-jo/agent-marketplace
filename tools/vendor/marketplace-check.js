@@ -23177,6 +23177,28 @@ var revocations_schema_default = {
   }
 };
 
+// src/shared/abortable-deadline.ts
+function errorFrom(value, fallback) {
+  return value instanceof Error ? value : new Error(String(value ?? fallback));
+}
+async function raceWithAbort(operation, signal) {
+  if (!signal)
+    return await operation;
+  let rejectAbort = () => {};
+  const aborted = new Promise((_, reject) => {
+    rejectAbort = reject;
+  });
+  const onAbort = () => rejectAbort(errorFrom(signal.reason, "caller aborted"));
+  signal.addEventListener("abort", onAbort, { once: true });
+  if (signal.aborted)
+    onAbort();
+  try {
+    return await Promise.race([operation, aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
 // src/lib/transient-fs-lock-retry.ts
 function transientFsLockDelayMs(attempt) {
   return Math.min(50 * attempt, 250);
@@ -23213,8 +23235,87 @@ var directoryMutationObserver = new AsyncLocalStorage;
 // src/lib/atomic-file.ts
 var ATOMIC_WRITE_REFUSED = Symbol("Atomic write precondition failed");
 var boundAtomicWrite = new AsyncLocalStorage2;
+
+// src/shared/windows-boot-path-facts.ts
+import { join as join2 } from "node:path";
+
+// src/main/runtime-paths.ts
+import { existsSync } from "node:fs";
+import { dirname, join, parse, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+// src/shared/preload-bundles.json
+var preload_bundles_default = {
+  preload: {
+    entry: "src/preload.ts",
+    file: "preload.cjs",
+    build: "webpack",
+    sandbox: false,
+    runsIn: "main, link and auth windows (their shells need Node built-ins in the preload)"
+  },
+  mcpAppPreload: {
+    entry: "src/mcp-app-preload.ts",
+    file: "mcp-app-preload.cjs",
+    build: "webpack",
+    sandbox: true,
+    runsIn: "MCP app <webview> guests (session frame preload on each ave-mcp-app partition)"
+  },
+  floatingDockPreload: {
+    entry: "src/floating-dock-preload.ts",
+    file: "floating-dock-preload.cjs",
+    build: "webpack",
+    sandbox: true,
+    runsIn: "floating dock window"
+  },
+  audioCaptureWindowPreload: {
+    entry: "src/audio-capture-window-preload.cjs",
+    file: "audio-capture-window-preload.cjs",
+    build: "copy",
+    sandbox: false,
+    runsIn: "audio capture window"
+  }
+};
+
+// src/shared/preload-bundles.ts
+var PRELOAD_BUNDLES = preload_bundles_default;
+
+// src/main/runtime-paths.ts
+function resolveRuntimePathsFromModuleUrl(moduleUrl, exists = existsSync) {
+  const moduleDir = dirname(fileURLToPath(moduleUrl));
+  const fsRoot = parse(moduleDir).root;
+  let candidate = moduleDir;
+  for (;; ) {
+    if (exists(join(candidate, "main", "main.js")) && (exists(join(candidate, PRELOAD_BUNDLES.preload.file)) || exists(join(candidate, "main", "headless-manifest.json")))) {
+      const distSrcDir = candidate;
+      const distRoot = resolve(distSrcDir, "..");
+      return {
+        distSrcDir,
+        mainDir: join(distSrcDir, "main"),
+        distRoot,
+        projectRoot: resolve(distRoot, "..")
+      };
+    }
+    if (candidate === fsRoot)
+      break;
+    candidate = dirname(candidate);
+  }
+  const mainDir = moduleDir;
+  const distRoot = resolve(mainDir, "..", "..");
+  return {
+    distSrcDir: resolve(mainDir, ".."),
+    mainDir,
+    distRoot,
+    projectRoot: distRoot
+  };
+}
+var runtimePaths;
+function getRuntimePaths() {
+  runtimePaths ??= resolveRuntimePathsFromModuleUrl(import.meta.url);
+  return runtimePaths;
+}
+
 // src/shared/windows-boot-path-facts.ts
 import { AsyncLocalStorage as AsyncLocalStorage3 } from "node:async_hooks";
+import { MessageChannel, receiveMessageOnPort, Worker } from "node:worker_threads";
 import { toUSVString } from "node:util";
 
 // src/shared/windows-path-kind-errors.ts
@@ -23419,6 +23520,9 @@ if (TOOL_TIMEOUT_POLICY.workloadBrokerPreEffectHandshakeMs + TOOL_TIMEOUT_POLICY
   throw new Error("The shell ceiling grace must equal all host-owned broker phases plus the outer guard.");
 }
 
+// src/shared/windows-boot-path-facts-job.ts
+import { randomUUID } from "node:crypto";
+
 // src/shared/windows-command-line.ts
 var WINDOWS_COMMAND_LINE_LIMIT = 32767;
 function quoteWindowsArgument(value) {
@@ -23435,8 +23539,291 @@ function windowsCommandLineLength(command, args) {
 
 // src/shared/windows-boot-path-facts-job.ts
 var PIPE_CHUNK_BYTES = 64 * 1024;
+var WAIT_OBJECT_0 = 0;
+var FILE_FLAG_OVERLAPPED = 1073741824;
+var FILE_FLAG_FIRST_PIPE_INSTANCE = 524288;
+var PIPE_REJECT_REMOTE_CLIENTS = 8;
+var JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 8192;
+var JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9;
+var PROC_THREAD_ATTRIBUTE_PARENT_PROCESS = 131072;
+var PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 131074;
+var PROC_THREAD_ATTRIBUTE_JOB_LIST = 131085;
+var EXTENDED_STARTUPINFO_PRESENT = 524288;
+var CREATE_NO_WINDOW = 134217728;
+var CREATE_SUSPENDED = 4;
+var STARTF_USESTDHANDLES = 256;
+var DUPLICATE_SAME_ACCESS = 2;
+var native;
+function bindWindowsPathFactsProcess() {
+  const requireNative = __require;
+  const ffi = requireNative("koffi");
+  const kernel = ffi.load("kernel32.dll");
+  const startupInfoEx = ffi.struct({
+    size: "uint32_t",
+    reserved: "uintptr_t",
+    desktop: "uintptr_t",
+    title: "uintptr_t",
+    dimensions: ffi.array("uint32_t", 7),
+    flags: "uint32_t",
+    show: "uint16_t",
+    extraSize: "uint16_t",
+    extra: "uintptr_t",
+    input: "intptr_t",
+    output: "intptr_t",
+    error: "intptr_t",
+    attributes: "void *"
+  });
+  const jobLimits = ffi.struct({
+    processTime: "int64_t",
+    jobTime: "int64_t",
+    flags: "uint32_t",
+    minSet: "size_t",
+    maxSet: "size_t",
+    active: "uint32_t",
+    affinity: "uintptr_t",
+    priority: "uint32_t",
+    scheduling: "uint32_t",
+    io: ffi.array("uint64_t", 6),
+    memory: ffi.array("size_t", 4)
+  });
+  return {
+    ffi,
+    startupInfoEx,
+    jobLimits,
+    createJob: kernel.func("intptr_t __stdcall CreateJobObjectW(void *, void *)"),
+    setJob: kernel.func("int __stdcall SetInformationJobObject(intptr_t, int, const void *, uint32_t)"),
+    terminate: kernel.func("int __stdcall TerminateJobObject(intptr_t, uint32_t)"),
+    terminateProcess: kernel.func("int __stdcall TerminateProcess(intptr_t, uint32_t)"),
+    close: kernel.func("int __stdcall CloseHandle(intptr_t)"),
+    createPipe: kernel.func("intptr_t __stdcall CreateNamedPipeW(str16, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void *)"),
+    clientPid: kernel.func("int __stdcall GetNamedPipeClientProcessId(intptr_t, void *)"),
+    openFile: kernel.func("intptr_t __stdcall CreateFileW(str16, uint32_t, uint32_t, void *, uint32_t, uint32_t, intptr_t)"),
+    currentProcess: kernel.func("intptr_t __stdcall GetCurrentProcess()"),
+    duplicate: kernel.func("int __stdcall DuplicateHandle(intptr_t, intptr_t, intptr_t, _Out_ intptr_t *, uint32_t, int, uint32_t)"),
+    createEvent: kernel.func("intptr_t __stdcall CreateEventW(void *, int, int, void *)"),
+    signal: kernel.func("int __stdcall SetEvent(intptr_t)"),
+    cancel: kernel.func("int __stdcall CancelIoEx(intptr_t, void *)"),
+    result: kernel.func("int __stdcall GetOverlappedResult(intptr_t, void *, void *, int)"),
+    init: kernel.func("int __stdcall InitializeProcThreadAttributeList(void *, uint32_t, uint32_t, void *)"),
+    attribute: kernel.func("int __stdcall UpdateProcThreadAttribute(void *, uint32_t, uintptr_t, void *, size_t, void *, void *)"),
+    free: kernel.func("void __stdcall DeleteProcThreadAttributeList(void *)"),
+    create: kernel.func("int __stdcall CreateProcessW(str16, void *, void *, void *, int, uint32_t, void *, void *, void *, void *)"),
+    peek: kernel.func("int __stdcall PeekNamedPipe(intptr_t, void *, uint32_t, void *, void *, void *)"),
+    read: kernel.func("int __stdcall ReadFile(intptr_t, void *, uint32_t, void *, void *)"),
+    write: kernel.func("int __stdcall WriteFile(intptr_t, const void *, uint32_t, void *, void *)"),
+    wait: kernel.func("uint32_t __stdcall WaitForSingleObject(intptr_t, uint32_t)"),
+    waitAny: kernel.func("uint32_t __stdcall WaitForMultipleObjects(uint32_t, const void *, int, uint32_t)"),
+    exitCode: kernel.func("int __stdcall GetExitCodeProcess(intptr_t, void *)"),
+    lastError: kernel.func("uint32_t __stdcall GetLastError()")
+  };
+}
+function getNative() {
+  native ??= bindWindowsPathFactsProcess();
+  return native;
+}
+function handleBuffer(handles) {
+  const buffer = Buffer.alloc(handles.length * 8);
+  for (const [index, handle] of handles.entries())
+    buffer.writeBigInt64LE(BigInt(handle), index * 8);
+  return buffer;
+}
+function timeoutUntil(deadline) {
+  return Math.max(0, Math.floor(deadline - performance.now()));
+}
+function invalidFile(handle) {
+  return handle === -1 || handle === -1n;
+}
+function windowsBootPathFactsProcess(handles, retirement) {
+  const api = getNative();
+  const { job, parents, processes } = retirement;
+  const fail = (step) => windowsPathKindHelperUnavailable(`Windows path facts helper startup failed (${step}, Windows error ${api.lastError()})`);
+  const exited = (until) => processes.every((process2) => api.wait(process2, timeoutUntil(until)) === WAIT_OBJECT_0);
+  const closeHandle = (handle, label) => {
+    if (!api.close(handle)) {
+      throw windowsPathKindHelperUnavailable(`Windows path facts helper ${label} could not be closed (Windows error ${api.lastError()})`);
+    }
+  };
+  let inputCloseAttempted = false;
+  return {
+    handles,
+    closeJob() {
+      closeHandle(job, "job");
+    },
+    closeInput() {
+      if (inputCloseAttempted)
+        return;
+      inputCloseAttempted = true;
+      closeHandle(handles.input, "handle");
+    },
+    closeAfterExit() {
+      const errors = [];
+      for (const handle of [...parents, ...processes]) {
+        if (inputCloseAttempted && handle === handles.input)
+          continue;
+        try {
+          closeHandle(handle, "handle");
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+      if (errors.length)
+        throw new AggregateError(errors, "Windows path facts helper handles could not be closed");
+    },
+    signalStop() {
+      if (!api.signal(handles.stopEvent))
+        throw fail("stop event");
+    },
+    terminate() {
+      let failure;
+      try {
+        if (!api.terminate(job, 1)) {
+          const status = api.lastError();
+          if (!exited(0)) {
+            failure = windowsPathKindHelperUnavailable(`Windows path facts helper could not be stopped (Windows error ${status})`);
+          }
+        }
+      } finally {
+        if (!api.close(job))
+          failure ??= windowsPathKindHelperUnavailable(`Windows path facts helper job could not be closed (Windows error ${api.lastError()})`);
+      }
+      if (failure)
+        throw failure;
+    },
+    exited,
+    close() {
+      for (const handle of [...parents, ...processes])
+        api.close(handle);
+    }
+  };
+}
+function startWindowsBootPathFactsProcess(executable, deadline, onCleanupFailure, confirmExit = true, mode = "facts") {
+  let api;
+  try {
+    api = getNative();
+  } catch {
+    return;
+  }
+  const fail = (step) => windowsPathKindHelperUnavailable(`Windows path facts helper startup failed (${step}, Windows error ${api.lastError()})`);
+  const job = api.createJob(null, null);
+  if (!job)
+    return;
+  const parents = [];
+  const children = [];
+  const processes = [];
+  let started = false;
+  const exited = (until) => processes.every((process2) => api.wait(process2, timeoutUntil(until)) === WAIT_OBJECT_0);
+  const pipe = (hostWrites) => {
+    const name = `\\\\.\\pipe\\ave-boot-${randomUUID()}`;
+    const mode = hostWrites ? 2 : 1;
+    const parent = api.createPipe(name, mode | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_REJECT_REMOTE_CLIENTS, 1, PIPE_CHUNK_BYTES, PIPE_CHUNK_BYTES, 0, null);
+    if (invalidFile(parent))
+      throw fail("pipe creation");
+    parents.push(parent);
+    const child = api.openFile(name, hostWrites ? 2147483648 : 1073741824, 0, null, 3, 1048576, 0);
+    if (invalidFile(child))
+      throw fail("pipe connection");
+    children.push(child);
+    const pid = Buffer.alloc(4);
+    if (!api.clientPid(parent, pid) || pid.readUInt32LE() !== process.pid)
+      throw fail("pipe peer verification");
+    return parent;
+  };
+  const event = () => {
+    const handle = api.createEvent(null, 1, 0, null);
+    if (!handle)
+      throw fail("event creation");
+    parents.push(handle);
+    return handle;
+  };
+  const command = () => Buffer.from(`${windowsCommandLine(executable, [mode === "drive" ? "--drive-session" : "--boot-path-facts"])}\x00`, "utf16le");
+  const launch = (parent, streams) => {
+    const entries = [[PROC_THREAD_ATTRIBUTE_JOB_LIST, [job]]];
+    if (parent !== undefined && streams) {
+      entries.push([PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, [parent]], [PROC_THREAD_ATTRIBUTE_HANDLE_LIST, streams]);
+    }
+    const bytes = Buffer.alloc(8);
+    api.init(null, entries.length, 0, bytes);
+    const length = Number(bytes.readBigUInt64LE());
+    if (length === 0)
+      throw fail("attribute sizing");
+    const storage = Buffer.alloc(length);
+    const values = entries.map(([attribute, handles]) => ({ attribute, buffer: handleBuffer(handles) }));
+    const info = Buffer.alloc(24);
+    if (!api.init(storage, entries.length, 0, bytes))
+      throw fail("attribute initialization");
+    try {
+      for (const { attribute, buffer } of values) {
+        if (!api.attribute(storage, 0, attribute, buffer, buffer.length, null, null))
+          throw fail("process attributes");
+      }
+      const startup = Buffer.alloc(api.ffi.sizeof(api.startupInfoEx));
+      api.ffi.encode(startup, api.startupInfoEx, {
+        size: startup.length,
+        flags: streams ? STARTF_USESTDHANDLES : 0,
+        input: streams?.[0] ?? 0,
+        output: streams?.[1] ?? 0,
+        error: streams?.[2] ?? 0,
+        attributes: storage
+      });
+      const flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | (streams ? 0 : CREATE_SUSPENDED);
+      if (!api.create(executable, command(), null, null, streams ? 1 : 0, flags, null, null, startup, info)) {
+        throw fail("creation in job");
+      }
+    } finally {
+      api.free(storage);
+      for (const { buffer } of values)
+        buffer.fill(0);
+    }
+    api.close(info.readBigInt64LE(8));
+    return info.readBigInt64LE();
+  };
+  try {
+    const limits = Buffer.alloc(api.ffi.sizeof(api.jobLimits));
+    limits.writeUInt32LE(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, api.ffi.offsetof(api.jobLimits, "flags"));
+    if (!api.setJob(job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, limits, limits.length))
+      throw fail("job configuration");
+    const input = pipe(true);
+    const output = pipe(false);
+    const stopEvent = event();
+    const ioEvent = event();
+    const error = api.openFile("NUL", 1073741824, 3, null, 3, 0, 0);
+    if (invalidFile(error))
+      throw fail("diagnostic handle");
+    children.push(error);
+    const staging = launch();
+    processes.push(staging);
+    const self = api.currentProcess();
+    const inherited = children.map((handle) => {
+      const duplicate = [0];
+      if (!api.duplicate(self, handle, staging, duplicate, 0, 1, DUPLICATE_SAME_ACCESS))
+        throw fail("pipe staging");
+      return duplicate[0];
+    });
+    const process2 = launch(staging, inherited);
+    processes.push(process2);
+    if (!api.terminateProcess(staging, 1) && api.wait(staging, 0) !== WAIT_OBJECT_0)
+      throw fail("pipe staging teardown");
+    started = true;
+    return windowsBootPathFactsProcess({ input, output, process: process2, stopEvent, ioEvent }, { job, parents, processes });
+  } catch {
+    const closed = api.close(job);
+    if (!closed || confirmExit && !exited(deadline)) {
+      const failure = windowsPathKindHelperUnavailable("Windows path facts helper startup teardown could not be confirmed");
+      onCleanupFailure(failure);
+      throw failure;
+    }
+    return;
+  } finally {
+    for (const handle of children)
+      api.close(handle);
+    if (!started)
+      for (const handle of [...parents, ...processes])
+        api.close(handle);
+  }
+}
 
 // src/shared/windows-boot-path-facts.ts
+var WindowsBootPathFactsState = { waiting: 0, replied: 1, starting: 2, closed: -1, startupFailed: -2 };
 var INVALID_WINDOWS_PATH_FACTS_RESPONSE = "Invalid Windows path facts response";
 function requestFailure(result) {
   switch (result.kind) {
@@ -23453,14 +23840,525 @@ function requestFailure(result) {
       return new Error(INVALID_WINDOWS_PATH_FACTS_RESPONSE);
   }
 }
+
+class WindowsBootPathFactsSession {
+  entry;
+  assertCurrent;
+  runtime;
+  drive;
+  desktop;
+  connection;
+  cleanupFailed = false;
+  desktopDrain;
+  desktopNeedsEof = false;
+  desktopDrainWait;
+  driveTeardown;
+  retiringWorkers = new Map;
+  shutdownSignal;
+  nextId = 0;
+  active = true;
+  executable;
+  identity;
+  refused = false;
+  workerFailed = false;
+  desktopFaulted = false;
+  constructor(entry, assertCurrent, runtime = false, drive = false, desktop = false) {
+    this.entry = entry;
+    this.assertCurrent = assertCurrent;
+    this.runtime = runtime;
+    this.drive = drive;
+    this.desktop = desktop;
+  }
+  get ownsHelper() {
+    return this.runtime || this.assertCurrent !== undefined;
+  }
+  get canReplace() {
+    return (this.refused || this.workerFailed) && !this.cleanupFailed && this.connection === undefined && this.retiringWorkers.size === 0;
+  }
+  recordCleanupFailure(error) {
+    this.cleanupFailed = true;
+    console.warn("Windows boot path facts cleanup failed", error);
+  }
+  start(executable, deadline, onSpawnTiming) {
+    const state = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+    if (this.drive)
+      state[0] = WindowsBootPathFactsState.starting;
+    const { port1, port2 } = new MessageChannel;
+    let child;
+    const spawnStarted = onSpawnTiming ? performance.now() : undefined;
+    try {
+      const onCleanupFailure = (error) => this.recordCleanupFailure(error);
+      child = this.drive ? startWindowsBootPathFactsProcess(executable, deadline, onCleanupFailure, true, "drive") : startWindowsBootPathFactsProcess(executable, deadline, onCleanupFailure, !this.runtime);
+    } catch (error) {
+      port1.close();
+      port2.close();
+      if (isWindowsPathKindHelperUnavailable(error))
+        throw error;
+      throw requestFailure({ kind: "startup" });
+    } finally {
+      if (spawnStarted !== undefined)
+        onSpawnTiming?.("spawn-path-kind-session", performance.now() - spawnStarted);
+    }
+    if (!child) {
+      port1.close();
+      port2.close();
+      return;
+    }
+    if (this.drive)
+      windowsDriveSessionStats.starts++;
+    const connection = { port: port1, child, state, childExited: false, workerExited: false };
+    if (this.drive)
+      this.driveTeardown = new Promise((resolve) => {
+        connection.onRelease = resolve;
+      });
+    let worker;
+    try {
+      const workerData = { port: port2, handles: child.handles, state, runtime: this.runtime, ...this.drive ? { drive: true } : {} };
+      worker = new Worker(this.entry, { workerData, transferList: [port2] });
+    } catch {
+      port2.close();
+      connection.workerExited = true;
+      this.connection = connection;
+      if (this.stop(deadline, !this.runtime && !this.drive))
+        return;
+      throw requestFailure({ kind: "startup" });
+    }
+    const stopped = () => {
+      if (this.connection !== connection)
+        return;
+      if (desktopLease?.session === this) {
+        retireWindowsDesktopPathFacts();
+        return;
+      }
+      if (this.ownsHelper || this.drive)
+        this.workerFailed = true;
+      this.stop(0, !this.drive);
+    };
+    this.retiringWorkers.set(worker, new Promise((resolve) => {
+      worker.once("exit", (code) => {
+        connection.workerExited = true;
+        if ((this.ownsHelper || this.drive) && code !== 0)
+          this.workerFailed = true;
+        if (this.connection === connection)
+          stopped();
+        else if (connection.childExited) {
+          this.release(connection);
+        }
+        this.retiringWorkers.delete(worker);
+        resolve();
+      });
+    }));
+    worker.on("error", () => {
+      if ((this.ownsHelper || this.drive) && !connection.workerExited)
+        this.workerFailed = true;
+      stopped();
+    });
+    worker.unref();
+    port1.unref();
+    this.connection = connection;
+    return connection;
+  }
+  exchange(connection, request, failTransport, checkDeadlineOnReceipt = false) {
+    const { id, deadline } = request;
+    const { port, state } = connection;
+    const { waiting, replied, closed } = WindowsBootPathFactsState;
+    if (Atomics.compareExchange(state, 0, replied, waiting) === closed)
+      failTransport(requestFailure({ kind: "framing" }));
+    if (performance.now() >= deadline)
+      return failTransport(requestFailure({ kind: "timeout" }));
+    try {
+      port.postMessage(request);
+    } catch (error) {
+      return failTransport(error);
+    }
+    const remaining = deadline - performance.now();
+    if (remaining <= 0)
+      return failTransport(requestFailure({ kind: "timeout" }));
+    const wait = Atomics.wait(state, 0, waiting, remaining);
+    if (!checkDeadlineOnReceipt && (wait === "timed-out" || performance.now() >= deadline)) {
+      return failTransport(requestFailure({ kind: "timeout" }));
+    }
+    this.assertCurrent?.();
+    const reply = receiveMessageOnPort(port)?.message;
+    if (checkDeadlineOnReceipt && (performance.now() >= deadline || !reply && wait === "timed-out")) {
+      return failTransport(requestFailure({ kind: "timeout" }));
+    }
+    if (reply?.id !== id)
+      return failTransport(requestFailure({ kind: "framing" }));
+    return reply;
+  }
+  readDrive(executable, drive, waitMs) {
+    if (this.workerFailed || this.cleanupFailed)
+      return { kind: "startup" };
+    const connection = this.connection;
+    if (!connection) {
+      return { kind: this.start(executable, performance.now() + waitMs) ? "not-ready" : "startup" };
+    }
+    const state = Atomics.load(connection.state, 0);
+    if (state === WindowsBootPathFactsState.starting)
+      return { kind: "not-ready" };
+    if (state === WindowsBootPathFactsState.startupFailed)
+      return { kind: "startup" };
+    const deadline = performance.now() + waitMs;
+    const id = ++this.nextId;
+    const frame = Buffer.alloc(6);
+    frame.writeUInt32LE(id);
+    frame.write(drive, 4, "ascii");
+    windowsDriveSessionStats.requests++;
+    const reply = this.exchange(connection, { id, frame, maxBytes: 64 * 1024, deadline }, (error) => {
+      throw error;
+    });
+    if ((reply.kind === "facts" || reply.kind === "native-refusal") && Atomics.load(connection.state, 0) !== WindowsBootPathFactsState.replied)
+      return { kind: "framing" };
+    return reply;
+  }
+  get exhaustedDriveIds() {
+    return this.nextId === 4294967295;
+  }
+  read(executable, args, maxBytes, decode, oneShot, decodeInvalidFrameAsOneShot, identify, onSpawnTiming) {
+    this.assertCurrent?.();
+    const budget = TOOL_TIMEOUT_POLICY.windowsAclRequestMs;
+    const deadline = performance.now() + budget;
+    const sessionDeadline = this.runtime && isHomeRootRead(args) ? deadline - budget / 2 : deadline;
+    if (this.cleanupFailed || this.refused || this.workerFailed) {
+      if (this.runtime)
+        return oneShot(deadline);
+      throw windowsPathKindHelperUnavailable(this.cleanupFailed ? "Windows path facts helper teardown could not be confirmed" : "Windows path facts helper session was refused");
+    }
+    const recover = () => {
+      this.assertCurrent?.();
+      const result = oneShot(deadline);
+      this.assertCurrent?.();
+      return result;
+    };
+    const argv = Buffer.from(args.join("\x00"), "utf16le");
+    const frame = Buffer.allocUnsafe(8 + argv.length);
+    const id = ++this.nextId;
+    frame.writeUInt32LE(argv.length);
+    frame.writeUInt32LE(id, 4);
+    argv.copy(frame, 8);
+    let transportFault;
+    const failTransport = (error) => {
+      transportFault = error;
+      throw error;
+    };
+    let completeRuntimeReply = false;
+    try {
+      if (this.ownsHelper) {
+        const identity = identify?.();
+        if (identity === undefined || this.identity !== undefined && (identity !== this.identity || executable !== this.executable)) {
+          const error = windowsPathKindHelperUnavailable("Windows path facts helper identity changed");
+          if (this.runtime && identity !== undefined)
+            return failTransport(error);
+          throw error;
+        }
+        this.identity = identity;
+        this.executable = executable;
+        if (!this.connection && windowsHelper?.available)
+          return recover();
+      }
+      let connection;
+      try {
+        if (!this.connection && this.desktop && !this.ownsHelper) {
+          this.executable = executable;
+          this.identity = desktopImageIdentity(identify);
+        }
+        connection = this.connection ?? this.start(executable, sessionDeadline, onSpawnTiming);
+      } catch (error) {
+        transportFault = error;
+        throw error;
+      }
+      if (!connection) {
+        if (this.runtime)
+          return failTransport(requestFailure({ kind: "startup" }));
+        return recover();
+      }
+      const reply = this.exchange(connection, { id, frame, maxBytes, deadline: sessionDeadline }, failTransport);
+      const { state } = connection;
+      const { replied } = WindowsBootPathFactsState;
+      if (!this.runtime && reply.kind === "startup" && this.stop(deadline))
+        return recover();
+      if (reply.kind === "invalid-reply") {
+        if (!this.runtime && decodeInvalidFrameAsOneShot)
+          decode(reply.bytes);
+        return failTransport(requestFailure({ kind: "framing" }));
+      }
+      if (reply.kind !== "facts" && (!this.runtime || reply.kind !== "native-refusal")) {
+        const error = requestFailure(reply);
+        if (this.runtime)
+          return failTransport(error);
+        throw error;
+      }
+      if (Atomics.load(state, 0) !== replied || !this.runtime && this.ownsHelper && connection.child.exited(0)) {
+        return failTransport(requestFailure({ kind: "framing" }));
+      }
+      completeRuntimeReply = this.runtime;
+      if (reply.kind === "native-refusal")
+        throw requestFailure(reply);
+      const result = decode(reply.bytes);
+      this.assertCurrent?.();
+      return result;
+    } catch (error) {
+      if (completeRuntimeReply)
+        throw error;
+      if (this.ownsHelper)
+        this.refused = true;
+      const replay = this.runtime && error === transportFault;
+      this.stop(this.assertCurrent ? performance.now() + TOOL_TIMEOUT_POLICY.windowsAclRequestMs : deadline, !replay);
+      if (replay)
+        return recover();
+      throw error;
+    }
+  }
+  retireRuntime() {
+    this.refused = true;
+    this.stop(0, false);
+  }
+  transferToDesktop() {
+    const connection = this.connection;
+    if (!connection || this.desktopFaulted || this.nextId === 0 || this.identity === undefined || this.cleanupFailed || Atomics.load(connection.state, 0) !== WindowsBootPathFactsState.replied)
+      return false;
+    try {
+      if (connection.child.exited(0))
+        return false;
+    } catch {
+      return false;
+    }
+    this.active = false;
+    return true;
+  }
+  async retireDesktop() {
+    const connection = this.connection;
+    if (!connection)
+      return;
+    this.connection = undefined;
+    this.desktopDrain = connection;
+    Atomics.store(connection.state, 0, WindowsBootPathFactsState.closed);
+    Atomics.notify(connection.state, 0);
+    const errors = [];
+    try {
+      connection.child.closeJob();
+    } catch (error) {
+      errors.push(error);
+      this.desktopNeedsEof = true;
+    }
+    try {
+      connection.child.signalStop();
+    } catch (error) {
+      errors.push(error);
+    }
+    if (!connection.workerExited) {
+      try {
+        connection.port.postMessage("retire");
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    await this.drainDesktopHandles(errors);
+    if (errors.length)
+      throw new AggregateError(errors, "Windows desktop path facts teardown failed");
+  }
+  async drainDesktopHandles(errors) {
+    const connection = this.desktopDrain;
+    if (!connection)
+      return;
+    const deadline = performance.now() + TOOL_TIMEOUT_POLICY.shutdownCleanupMs;
+    const poll = async (confirmed, message) => {
+      try {
+        while (!confirmed()) {
+          const remaining = deadline - performance.now();
+          if (remaining <= 0)
+            throw new Error(message);
+          await new Promise((resolve) => setTimeout(resolve, Math.min(TOOL_TIMEOUT_POLICY.processGroupExitPollMs, remaining)));
+        }
+        return true;
+      } catch (error) {
+        errors.push(error);
+        return false;
+      }
+    };
+    const drainWorker = async () => {
+      const drained = await poll(() => connection.workerExited, "Windows path facts worker drain was not confirmed");
+      if (drained && this.desktopNeedsEof) {
+        this.desktopNeedsEof = false;
+        try {
+          connection.child.closeInput();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+      return drained;
+    };
+    const [childExited, workerExited] = await Promise.all([
+      poll(() => connection.child.exited(0), "Windows path facts helper exit was not confirmed"),
+      drainWorker()
+    ]);
+    if (!childExited || !workerExited)
+      return;
+    this.desktopDrain = undefined;
+    try {
+      connection.port.close();
+    } catch (error) {
+      errors.push(error);
+    }
+    try {
+      connection.child.closeAfterExit();
+    } catch (error) {
+      if (error instanceof AggregateError)
+        errors.push(...error.errors);
+      else
+        errors.push(error);
+    }
+  }
+  drainDesktop(retired) {
+    this.desktopDrainWait ??= (async () => {
+      const errors = [];
+      try {
+        await retired;
+      } catch (error) {
+        if (error instanceof AggregateError)
+          errors.push(...error.errors);
+        else
+          errors.push(error);
+        await this.drainDesktopHandles(errors);
+      }
+      if (errors.length)
+        throw new AggregateError(errors, "Windows desktop path facts teardown failed");
+    })();
+    return this.desktopDrainWait;
+  }
+  readDesktop(executable, args, maxBytes, expiry, identify) {
+    const connection = this.connection;
+    if (!connection || this.executable !== executable || this.identity !== desktopImageIdentity(identify) || this.connection !== connection || this.nextId >= 4294967295 || Atomics.load(connection.state, 0) !== WindowsBootPathFactsState.replied)
+      return;
+    const argv = Buffer.from(args.join("\x00"), "utf16le");
+    const frame = Buffer.allocUnsafe(8 + argv.length);
+    const id = ++this.nextId;
+    frame.writeUInt32LE(argv.length);
+    frame.writeUInt32LE(id, 4);
+    argv.copy(frame, 8);
+    try {
+      const deadline = Math.min(expiry, performance.now() + WINDOWS_DESKTOP_EXCHANGE_MS);
+      const reply = this.exchange(connection, { id, frame, maxBytes, deadline }, (error) => {
+        throw error;
+      }, true);
+      if (this.connection !== connection)
+        return;
+      return reply.kind === "facts" || reply.kind === "native-refusal" ? reply : undefined;
+    } catch {
+      return;
+    }
+  }
+  stop(deadline, confirmSynchronously = true) {
+    const connection = this.connection;
+    if (!connection)
+      return false;
+    this.connection = undefined;
+    if (this.desktop)
+      this.desktopFaulted = true;
+    try {
+      return this.stopConnection(connection, deadline, confirmSynchronously);
+    } catch (error) {
+      this.recordCleanupFailure(error);
+      return false;
+    }
+  }
+  stopConnection(connection, deadline, confirmSynchronously) {
+    Atomics.store(connection.state, 0, WindowsBootPathFactsState.closed);
+    Atomics.notify(connection.state, 0);
+    try {
+      connection.child.signalStop();
+    } catch (error) {
+      this.recordCleanupFailure(error);
+    }
+    try {
+      connection.child.terminate();
+    } catch (error) {
+      this.recordCleanupFailure(error);
+    }
+    const confirmExit = (until) => {
+      if (!connection.child.exited(until)) {
+        if (!this.shutdownSignal?.aborted) {
+          const timer = setTimeout(() => {
+            if (this.shutdownSignal?.aborted)
+              return;
+            try {
+              confirmExit(0);
+            } catch (error) {
+              this.recordCleanupFailure(error);
+            }
+          }, 10);
+          timer.unref();
+        }
+        return false;
+      }
+      connection.childExited = true;
+      if (connection.workerExited)
+        this.release(connection);
+      else
+        connection.port.postMessage("retire");
+      return true;
+    };
+    const confirmed = confirmExit(confirmSynchronously && !this.cleanupFailed && performance.now() < deadline ? deadline : 0);
+    if (!confirmed && confirmSynchronously && (this.active || this.ownsHelper) && !this.cleanupFailed) {
+      this.recordCleanupFailure(new Error("Windows path facts helper exit was not confirmed"));
+    }
+    return confirmed && !this.cleanupFailed;
+  }
+  release(connection) {
+    connection.port.close();
+    connection.child.close();
+    connection.onRelease?.();
+  }
+  async close(signal) {
+    this.shutdownSignal ??= signal;
+    if (this.active) {
+      this.active = false;
+      const waitForChild = this.ownsHelper && signal === undefined;
+      this.stop(waitForChild ? performance.now() + TOOL_TIMEOUT_POLICY.windowsAclRequestMs : 0, signal === undefined && !this.drive);
+    }
+    if ((this.ownsHelper || this.drive) && !this.cleanupFailed && this.retiringWorkers.size > 0) {
+      signal?.throwIfAborted();
+      const workers = [...this.retiringWorkers];
+      try {
+        const exits = Promise.all(workers.map(([worker, exited]) => {
+          worker.ref();
+          return exited;
+        }));
+        await raceWithAbort(exits, signal);
+      } finally {
+        for (const [worker] of workers)
+          worker.unref();
+      }
+    }
+    if ((this.ownsHelper || this.drive) && this.cleanupFailed) {
+      throw windowsPathKindHelperUnavailable("Windows path facts helper teardown could not be confirmed");
+    }
+    if (this.driveTeardown)
+      await raceWithAbort(this.driveTeardown, signal);
+    if (!this.drive && this.workerFailed)
+      throw windowsPathKindHelperUnavailable("Windows path facts helper session was refused");
+  }
+}
+function getWindowsPathFactsWorkerEntry() {
+  return typeof __AVE_WINDOWS_PATH_KIND_SHA256__ === "string" ? join2(getRuntimePaths().mainDir, "windows-boot-path-facts-worker.js") : undefined;
+}
 var bootPathFacts = new AsyncLocalStorage3;
 var scopedPins;
 var runtimePathFacts;
 var runtimePathFactsScoped = false;
 var runtimePathFactsClosed = false;
+var WINDOWS_DESKTOP_EXCHANGE_MS = 100;
 var desktopLease;
 var desktopRetirement;
 var desktopRead;
+function desktopImageIdentity(identify) {
+  try {
+    return identify?.();
+  } catch {
+    return;
+  }
+}
 function retireWindowsDesktopPathFacts() {
   const lease = desktopLease;
   if (!lease)
@@ -23501,6 +24399,15 @@ function readWindowsDesktopPathFacts(executable, args, maxBytes, decode, identif
   observation.lease = lease;
   return result;
 }
+function ensureRuntimeSession(entry) {
+  if (!runtimePathFactsClosed && (runtimePathFacts === undefined || runtimePathFacts.canReplace)) {
+    runtimePathFacts = new WindowsBootPathFactsSession(entry, undefined, true);
+  }
+  return runtimePathFacts;
+}
+function isHomeRootRead(args) {
+  return desktopRead !== undefined && args.length === 3 && args[0] === "--dacl" && args[1] === "--access";
+}
 function readWindowsBootPathFacts(executable, args, maxBytes, decode, oneShot, identify, onSpawnTiming) {
   const [verb, ...operands] = args;
   const boot = bootPathFacts.getStore();
@@ -23517,10 +24424,17 @@ function readWindowsBootPathFacts(executable, args, maxBytes, decode, oneShot, i
   if (runtime && !session?.active) {
     throw windowsPathKindHelperUnavailable("Windows path facts helper session is closed");
   }
-  if (!session?.active)
+  if (!session?.active) {
+    if (isHomeRootRead(args) && !windowsDesktopPathFactsHome() && !runtimePathFactsClosed && process.platform === "win32") {
+      const entry = getWindowsPathFactsWorkerEntry();
+      if (entry !== undefined)
+        return ensureRuntimeSession(entry)?.read(executable, args, maxBytes, decode, oneShot, true, identify, onSpawnTiming);
+    }
     return;
+  }
   return session.read(executable, args, maxBytes, decode, oneShot, runtime || scope !== undefined && !boot?.active, identify, onSpawnTiming);
 }
+var windowsDriveSessionStats = { requests: 0, discardedFaults: 0, starts: 0 };
 
 // src/shared/ave-home.ts
 import { execFile, spawnSync as spawnSync3 } from "node:child_process";
@@ -28343,7 +29257,7 @@ var ZodRealError = /* @__PURE__ */ $constructor("ZodError", initializer2, undefi
 });
 
 // node_modules/zod/v4/classic/parse.js
-var parse2 = /* @__PURE__ */ _parse(ZodRealError);
+var parse3 = /* @__PURE__ */ _parse(ZodRealError);
 var parseAsync = /* @__PURE__ */ _parseAsync(ZodRealError);
 var safeParse = /* @__PURE__ */ _safeParse(ZodRealError);
 var safeParseAsync = /* @__PURE__ */ _safeParseAsync(ZodRealError);
@@ -28479,7 +29393,7 @@ var ZodType = /* @__PURE__ */ $constructor("ZodType", (inst, def) => {
     own(this, "~standard", value);
   },
   parse: function _parse(data, params) {
-    return parse2(this, data, params, { callee: _parse });
+    return parse3(this, data, params, { callee: _parse });
   },
   parseAsync: async function _parseAsync(data, params) {
     return await parseAsync(this, data, params, { callee: _parseAsync });
@@ -29260,7 +30174,7 @@ import { win32 as win323 } from "node:path";
 
 // src/main/windows-path-kind-launcher.ts
 import { accessSync, readFileSync, statSync } from "node:fs";
-import { dirname, join, win32 as win322 } from "node:path";
+import { dirname as dirname2, join as join3, win32 as win322 } from "node:path";
 
 // scripts/lib/windows-locked-executable.mjs
 var FILE_LIST_DIRECTORY = 1;
@@ -29500,7 +30414,7 @@ function getHostResources() {
 var REPAIR = "Reinstall Ave; in a development checkout, build it with bun run build:windows-path-kind.";
 var WINDOWS_SERVICING_KEY = String.raw`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`;
 function windowsPathKindHelperIn(resourcePath) {
-  return join(resourcePath, "windows-path-kind", process.arch, "ave-path-kind.exe");
+  return join3(resourcePath, "windows-path-kind", process.arch, "ave-path-kind.exe");
 }
 function resolveWindowsPathKindHelper(resourcePath = getHostResources().resourcePath) {
   const binary = windowsPathKindHelperIn(resourcePath);
@@ -29783,7 +30697,7 @@ function runWindowsHomeBoot(path, request, expected) {
 
 // src/shared/ave-home.ts
 import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync as readFileSync2, readlinkSync, unlinkSync } from "node:fs";
-import { dirname as dirname2, join as join2, resolve, sep } from "node:path";
+import { dirname as dirname3, join as join4, resolve as resolve2, sep } from "node:path";
 
 // src/shared/windows-path-facts.ts
 import { execFileSync, spawn } from "node:child_process";
@@ -30169,7 +31083,7 @@ function readWindowsDirectoryDacls(paths, protect = false, claimableRuntimeRoot,
   if (protect && paths[0] && !bootRepair) {
     let root;
     try {
-      [root] = readWindowsDacls([resolve(paths[0])]);
+      [root] = readWindowsDacls([resolve2(paths[0])]);
       if (!root)
         throw new Error("Directory DACL is missing");
     } catch {
@@ -30185,7 +31099,7 @@ function readWindowsDirectoryDacls(paths, protect = false, claimableRuntimeRoot,
   }
   if (protect && bootRepair) {
     const [home] = paths;
-    if (!home || claimableRuntimeRoot !== undefined || paths.length !== AVE_HOME_PROTECTED_DIRECTORIES.length + 1 || AVE_HOME_PROTECTED_DIRECTORIES.some((name, index) => paths[index + 1] !== join2(home, name))) {
+    if (!home || claimableRuntimeRoot !== undefined || paths.length !== AVE_HOME_PROTECTED_DIRECTORIES.length + 1 || AVE_HOME_PROTECTED_DIRECTORIES.some((name, index) => paths[index + 1] !== join4(home, name))) {
       throw windowsPathKindHelperUnavailable("Invalid Windows home protection paths");
     }
   }
@@ -30198,9 +31112,9 @@ function readWindowsDirectoryDacls(paths, protect = false, claimableRuntimeRoot,
       try {
         const [first, ...remaining] = pending;
         const rows = bootRepair && first?.index === 0 ? [
-          ...timeHomeProtection(timing, "read-root", () => readWindowsDacls([resolve(first.path)], { access: true, onSpawnTiming: timing })),
-          ...timeHomeProtection(timing, "read-boundaries", () => readWindowsDacls(remaining.map(({ path }) => resolve(path)), { onSpawnTiming: timing }))
-        ] : readWindowsDacls(pending.map(({ path }) => resolve(path)));
+          ...timeHomeProtection(timing, "read-root", () => readWindowsDacls([resolve2(first.path)], { access: true, onSpawnTiming: timing })),
+          ...timeHomeProtection(timing, "read-boundaries", () => readWindowsDacls(remaining.map(({ path }) => resolve2(path)), { onSpawnTiming: timing }))
+        ] : readWindowsDacls(pending.map(({ path }) => resolve2(path)));
         pending.forEach(({ index }, position) => {
           const row = rows[position];
           if (!row)
@@ -30219,7 +31133,7 @@ function readWindowsDirectoryDacls(paths, protect = false, claimableRuntimeRoot,
     try {
       if (protectedReadError !== undefined)
         throw protectedReadError;
-      const row = protect ? protectedRows.get(index) : readWindowsDacls([resolve(path)])[0];
+      const row = protect ? protectedRows.get(index) : readWindowsDacls([resolve2(path)])[0];
       if (!row)
         throw new Error("Directory DACL read-back is missing");
       if (!row.exists || !row.directory)
@@ -30239,7 +31153,7 @@ function readFailureCategory(error) {
   return isWindowsPathKindHelperUnavailable(error) ? "helper-unavailable" : "read-back-failed";
 }
 function workspaceFacts(home, timing) {
-  const row = readWindowsDacls([join2(resolve(home), "workspace")], { onSpawnTiming: timing })[0];
+  const row = readWindowsDacls([join4(resolve2(home), "workspace")], { onSpawnTiming: timing })[0];
   if (!row.exists)
     return {};
   if (!admitWindowsReparse(row, "evidence"))
@@ -30416,7 +31330,7 @@ var DEFAULT_CREATE_RUNTIME = {
     }
   },
   create: (home) => {
-    mkdirSync(dirname2(home), { recursive: true });
+    mkdirSync(dirname3(home), { recursive: true });
     if (createWindowsPrivateDirectory(home) !== "verified")
       throw new Error("Home is absent after creation");
   }
@@ -31000,6 +31914,7 @@ var HOSTAPI_PATH_CONTRACTS = {
       "effect-boundary-denied",
       "worker-transport-unsupported",
       "dependency-launch-unsupported",
+      "dependency-seal-mismatch",
       "managed-python-unverified",
       "plugin-directory-read-refused",
       "worker-control-failed",
@@ -31324,7 +32239,7 @@ function validators() {
 function describeErrors(errors) {
   return (errors ?? []).slice(0, 5).map((error) => `${error.instancePath || "/"} ${error.message ?? "is invalid"}`).join("; ");
 }
-function parse3(text) {
+function parse4(text) {
   try {
     return { ok: true, value: parseStrictJson(text) };
   } catch (error) {
@@ -31437,7 +32352,7 @@ function indexPackageRules(entry) {
   return null;
 }
 function validateIndexText(text, context) {
-  const parsed = parse3(text);
+  const parsed = parse4(text);
   if (!parsed.ok)
     return parsed;
   const version = unsupportedSchemaVersion(parsed.value, MARKETPLACE_INDEX_FILE);
@@ -31541,7 +32456,7 @@ function validateIndexText(text, context) {
   return { ok: true, value: { index: { ...root, packages }, hasAgentPluginEntries: root.packages.some((entry) => isRecord(entry) && entry.kind === "agent-plugin"), diagnostics, excluded } };
 }
 function validateDescriptorText(text, context) {
-  const parsed = parse3(text);
+  const parsed = parse4(text);
   if (!parsed.ok)
     return parsed;
   return validateDescriptorValue(parsed.value, context, MARKETPLACE_DESCRIPTOR_FILE);
@@ -31583,7 +32498,7 @@ function isAgentPluginMcpServerProjection(value) {
   return validators().agentPluginMcpServer(value);
 }
 function validateRevocationsText(text) {
-  const parsed = parse3(text);
+  const parsed = parse4(text);
   if (!parsed.ok)
     return parsed;
   const { revocations } = validators();
@@ -31601,7 +32516,7 @@ function validateRevocationsText(text) {
   return { ok: true, value: file };
 }
 function validateConditionalRevocationsText(text) {
-  const parsed = parse3(text);
+  const parsed = parse4(text);
   if (!parsed.ok)
     return parsed;
   const check = validators().conditionalRevocations;
@@ -33635,7 +34550,7 @@ function checkContentFiles(kind, files, options) {
 var Ajv2020Module2 = __toESM(require__2020(), 1);
 
 // src/plugins/resolve-bundled-argv.ts
-import { isAbsolute as isAbsolute2, join as join3, resolve as resolve2 } from "node:path";
+import { isAbsolute as isAbsolute2, join as join5, resolve as resolve3 } from "node:path";
 var CONTROL3 = /[\u0000-\u001f\u007f]/u;
 var DRIVE = /^[A-Za-z]:/u;
 function relativeSegments(raw, label) {
@@ -34713,7 +35628,7 @@ var ROUTINE_RUN_RETENTION_MS = 35 * 24 * 60 * 60 * 1000;
 var MAX_LLM_SESSION_ROUTINES = 10;
 
 // src/main/host-script-runtime.ts
-var runtimePaths = new WeakMap;
+var runtimePaths2 = new WeakMap;
 var rootSnapshots = new WeakMap;
 
 // src/shared/development-env-policy.ts

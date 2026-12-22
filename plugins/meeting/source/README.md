@@ -37,7 +37,9 @@ Meeting leaves older installer caches in place. Upgrading does not scan or delet
 | Linux | [Musetric static](https://github.com/musetric/ffmpeg-builds/releases/tag/ffmpeg-n8.1.2) | LGPL v2.1 |
 | macOS | [dfloresc shared](https://github.com/dfloresc/ffmpeg-macos-builds/releases/tag/v9.0.1-1) | LGPL v2.1 or later |
 
-Ave #1124 supports sealed dependency commands on Windows only. On Linux and macOS, Ave returns `dependency-launch-unsupported` unless you explicitly select host programs for both tools. Set `AVE_MEETING_FFMPEG_PATH` and `AVE_MEETING_FFPROBE_PATH` to absolute paths, or use the bare names `ffmpeg` and `ffprobe` to select system PATH. `AVE_MEETING_FFMPEG_DIR` selects a directory containing both tools directly or in `bin/`. Host policy still applies. A failed seal check never selects a different executable.
+With Ave #1131, Meeting uses the sealed FFmpeg and FFprobe pair by default on Windows, Linux and macOS.
+
+To opt into host programs, set `AVE_MEETING_FFMPEG_PATH` and `AVE_MEETING_FFPROBE_PATH` to absolute paths, or use the bare names `ffmpeg` and `ffprobe` to select system PATH. `AVE_MEETING_FFMPEG_DIR` selects a directory containing both tools directly or in `bin/`. Host policy still applies.
 
 The worker reads staged input under Meeting data and writes WAV files in its private state directory. After FFmpeg exits successfully, Meeting calls `publishWorkerOutput` for each segment listed by that run. Ave atomically copies each file into the staged upload and leaves the source in worker state. Cancellation keeps the directory and worker slot reserved until any pending copy settles.
 
