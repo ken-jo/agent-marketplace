@@ -665,6 +665,7 @@ export async function runFfmpegSegmenter(
   for (const name of names) {
     opts.signal?.throwIfAborted();
     await opts.publishWorkerOutput(destination + "/" + name, opts.workerId, name);
+    opts.signal?.throwIfAborted();
   }
 }
 
@@ -2292,7 +2293,6 @@ export default async function createPlugin(context: HostPluginContext) {
   function cleanupStagedUpload(uploadId: string, opts: { abort?: boolean; reason?: string } = {}): void {
     const state = stagedUploads.get(uploadId);
     if (!state) return;
-    stagedUploads.delete(uploadId);
     if (opts.abort) {
       try { state.abortController?.abort(); } catch { /* best-effort */ }
       try { pipeline.abortSession(state.sessionId); } catch { /* best-effort */ }
@@ -2302,7 +2302,11 @@ export default async function createPlugin(context: HostPluginContext) {
         reason: opts.reason ?? "cleanup",
         status: state.status,
       });
+      // Publication can still hold the directory and finish a copy after abort.
+      // The finishing session owns both the directory and its slot until finally.
+      if (state.status === "finishing") return;
     }
+    stagedUploads.delete(uploadId);
     try {
       rmSync(state.dir, { recursive: true, force: true });
     } catch {

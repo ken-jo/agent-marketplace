@@ -17,7 +17,7 @@ import { ChangeStream } from "../src/changeStream.js";
  * pipeline-level instance fixtures still use it explicitly.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { copyFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -104,6 +104,48 @@ function makeContext(opts: {
   };
 }
 
+function uploadWorker(count: number) {
+  return vi.fn(async (spec: PluginWorkerSpec): Promise<SpawnedPluginWorker> => {
+    const stdout: Array<(chunk: string) => void> = [];
+    const exit: Array<(info: { code: number | null; signal: NodeJS.Signals | null; reason: "exited" }) => void> = [];
+    const worker: SpawnedPluginWorker = {
+      control: "output-only-v1", pid: 12345,
+      stop: async () => {},
+      onStdout: (listener) => { stdout.push(listener); },
+      onStderr: () => {},
+      onExit: (listener) => { exit.push(listener); },
+    };
+    setTimeout(() => {
+      if (spec.workerId.includes("ffprobe")) {
+        for (const listener of stdout) listener("1\n");
+      } else {
+        const pattern = spec.args!.at(-1)!;
+        mkdirSync(dirname(pattern), { recursive: true });
+        const wav = Buffer.alloc(46);
+        wav.write("RIFF", 0, "ascii");
+        wav.writeUInt32LE(38, 4);
+        wav.write("WAVEfmt ", 8, "ascii");
+        wav.writeUInt32LE(16, 16);
+        wav.writeUInt16LE(1, 20);
+        wav.writeUInt16LE(1, 22);
+        wav.writeUInt32LE(16_000, 24);
+        wav.writeUInt32LE(32_000, 28);
+        wav.writeUInt16LE(2, 32);
+        wav.writeUInt16LE(16, 34);
+        wav.write("data", 36, "ascii");
+        wav.writeUInt32LE(2, 40);
+        for (let index = 0; index < count; index++) {
+          const number = String(index).padStart(5, "0");
+          writeFileSync(pattern.replace("%05d", number), wav);
+          for (const listener of stdout) listener("segment-" + number + ".wav\n");
+        }
+      }
+      for (const listener of exit) listener({ code: 0, signal: null, reason: "exited" });
+    }, 0);
+    return worker;
+  });
+}
+
 describe("STT key resolution — resolveApiKey contract", () => {
   afterEach(() => {
     vi.restoreAllMocks();
@@ -154,6 +196,45 @@ describe("STT key resolution — resolveApiKey contract", () => {
     expect(requests[0]?.headers).toBeUndefined();
   }, 20_000);
 
+  it.each(["cancel", "refuse"] as const)("cleans staged audio on %s during publication before STT", async (action) => {
+    const resolveApiKey = vi.fn();
+    const { root, context } = makeContext({ spawnWorker: uploadWorker(3), resolveApiKey });
+    context.pluginDataDir = join(root, "data");
+    const fetch = vi.fn();
+    context.hostApi.hostFetch = fetch;
+    const plugin = await createPlugin(context);
+    try {
+      const { uploadId } = await plugin.handlers.meeting_stage_upload_begin({
+        sessionId: "publish-" + action, file: { name: "audio.wav", size: 1 },
+      }) as { uploadId: string };
+      await plugin.handlers.meeting_stage_upload_chunk({ uploadId, offset: 0, bytesBase64: "AQ==" });
+      let held = false;
+      const publish = vi.fn(async (relPath: string, workerId: string, fileName: string) => {
+        const target = join(context.pluginDataDir, relPath);
+        if (fileName === "segment-00001.wav") {
+          if (action === "refuse") throw new Error("publication refused");
+          await plugin.handlers.meeting_stage_upload_cancel({ uploadId });
+          held = existsSync(dirname(target));
+          // Model an in-flight host copy completing after cancellation.
+          mkdirSync(dirname(target), { recursive: true });
+        }
+        copyFileSync(join(root, "workers", workerId, fileName), target);
+      });
+      context.hostApi.publishWorkerOutput = publish;
+      await expect(plugin.handlers.meeting_stage_upload_finish({ uploadId })).rejects.toThrow(
+        action === "cancel" ? /abort/i : /publication refused/,
+      );
+      expect(publish).toHaveBeenCalledTimes(2);
+      expect(resolveApiKey).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+      expect(readdirSync(join(context.pluginDataDir, "staged-uploads"))).toEqual([]);
+      if (action === "cancel") expect(held).toBe(true);
+    } finally {
+      await plugin.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("segments direct and staged uploads before leased file STT", async () => {
     const priorFfmpeg = process.env.AVE_MEETING_FFMPEG_PATH;
     const priorFfprobe = process.env.AVE_MEETING_FFPROBE_PATH;
@@ -165,42 +246,7 @@ describe("STT key resolution — resolveApiKey contract", () => {
         if (init) requests.push(init);
         return new Response(JSON.stringify({ text: "transcribed" }), { status: 200 });
       });
-      const spawnWorker = vi.fn(async (spec: PluginWorkerSpec): Promise<SpawnedPluginWorker> => {
-        const stdout: Array<(chunk: string) => void> = [];
-        const exit: Array<(info: { code: number | null; signal: NodeJS.Signals | null; reason: "exited" }) => void> = [];
-        const worker: SpawnedPluginWorker = {
-          control: "output-only-v1", pid: 12345,
-          stop: async () => {},
-          onStdout: (listener) => { stdout.push(listener); },
-          onStderr: () => {},
-          onExit: (listener) => { exit.push(listener); },
-        };
-        setTimeout(() => {
-          if (spec.workerId.includes("ffprobe")) {
-            for (const listener of stdout) listener("1\n");
-          } else {
-            const segment = (spec.args?.at(-1) ?? "").replace("%05d", "00000");
-            mkdirSync(dirname(segment), { recursive: true });
-            const wav = Buffer.alloc(46);
-            wav.write("RIFF", 0, "ascii");
-            wav.writeUInt32LE(38, 4);
-            wav.write("WAVEfmt ", 8, "ascii");
-            wav.writeUInt32LE(16, 16);
-            wav.writeUInt16LE(1, 20);
-            wav.writeUInt16LE(1, 22);
-            wav.writeUInt32LE(16_000, 24);
-            wav.writeUInt32LE(32_000, 28);
-            wav.writeUInt16LE(2, 32);
-            wav.writeUInt16LE(16, 34);
-            wav.write("data", 36, "ascii");
-            wav.writeUInt32LE(2, 40);
-            writeFileSync(segment, wav);
-            for (const listener of stdout) listener("segment-00000.wav\n");
-          }
-          for (const listener of exit) listener({ code: 0, signal: null, reason: "exited" });
-        }, 0);
-        return worker;
-      });
+      const spawnWorker = uploadWorker(1);
       const resolveApiKey = vi.fn(async (): Promise<ResolveApiKeyResult> => ({
         ok: true, exposure: "lease", leaseId: "lease-upload", vendor: "openai",
         release: async () => {}, onClosed: () => () => {},
