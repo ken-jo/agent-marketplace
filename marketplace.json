@@ -628,8 +628,122 @@
       "path": "plugins/meeting",
       "displayName": "Ave Meeting",
       "description": "회의 녹음, 전사, 준비 및 요약. 사용자 또는 에이전트가 시작한 회의록은 로컬에 저장됩니다.",
-      "latest": "0.10.5",
+      "latest": "0.11.0",
       "versions": [
+        {
+          "version": "0.11.0",
+          "commit": "943a0a29a493e2b6d7fbef371ab3f843170a1e7a",
+          "minAppVersion": "0.17.0",
+          "hostProtocol": "5",
+          "authority": {
+            "capabilities": [
+              "meeting-recorder",
+              "external-auth-consumer",
+              "background:call-llm"
+            ],
+            "networkAccess": {
+              "allowedDomains": [
+                "openai.azure.com",
+                "cognitiveservices.azure.com",
+                "services.ai.azure.com",
+                "api.openai.com"
+              ],
+              "reasoning": "STT transcription egress to Azure OpenAI / OpenAI Whisper endpoints via host-mediated fetch."
+            },
+            "hostSecrets": {
+              "read": [
+                "llm.apiKey.openai",
+                "llm.apiKey.azure-foundry"
+              ]
+            },
+            "requires": {
+              "minAppVersion": "0.17.0",
+              "hostProtocol": "5"
+            },
+            "runtimeDependencies": [
+              {
+                "id": "ffmpeg",
+                "license": "LGPL-2.1-or-later AND LGPL-3.0-or-later",
+                "sourceUrl": "https://ffmpeg.org/download.html",
+                "artifacts": {
+                  "win32-x64": {
+                    "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-09-30-13-08/ffmpeg-N-127021-ge0c94b2d1c-win64-lgpl-shared.zip",
+                    "sha256": "2cc3dd0baf74ebd68a3fceaf771df8351a7a6d69694d05f43b16bb0c966ec909",
+                    "size": 78636802,
+                    "archive": "zip",
+                    "stripComponents": 1,
+                    "executables": {
+                      "ffmpeg": "bin/ffmpeg.exe",
+                      "ffprobe": "bin/ffprobe.exe"
+                    }
+                  },
+                  "win32-arm64": {
+                    "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-09-30-13-08/ffmpeg-N-127021-ge0c94b2d1c-winarm64-lgpl-shared.zip",
+                    "sha256": "60a4863501134269e4797b3bd4f7eda7b9271b71b35231bd6dfe46699887a638",
+                    "size": 54676833,
+                    "archive": "zip",
+                    "stripComponents": 1,
+                    "executables": {
+                      "ffmpeg": "bin/ffmpeg.exe",
+                      "ffprobe": "bin/ffprobe.exe"
+                    }
+                  },
+                  "linux-x64": {
+                    "url": "https://github.com/musetric/ffmpeg-builds/releases/download/ffmpeg-n8.1.2/ffmpeg-lgpl-linux-x64.tar.gz",
+                    "sha256": "ac2c24beae8ba279f59a6161aa9786b52f23c8bb092955b4b522b39e337a4a07",
+                    "size": 25366094,
+                    "archive": "tar.gz",
+                    "executables": {
+                      "ffmpeg": "ffmpeg",
+                      "ffprobe": "ffprobe"
+                    }
+                  },
+                  "linux-arm64": {
+                    "url": "https://github.com/musetric/ffmpeg-builds/releases/download/ffmpeg-n8.1.2/ffmpeg-lgpl-linux-arm64.tar.gz",
+                    "sha256": "dac20991bca0b5bf5fcaceb95bbcf7b70db97b6585717a88f3bd0ce55c44e42c",
+                    "size": 23876065,
+                    "archive": "tar.gz",
+                    "executables": {
+                      "ffmpeg": "ffmpeg",
+                      "ffprobe": "ffprobe"
+                    }
+                  },
+                  "darwin-x64": {
+                    "url": "https://github.com/dfloresc/ffmpeg-macos-builds/releases/download/v9.0.1-1/ffmpeg-9.0.1-1-lgpl-macos-x86_64.tar.xz",
+                    "sha256": "d63ad731cbf1eb71c2055130fedfbd7e49edd60a9815ab763e72ba802c1ac666",
+                    "size": 12771128,
+                    "archive": "tar.xz",
+                    "stripComponents": 1,
+                    "executables": {
+                      "ffmpeg": "bin/ffmpeg",
+                      "ffprobe": "bin/ffprobe"
+                    }
+                  },
+                  "darwin-arm64": {
+                    "url": "https://github.com/dfloresc/ffmpeg-macos-builds/releases/download/v9.0.1-1/ffmpeg-9.0.1-1-lgpl-macos-arm64.tar.xz",
+                    "sha256": "d0ea5ea43a5adfa5d01d4137c9e5a61728b800a812f12917a26fd7af0c14c03a",
+                    "size": 10351016,
+                    "archive": "tar.xz",
+                    "stripComponents": 1,
+                    "executables": {
+                      "ffmpeg": "bin/ffmpeg",
+                      "ffprobe": "bin/ffprobe"
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "artifact": {
+            "release": {
+              "repo": "ken-jo/agent-marketplace",
+              "tag": "meeting-v0.11.0",
+              "asset": "meeting-0.11.0.zip",
+              "sha256": "8e26085f379b2620e2b33f3ccffefa2d3572fbd0289559a81df9ecff74fca026"
+            }
+          },
+          "publishedAt": "2026-12-22T06:33:01Z"
+        },
         {
           "version": "0.10.5",
           "commit": "260e17a97910914545c1443a682c5410cc8f8388",
