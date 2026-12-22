@@ -58,12 +58,32 @@ describe("plugin.json manifest", () => {
   const uiActions = tools.filter((t) => t._meta?.ui?.visibility?.includes("app")).map((t) => t.name);
   const llmTools = tools.filter((t) => t._meta?.ui?.visibility?.includes("model")).map((t) => t.name);
 
+  it("pins both FFmpeg tools on each supported architecture", () => {
+    const { extensions } = JSON.parse(readFileSync(MANIFEST_PATH, "utf8"));
+    const ave = extensions["ai.agent-connector.ave"];
+    expect(ave.requires).toMatchObject({ minAppVersion: "0.17.0", hostProtocol: "5" });
+    const [ffmpeg] = ave.runtimeDependencies;
+    expect(ffmpeg.id).toBe("ffmpeg");
+    for (const os of ["win32", "linux", "darwin"]) {
+      for (const arch of ["x64", "arm64"]) {
+        const artifact = ffmpeg.artifacts[os + "-" + arch];
+        expect(artifact.url).toMatch(/^https:\/\//u);
+        expect(artifact.sha256).toMatch(/^[a-f0-9]{64}$/u);
+        expect(artifact.size).toBeGreaterThan(0);
+        for (const tool of ["ffmpeg", "ffprobe"]) {
+          const name = os === "win32" ? tool + ".exe" : tool;
+          expect(artifact.executables[tool].split("/").at(-1)).toBe(name);
+        }
+      }
+    }
+  });
+
   it("declares exactly the background effects it runs outside a tool call", () => {
     // Ave refuses an undeclared callLlm/spawnWorker that carries no tool-call
     // token. Live-capture intermediate summaries and the shutdown final summary
-    // call the model; the post-publish FFmpeg runtime check starts workers.
+    // call the model. FFmpeg runs within upload tool calls.
     const background = (manifest.capabilities ?? []).filter((c) => c.startsWith("background:")).sort();
-    expect(background).toEqual(["background:call-llm", "background:spawn-worker"]);
+    expect(background).toEqual(["background:call-llm"]);
   });
 
   it("does not revive retired keyword-to-tool dispatch", () => {

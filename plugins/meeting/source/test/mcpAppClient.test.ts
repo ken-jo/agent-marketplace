@@ -4,7 +4,7 @@ import { runInNewContext } from "node:vm";
 
 function load() {
   const source = readFileSync(new URL("../src/ui/mcp-app.mjs", import.meta.url), "utf8")
-    .replace(/^import .*\n/, "").replaceAll("export ", "");
+    .replace(/^import .*\r?\n/, "").replaceAll("export ", "");
   const window = { addEventListener: vi.fn(), removeEventListener: vi.fn() };
   const close = vi.fn(async () => {});
   class App { async connect() {} close = close; }

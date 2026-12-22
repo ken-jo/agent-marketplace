@@ -1,3 +1,4 @@
+import { refusals } from "./uploadFailures.js";
 import * as diagnostics from "../src/diagnostic.js";
 import { ChangeStream } from "../src/changeStream.js";
 /**
@@ -17,10 +18,14 @@ import { ChangeStream } from "../src/changeStream.js";
  * pipeline-level instance fixtures still use it explicitly.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import createPlugin from "../src/hostPlugin.js";
+import { SessionStore } from "../src/persistence/sessionStore.js";
 import type { HostFetchInit, PluginHostApi, PluginWorkerSpec, ResolveApiKeyResult, SpawnedPluginWorker } from "@ave/plugin-contract";
 
 type HostApi = {
@@ -37,6 +42,7 @@ type HostApi = {
   callLlm?: (prompt: string, options?: { maxTokens?: number; systemPrompt?: string }) => Promise<string>;
   hostFetch?: PluginHostApi["hostFetch"];
   spawnWorker?: PluginHostApi["spawnWorker"];
+  publishWorkerOutput?: PluginHostApi["publishWorkerOutput"];
 };
 
 function makeContext(opts: {
@@ -102,6 +108,68 @@ function makeContext(opts: {
   };
 }
 
+function uploadWorker(root: string, count: number, decode: "exit" | "fail" | "hold" = "exit", duration = 1) {
+  return vi.fn(async (spec: PluginWorkerSpec): Promise<SpawnedPluginWorker> => {
+    const stdout: Array<(chunk: string) => void> = [];
+    const exit: Array<(info: { code: number | null; signal: NodeJS.Signals | null; reason: "exited" }) => void> = [];
+    const worker: SpawnedPluginWorker = {
+      control: "output-only-v1", pid: 12345,
+      stop: () => { stdout.length = exit.length = 0; },
+      onStdout: (listener) => { stdout.push(listener); },
+      onStderr: () => {},
+      onExit: (listener) => { exit.push(listener); },
+    };
+    const cleanup = spec.command === process.execPath;
+    if (cleanup) {
+      expect(spec).toMatchObject({
+        control: "output-only-v1", stateDirectory: true, allowReadPaths: [], allowWritePaths: [],
+        env: { ELECTRON_RUN_AS_NODE: "1" },
+      });
+      expect(spec.args?.[0]).toBe("-e");
+      expect(spec.args?.[1]).not.toMatch(/[\r\n]/);
+      const dir = join(root, "workers", spec.workerId);
+      mkdirSync(dir, { recursive: true });
+      runInNewContext(spec.args![1]!, {
+        require: createRequire(import.meta.url), process: { env: { AVE_WORKER_STATE_DIR: dir } },
+      });
+    }
+    setTimeout(() => {
+      if (cleanup) {
+        for (const listener of exit) listener({ code: 0, signal: null, reason: "exited" });
+        return;
+      }
+      if (spec.workerId.includes("ffprobe")) {
+        for (const listener of stdout) listener(duration + "\n");
+      } else {
+        const pattern = spec.args!.at(-1)!;
+        mkdirSync(dirname(pattern), { recursive: true });
+        const wav = Buffer.alloc(46);
+        wav.write("RIFF", 0, "ascii");
+        wav.writeUInt32LE(38, 4);
+        wav.write("WAVEfmt ", 8, "ascii");
+        wav.writeUInt32LE(16, 16);
+        wav.writeUInt16LE(1, 20);
+        wav.writeUInt16LE(1, 22);
+        wav.writeUInt32LE(16_000, 24);
+        wav.writeUInt32LE(32_000, 28);
+        wav.writeUInt16LE(2, 32);
+        wav.writeUInt16LE(16, 34);
+        wav.write("data", 36, "ascii");
+        wav.writeUInt32LE(2, 40);
+        for (let index = 0; index < count; index++) {
+          const number = String(index).padStart(5, "0");
+          writeFileSync(pattern.replace("%05d", number), wav);
+          for (const listener of stdout) listener("segment-" + number + ".wav\n");
+        }
+      }
+      if (decode === "hold" && spec.workerId.includes("ffmpeg")) return;
+      const code = decode === "fail" && spec.workerId.includes("ffmpeg") ? 1 : 0;
+      for (const listener of exit) listener({ code, signal: null, reason: "exited" });
+    }, 0);
+    return worker;
+  });
+}
+
 describe("STT key resolution — resolveApiKey contract", () => {
   afterEach(() => {
     vi.restoreAllMocks();
@@ -152,65 +220,496 @@ describe("STT key resolution — resolveApiKey contract", () => {
     expect(requests[0]?.headers).toBeUndefined();
   }, 20_000);
 
-  it("segments direct and staged uploads before leased file STT", async () => {
+  it.each(["cancel", "refuse"] as const)("cleans staged audio on %s during publication before STT", async (action) => {
+    const resolveApiKey = vi.fn();
+    const { root, context } = makeContext({ resolveApiKey });
+    context.hostApi.spawnWorker = uploadWorker(root, 3);
+    context.pluginDataDir = join(root, "data");
+    const fetch = vi.fn();
+    context.hostApi.hostFetch = fetch;
+    const plugin = await createPlugin(context);
+    try {
+      const { uploadId } = await plugin.handlers.meeting_stage_upload_begin({
+        sessionId: "publish-" + action, file: { name: "audio.wav", size: 1 },
+      }) as { uploadId: string };
+      await plugin.handlers.meeting_stage_upload_chunk({ uploadId, offset: 0, bytesBase64: "AQ==" });
+      let held = false;
+      const publish = vi.fn(async (relPath: string, workerId: string, fileName: string) => {
+        const target = join(context.pluginDataDir, relPath);
+        if (fileName === "segment-00001.wav") {
+          if (action === "refuse") throw new Error("publication refused");
+          await plugin.handlers.meeting_stage_upload_cancel({ uploadId });
+          held = existsSync(dirname(target));
+          // Model an in-flight host copy completing after cancellation.
+          mkdirSync(dirname(target), { recursive: true });
+        }
+        copyFileSync(join(root, "workers", workerId, fileName), target);
+      });
+      context.hostApi.publishWorkerOutput = publish;
+      const finish = plugin.handlers.meeting_stage_upload_finish({ uploadId });
+      if (action === "cancel") await expect(finish).rejects.toThrow(/abort/i);
+      else await expect(finish).resolves.toEqual({ ok: false, code: "upload-failed", error: "upload-failed" });
+      expect(publish).toHaveBeenCalledTimes(2);
+      expect(resolveApiKey).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+      expect(readdirSync(join(context.pluginDataDir, "staged-uploads"))).toEqual([]);
+      if (action === "cancel") expect(held).toBe(true);
+      expect(readdirSync(join(root, "workers", "meeting-ffmpeg-0"))).toEqual([]);
+    } finally {
+      await plugin.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  function stagedWorkerContext() {
+    const resolveApiKey = vi.fn(async (): Promise<ResolveApiKeyResult> => ({
+      ok: true, exposure: "lease", leaseId: "lease-upload", vendor: "openai",
+      release: async () => {}, onClosed: () => () => {},
+    }));
+    const { root, context } = makeContext({ resolveApiKey });
+    context.pluginDataDir = join(root, "data");
+    const fetch = vi.fn(async () => new Response(JSON.stringify({ text: "transcribed" })));
+    const publish = vi.fn(async (relPath: string, workerId: string, fileName: string) => {
+      copyFileSync(join(root, "workers", workerId, fileName), join(context.pluginDataDir, relPath));
+    });
+    context.hostApi.hostFetch = fetch;
+    context.hostApi.publishWorkerOutput = publish;
+    const spawn = uploadWorker(root, 1);
+    return { root, context, spawn, publish, resolveApiKey, fetch };
+  }
+
+  async function stagedUploads(context: ReturnType<typeof makeContext>["context"]) {
+    const plugin = await createPlugin(context);
+    async function stage(sessionId: string, size = 1) {
+      const { uploadId } = await plugin.handlers.meeting_stage_upload_begin({
+        sessionId, file: { name: "audio.wav", size },
+      }) as { uploadId: string };
+      await plugin.handlers.meeting_stage_upload_chunk({ uploadId, offset: 0, bytesBase64: "AQ==" });
+      return { uploadId };
+    }
+    const finish = plugin.handlers.meeting_stage_upload_finish;
+    return { plugin, stage, finish };
+  }
+
+  it("cancels a staged upload that is still receiving by its session id", async () => {
+    const { root, context } = stagedWorkerContext();
+    const { plugin, stage } = await stagedUploads(context);
+    const append = (uploadId: string) => plugin.handlers.meeting_stage_upload_chunk({
+      uploadId, offset: 1, bytesBase64: "AQ==",
+    });
+    try {
+      const cancelled = await stage("cancelled", 2);
+      const other = await stage("other", 2);
+      await plugin.handlers.batch_processing_audio({ sessionId: "cancelled" });
+      expect((await plugin.handlers.meeting_view_state()).activeSessions).toContain("cancelled");
+      await expect(plugin.handlers.meeting_cancel({ sessionId: "cancelled" })).resolves.toEqual({ ok: true });
+      expect((await plugin.handlers.meeting_view_state()).activeSessions).not.toContain("cancelled");
+      await expect(append(cancelled.uploadId)).rejects.toThrow("staged upload not found");
+      await expect(append(other.uploadId)).resolves.toMatchObject({ complete: true });
+      await expect(stage("cancelled", 2)).resolves.toMatchObject({ uploadId: expect.any(String) });
+    } finally {
+      await plugin.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["direct", "staged"])("reserves the failed %s session until lease cleanup finishes", async route => {
+    const { root, context, spawn, resolveApiKey, fetch } = stagedWorkerContext();
+    context.hostApi.spawnWorker = spawn;
+    let unblock!: () => void;
+    const release = vi.fn(() => new Promise<void>(resolve => { unblock = resolve; }));
+    resolveApiKey.mockResolvedValueOnce({
+      ok: true, exposure: "lease", leaseId: "held", vendor: "openai", release, onClosed: () => () => {},
+    });
+    fetch.mockRejectedValueOnce(new Error("transport aborted"));
+    const { plugin, stage, finish } = await stagedUploads(context);
+    const upload = (sessionId: string) => plugin.handlers.meeting_upload_file({
+      sessionId, file: { name: "audio.wav", bytesBase64: "AQ==" },
+    });
+    const id = "held-upload";
+    try {
+      // The initial save is best effort. Admission must work without a persisted session.
+      vi.spyOn(SessionStore.prototype, "save").mockImplementationOnce(() => { throw new Error("write failed"); });
+      const pending = route === "direct" ? upload(id) : finish(await stage(id));
+      await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
+      expect(await plugin.handlers.meeting_session_detail({ sessionId: id })).toBeNull();
+      expect.soft((await plugin.handlers.meeting_view_state()).activeSessions).toContain(id);
+      await expect(upload("independent")).resolves.toMatchObject({ mode: "upload" });
+      resolveApiKey.mockResolvedValue({ ok: false, reason: "no-host-vendor" });
+      const retry = upload(id);
+      unblock();
+      await expect(retry).resolves.toEqual({ ok: false, error: "session-busy" });
+      await expect(pending).resolves.toMatchObject({ code: "upload-failed" });
+      await expect(upload(id)).resolves.toMatchObject({ code: "stt-key-unavailable" });
+    } finally {
+      unblock?.();
+      await plugin.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a direct upload cancelled during STT and reports upload-cancelled", async () => {
+    const { root, context } = stagedWorkerContext();
+    let signal: AbortSignal | null | undefined;
+    let rejectFetch!: (error: Error) => void;
+    context.hostApi.hostFetch = async (_, init) => {
+      signal = init?.signal;
+      return new Promise<Response>((_, reject) => { rejectFetch = reject; });
+    };
+    const { plugin } = await stagedUploads(context);
+    const sessionId = "cancel-direct";
+    try {
+      const pending = plugin.handlers.meeting_upload_file({
+        sessionId, file: { name: "audio.wav", bytesBase64: "AQ==" },
+      });
+      await vi.waitFor(() => expect(signal).toBeDefined());
+      await plugin.handlers.meeting_cancel({ sessionId });
+      expect(signal?.aborted).toBe(true);
+      expect.soft((await plugin.handlers.meeting_view_state()).activeSessions).toContain(sessionId);
+      rejectFetch(new Error("aborted"));
+      await expect(pending).rejects.toThrow(/abort/i);
+      expect(await plugin.handlers.meeting_view_state()).toMatchObject({
+        activeSessions: [], lastError: { value: { sessionId, code: "upload-cancelled", mode: "upload" } },
+      });
+    } finally {
+      await plugin.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps staging write paths out of upload failures", async () => {
+    const { root, context } = stagedWorkerContext();
+    const { plugin, stage } = await stagedUploads(context);
+    const sessionId = "chunk-write";
+    try {
+      const { uploadId } = await stage(sessionId, 2);
+      const staging = join(context.pluginDataDir, "staged-uploads");
+      const [dir] = readdirSync(staging);
+      // A directory in place of the staged file makes the next append fail.
+      const input = join(staging, dir!, "source");
+      rmSync(input);
+      mkdirSync(input);
+      await expect(plugin.handlers.meeting_stage_upload_chunk({ uploadId, offset: 1, bytesBase64: "AQ==" }))
+        .resolves.toEqual({ ok: false, error: "upload-failed", code: "upload-failed" });
+      expect(await plugin.handlers.meeting_view_state()).toMatchObject({ lastError: { value: { sessionId, code: "upload-failed", mode: "upload" } } });
+      await plugin.handlers.meeting_stage_upload_cancel({ uploadId });
+      expect(readdirSync(staging)).toEqual([]);
+    } finally {
+      await plugin.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  const workerCases = [
+    ...refusals.map(([code]) => ({ hostCode: code, code })),
+    ...["ffmpeg-new-refusal", undefined, "/private/path", "constructor", "file-too-large", 42].map(
+      hostCode => ({ hostCode, code: "upload-failed" }),
+    ),
+  ];
+  it.each([
+    ...workerCases.flatMap(row => ["ffprobe", "ffmpeg"].map(failure => ({ ...row, failure }))),
+    ...["publishWorkerOutput", "spawnWorker"].map(failure => ({
+      failure, hostCode: undefined, code: "ffmpeg-worker-unavailable",
+    })),
+  ])("returns a portable upload failure for $failure ($hostCode) without retry or STT", async ({ failure, hostCode, code }) => {
+    const { root, context, spawn, publish, resolveApiKey, fetch } = stagedWorkerContext();
+    // Observe the actual diagnostic and invalidation paths stubbed by makeContext.
+    vi.mocked(diagnostics.diagnostic).mockRestore();
+    vi.mocked(ChangeStream.prototype.publish).mockRestore();
+    const launches: string[] = [];
+    const write = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    vi.stubEnv("AVE_MEETING_FFMPEG_PATH", undefined);
+    vi.stubEnv("AVE_MEETING_FFPROBE_PATH", undefined);
+    vi.stubEnv("AVE_MEETING_FFMPEG_DIR", undefined);
+    if (failure === "publishWorkerOutput") delete context.hostApi.publishWorkerOutput;
+    if (failure !== "spawnWorker") {
+      context.hostApi.spawnWorker = async (spec) => {
+        if (spec.command !== process.execPath) {
+          const tool = typeof spec.command === "string" ? spec.command : spec.command.executable;
+          launches.push(tool);
+          if (tool === failure) {
+            const detail = "file-too-large: host detail /private/path";
+            const fields = hostCode === undefined ? {} : { code: hostCode };
+            throw tool === "ffprobe" ? { ...fields, message: detail } : Object.assign(new Error(detail), fields);
+          }
+        }
+        return spawn(spec);
+      };
+    }
+    const { plugin, stage, finish } = await stagedUploads(context);
+    try {
+      const sessionId = "failed-upload";
+      const { cursor } = await plugin.handlers.meeting_wait_changes({ cursor: "", waitMs: 0 });
+      const result = failure === "ffmpeg"
+        ? await plugin.handlers.meeting_upload_file({
+            sessionId, file: { name: "audio.wav", bytesBase64: Buffer.alloc(16 * 1024 * 1024).toString("base64") },
+          })
+        : await finish(await stage(sessionId));
+      expect(JSON.parse(JSON.stringify(result))).toEqual({ ok: false, error: code, code });
+      const state = JSON.parse(JSON.stringify(await plugin.handlers.meeting_view_state()));
+      const { changes } = await plugin.handlers.meeting_wait_changes({ cursor, waitMs: 0 });
+      expect(changes).toContainEqual({ kind: "meeting.error" });
+      expect(state.lastError.value).toEqual({ sessionId, code, mode: "upload" });
+      expect(write).toHaveBeenCalledWith(JSON.stringify({ plugin: "meeting", level: "warn", code }) + "\n");
+      expect(JSON.stringify(write.mock.calls)).not.toMatch(/host detail|private|ffmpeg-new-refusal|constructor/);
+      expect(state.activeSessions).toEqual([]);
+      expect(await plugin.handlers.meeting_session_detail({ sessionId })).toBeNull();
+      expect(launches).toEqual(failure === "ffmpeg" ? ["ffprobe", "ffmpeg"] : failure === "ffprobe" ? ["ffprobe"] : []);
+      expect(publish).not.toHaveBeenCalled();
+      expect(resolveApiKey).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+      expect(readdirSync(join(context.pluginDataDir, "staged-uploads"))).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+      await plugin.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["duration-limit", "staged"],
+    ["stt-key-unavailable", "staged"],
+    ["stt-key-unavailable", "inline"],
+  ])("keeps the specific %s upload remedy (%s)", async (code, route) => {
+    const { root, context, fetch, resolveApiKey } = stagedWorkerContext();
+    resolveApiKey.mockResolvedValue({ ok: false, reason: "no-host-vendor" });
+    context.hostApi.spawnWorker = uploadWorker(root, 1, "exit", code === "duration-limit" ? 14401 : 1);
+    vi.mocked(ChangeStream.prototype.publish).mockRestore();
+    const { plugin, stage, finish } = await stagedUploads(context);
+    const sessionId = "specific-failure";
+    try {
+      const result = route === "staged" ? await finish(await stage(sessionId)) :
+        await plugin.handlers.meeting_upload_file({ sessionId, file: { name: "audio.wav", bytesBase64: "AQ==" } });
+      expect(result).toEqual({ ok: false, error: code, code });
+      expect(await plugin.handlers.meeting_view_state()).toMatchObject({ lastError: { value: { sessionId, code, mode: "upload" } } });
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      await plugin.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["cancel", "failed exit", "rejected start"])("uses probe 1 while Ave holds probe 0 after %s", async (end) => {
+    const { root, context, spawn, publish, resolveApiKey, fetch } = stagedWorkerContext();
+    const probes: string[] = [];
+    const stop = vi.fn();
+    let exit: ((info: { code: number; signal: null; reason: "exited" }) => void) | undefined;
+    context.hostApi.spawnWorker = async (spec) => {
+      if (!spec.workerId.includes("ffprobe")) return spawn(spec);
+      probes.push(spec.workerId);
+      if (spec.workerId === "meeting-ffprobe-0") {
+        if (end === "rejected start" || probes.length > 1) throw Object.assign(new Error("busy"), { code: "worker-already-running" });
+        return {
+          control: "output-only-v1", pid: 12345, stop,
+          onStdout() {}, onStderr() {}, onExit(listener) { exit = listener; },
+        };
+      }
+      expect(existsSync(spec.args!.at(-1)!)).toBe(true);
+      return spawn(spec);
+    };
+    const { plugin, stage, finish } = await stagedUploads(context);
+    try {
+      const a = await stage("probe-a");
+      const pending = finish(a);
+      if (end === "rejected start") {
+        await expect(pending).resolves.toMatchObject({ ok: false, code: "worker-already-running" });
+      } else {
+        await vi.waitFor(() => expect(exit).toBeDefined());
+      }
+      const b = await stage("probe-b");
+      if (end === "cancel") {
+        await plugin.handlers.meeting_stage_upload_cancel(a);
+        await expect(pending).rejects.toThrow("ffprobe aborted");
+        expect(stop).toHaveBeenCalledOnce();
+      } else if (end === "failed exit") {
+        exit!({ code: 1, signal: null, reason: "exited" });
+        await expect(pending).resolves.toMatchObject({ ok: false, code: "upload-failed" });
+      }
+      expect(publish).not.toHaveBeenCalled();
+      expect(resolveApiKey).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+      await expect(finish(b)).resolves.toMatchObject({ sessionId: "probe-b", mode: "upload" });
+      expect(probes).toEqual(["meeting-ffprobe-0", "meeting-ffprobe-1"]);
+      expect(publish.mock.calls.map(([, id]) => id)).toEqual(["meeting-ffmpeg-1"]);
+      expect(fetch).toHaveBeenCalledOnce();
+    } finally {
+      await plugin.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("propagates refusal with both probes held and reuses a released probe", async () => {
+    const { root, context, spawn, fetch, publish } = stagedWorkerContext();
+    const held = new Set(["meeting-ffprobe-0", "meeting-ffprobe-1"]);
+    const probes: string[] = [];
+    context.hostApi.spawnWorker = async (spec) => {
+      if (spec.workerId.includes("ffprobe")) probes.push(spec.workerId);
+      if (held.has(spec.workerId)) throw Object.assign(new Error("busy"), { code: "worker-already-running" });
+      return spawn(spec);
+    };
+    const { plugin, stage, finish } = await stagedUploads(context);
+    try {
+      for (const session of ["first", "second", "both-held"]) {
+        await expect(finish(await stage(session))).resolves.toMatchObject({ ok: false, code: "worker-already-running" });
+      }
+      expect(probes).toEqual(["meeting-ffprobe-0", "meeting-ffprobe-1", "meeting-ffprobe-0"]);
+      expect(publish).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+
+      held.delete("meeting-ffprobe-1");
+      await expect(finish(await stage("released"))).resolves.toMatchObject({ sessionId: "released" });
+      // Successful admission clears probe 1. Prefer it over the older, still-held probe 0.
+      await expect(finish(await stage("again"))).resolves.toMatchObject({ sessionId: "again" });
+      expect(probes.slice(3)).toEqual(["meeting-ffprobe-1", "meeting-ffprobe-1"]);
+      expect(fetch).toHaveBeenCalledTimes(2);
+    } finally {
+      await plugin.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps slot 1 usable while a cancelled decode in slot 0 awaits cleanup", async () => {
+    const { root, context, spawn, publish, resolveApiKey, fetch } = stagedWorkerContext();
+    const hold = uploadWorker(root, 1, "hold");
+    const partial = join(root, "workers", "meeting-ffmpeg-0", "segment-00000.wav");
+    let slot: "free" | "reserved" | "recovering" | "released" = "free";
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    let finishA!: () => void;
+    const allowA = new Promise<void>((resolve) => { finishA = resolve; });
+    const probes: string[] = [];
+    let recoveries = 0;
+    context.hostApi.spawnWorker = async (spec) => {
+      if (spec.workerId.includes("ffprobe")) {
+        probes.push(spec.workerId);
+        if (spec.workerId === "meeting-ffprobe-1") await allowA;
+        if (spec.workerId === "meeting-ffprobe-0") expect(existsSync(partial)).toBe(false);
+      }
+      if (spec.workerId === "meeting-ffmpeg-0") {
+        if (slot === "reserved") throw Object.assign(new Error("busy"), { code: "worker-already-running" });
+        if (slot === "recovering") {
+          expect(spec.command).toBe(process.execPath);
+          recoveries++;
+          await released;
+        }
+        if (slot === "free" && spec.command !== process.execPath) {
+          slot = "reserved";
+          return hold(spec);
+        }
+      }
+      return spawn(spec);
+    };
+    const { plugin, stage, finish } = await stagedUploads(context);
+    try {
+      const upload = await stage("cancel-decode");
+      const other = await stage("already-staged");
+      const pending = finish(upload);
+      await vi.waitFor(() => expect(existsSync(partial)).toBe(true));
+      await plugin.handlers.meeting_stage_upload_cancel(upload);
+      await expect(pending).rejects.toThrow("ffmpeg aborted");
+      expect(probes).toEqual(["meeting-ffprobe-0"]);
+      expect(publish).not.toHaveBeenCalled();
+      expect(resolveApiKey).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+
+      // A holds slot 1. A second finish can only try the still-reserved slot 0.
+      const a = finish(other);
+      await vi.waitFor(() => expect(probes.at(-1)).toBe("meeting-ffprobe-1"));
+      await expect(finish(await stage("busy"))).resolves.toMatchObject({ ok: false, code: "worker-already-running" });
+      expect(probes).toHaveLength(2);
+
+      // B starts sending chunks while A is running, but finishes after A frees slot 1.
+      const b = await stage("later", 2);
+      finishA();
+      await expect(a).resolves.toMatchObject({ sessionId: "already-staged", mode: "upload" });
+      await plugin.handlers.meeting_stage_upload_chunk({ ...b, offset: 1, bytesBase64: "Ag==" });
+      await expect(finish(b)).resolves.toMatchObject({ sessionId: "later", mode: "upload" });
+      expect(probes).toEqual(["meeting-ffprobe-0", "meeting-ffprobe-1", "meeting-ffprobe-1"]);
+      expect(existsSync(partial)).toBe(true);
+      expect(fetch).toHaveBeenCalledTimes(2);
+
+      // With both slots idle, prefer clean slot 1. Slot 0 must wait for its own disposer.
+      const clean = await stage("clean");
+      const retryUpload = await stage("retry");
+      slot = "recovering";
+      const cleanFinish = finish(clean);
+      const retry = finish(retryUpload);
+      await expect(cleanFinish).resolves.toMatchObject({ sessionId: "clean", mode: "upload" });
+      expect(recoveries).toBe(1);
+      expect(existsSync(partial)).toBe(true);
+      expect(probes.slice(3)).toEqual(["meeting-ffprobe-1"]);
+      expect(fetch).toHaveBeenCalledTimes(3);
+
+      slot = "released";
+      release();
+      await expect(retry).resolves.toMatchObject({ sessionId: "retry", mode: "upload" });
+      expect(probes.slice(3)).toEqual(["meeting-ffprobe-1", "meeting-ffprobe-0"]);
+      expect(publish.mock.calls.map(([, id]) => id)).toEqual([
+        "meeting-ffmpeg-1", "meeting-ffmpeg-1", "meeting-ffmpeg-1", "meeting-ffmpeg-0",
+      ]);
+      expect(existsSync(partial)).toBe(false);
+      expect(fetch).toHaveBeenCalledTimes(4);
+      expect(readdirSync(join(context.pluginDataDir, "staged-uploads"))).toEqual([]);
+    } finally {
+      finishA();
+      release();
+      await plugin.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  it("disposes partial output when FFmpeg fails without a usable list", async () => {
+    const { root, context } = makeContext({});
+    context.pluginDataDir = join(root, "data");
+    context.hostApi.spawnWorker = uploadWorker(root, 2, "fail");
+    const publish = vi.fn();
+    context.hostApi.publishWorkerOutput = publish;
+    const plugin = await createPlugin(context);
+    try {
+      const { uploadId } = await plugin.handlers.meeting_stage_upload_begin({
+        sessionId: "decode-error", file: { name: "audio.wav", size: 1 },
+      }) as { uploadId: string };
+      await plugin.handlers.meeting_stage_upload_chunk({ uploadId, offset: 0, bytesBase64: "AQ==" });
+      await expect(plugin.handlers.meeting_stage_upload_finish({ uploadId })).resolves.toMatchObject({ ok: false, code: "upload-failed" });
+      expect(publish).not.toHaveBeenCalled();
+      expect(readdirSync(join(root, "workers", "meeting-ffmpeg-0"))).toEqual([]);
+    } finally {
+      await plugin.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("segments direct and staged uploads for leased STT and recovers both slots after restart", async () => {
     const priorFfmpeg = process.env.AVE_MEETING_FFMPEG_PATH;
     const priorFfprobe = process.env.AVE_MEETING_FFPROBE_PATH;
-    process.env.AVE_MEETING_FFMPEG_PATH = new URL(import.meta.url).pathname;
-    process.env.AVE_MEETING_FFPROBE_PATH = new URL(import.meta.url).pathname;
+    process.env.AVE_MEETING_FFMPEG_PATH = fileURLToPath(import.meta.url);
+    process.env.AVE_MEETING_FFPROBE_PATH = fileURLToPath(import.meta.url);
     try {
       const requests: HostFetchInit[] = [];
       vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
         if (init) requests.push(init);
         return new Response(JSON.stringify({ text: "transcribed" }), { status: 200 });
       });
-      const spawnWorker = vi.fn(async (spec: PluginWorkerSpec): Promise<SpawnedPluginWorker> => {
-        const stdout: Array<(chunk: string) => void> = [];
-        const exit: Array<(info: { code: number | null; signal: NodeJS.Signals | null; reason: "exited" }) => void> = [];
-        const worker: SpawnedPluginWorker = {
-          control: "output-only-v1", pid: 12345,
-          stop: async () => {},
-          onStdout: (listener) => { stdout.push(listener); },
-          onStderr: () => {},
-          onExit: (listener) => { exit.push(listener); },
-        };
-        setTimeout(() => {
-          if (spec.workerId.includes("ffprobe")) {
-            for (const listener of stdout) listener("1\n");
-          } else {
-            const segment = (spec.args?.at(-1) ?? "").replace("%05d", "00000");
-            const wav = Buffer.alloc(46);
-            wav.write("RIFF", 0, "ascii");
-            wav.writeUInt32LE(38, 4);
-            wav.write("WAVEfmt ", 8, "ascii");
-            wav.writeUInt32LE(16, 16);
-            wav.writeUInt16LE(1, 20);
-            wav.writeUInt16LE(1, 22);
-            wav.writeUInt32LE(16_000, 24);
-            wav.writeUInt32LE(32_000, 28);
-            wav.writeUInt16LE(2, 32);
-            wav.writeUInt16LE(16, 34);
-            wav.write("data", 36, "ascii");
-            wav.writeUInt32LE(2, 40);
-            writeFileSync(segment, wav);
-          }
-          for (const listener of exit) listener({ code: 0, signal: null, reason: "exited" });
-        }, 0);
-        return worker;
-      });
       const resolveApiKey = vi.fn(async (): Promise<ResolveApiKeyResult> => ({
         ok: true, exposure: "lease", leaseId: "lease-upload", vendor: "openai",
         release: async () => {}, onClosed: () => () => {},
       }));
-      const { context } = makeContext({ resolveApiKey, spawnWorker });
+      const { root, context } = makeContext({ resolveApiKey });
+      context.hostApi.spawnWorker = uploadWorker(root, 3);
+      const state = join(root, "workers", "meeting-ffmpeg-0");
+      context.pluginDataDir = join(context.pluginRoot, "data");
+      context.hostApi.publishWorkerOutput = async (relPath, workerId, fileName) => {
+        copyFileSync(join(context.pluginRoot, "workers", workerId, fileName), join(context.pluginDataDir, relPath));
+      };
       const plugin = await createPlugin(context);
       const result = await plugin.handlers.meeting_upload_file({
         sessionId: "direct-17mb",
         file: { name: "recording.wav", bytesBase64: Buffer.alloc(17 * 1024 * 1024).toString("base64") },
       });
       expect(result).toMatchObject({ sessionId: "direct-17mb", mode: "upload" });
-      expect(spawnWorker).toHaveBeenCalledTimes(2);
+      expect.soft(readdirSync(state)).toEqual([]);
       expect(resolveApiKey).toHaveBeenCalledTimes(1);
-      expect(requests).toHaveLength(1);
+      expect(requests).toHaveLength(3);
       expect(requests[0]?.auth).toEqual({ lease: "lease-upload" });
       expect(requests[0]?.headers).toBeUndefined();
       const body = requests[0]?.body;
@@ -218,24 +717,35 @@ describe("STT key resolution — resolveApiKey contract", () => {
       expect((body as FormData).get("file")).toBeInstanceOf(Blob);
       expect(((body as FormData).get("file") as Blob).size).toBeLessThan(15 * 1024 * 1024);
 
+      await plugin.stop();
+      // A previous incarnation was interrupted mid-decode, leaving both slots dirty.
+      const other = join(root, "workers", "meeting-ffmpeg-1");
+      mkdirSync(other, { recursive: true });
+      for (const slot of [state, other]) {
+        writeFileSync(join(slot, "segment-00479.wav"), "previous audio");
+        writeFileSync(join(slot, "notes.txt"), "keep");
+      }
+      context.hostApi.spawnWorker = uploadWorker(root, 1);
+      const restarted = await createPlugin(context);
       const stagedBytes = Buffer.alloc(26 * 1024 * 1024);
-      const begin = await plugin.handlers.meeting_stage_upload_begin({
+      const begin = await restarted.handlers.meeting_stage_upload_begin({
         sessionId: "staged-26mb", file: { name: "long.wav", size: stagedBytes.length },
       });
       expect(begin).toMatchObject({ ok: true });
       const uploadId = (begin as { uploadId: string }).uploadId;
       for (let offset = 0; offset < stagedBytes.length; offset += 2 * 1024 * 1024) {
-        await plugin.handlers.meeting_stage_upload_chunk({
+        await restarted.handlers.meeting_stage_upload_chunk({
           uploadId, offset,
           bytesBase64: stagedBytes.subarray(offset, offset + 2 * 1024 * 1024).toString("base64"),
         });
       }
-      const staged = await plugin.handlers.meeting_stage_upload_finish({ uploadId });
+      const staged = await restarted.handlers.meeting_stage_upload_finish({ uploadId });
       expect(staged).toMatchObject({ sessionId: "staged-26mb", mode: "upload" });
-      expect(spawnWorker).toHaveBeenCalledTimes(4);
+      for (const slot of [state, other]) expect(readdirSync(slot)).toEqual(["notes.txt"]);
+      await restarted.stop();
       expect(resolveApiKey).toHaveBeenCalledTimes(2);
-      expect(requests).toHaveLength(2);
-      expect(requests[1]?.auth).toEqual({ lease: "lease-upload" });
+      expect(requests).toHaveLength(4);
+      expect(requests[3]?.auth).toEqual({ lease: "lease-upload" });
     } finally {
       if (priorFfmpeg === undefined) delete process.env.AVE_MEETING_FFMPEG_PATH;
       else process.env.AVE_MEETING_FFMPEG_PATH = priorFfmpeg;

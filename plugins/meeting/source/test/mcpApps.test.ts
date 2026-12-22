@@ -1,12 +1,13 @@
 import { describe, it, expect, vi } from "vitest";
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import createPlugin from "../src/hostPlugin.js";
 import { diagnostic } from "../src/diagnostic.js";
 import { flattenAgentPluginsManifest } from "@ave/plugin-contract";
 
-const source = new URL("../", import.meta.url).pathname;
+const source = fileURLToPath(new URL("../", import.meta.url));
 const manifest = flattenAgentPluginsManifest(JSON.parse(readFileSync(join(source, "plugin.json"), "utf8")));
 
 describe("meeting MCP Apps contract", () => {

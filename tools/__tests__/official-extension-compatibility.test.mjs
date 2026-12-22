@@ -15,7 +15,12 @@ for (const name of ["hello-world", "local-indexer", "meeting"]) {
     assert.equal(problems, undefined);
     assert.equal(pkg.version, source.version);
     assert.equal(hostProtocol, "5");
-    assert.equal(minAppVersion, "0.15.0");
+    assert.equal(minAppVersion, name === "meeting" ? "0.17.0" : "0.15.0");
+    if (name === "meeting") {
+      const declared = source.extensions["ai.agent-connector.ave"].runtimeDependencies;
+      assert.equal(declared[0].id, "ffmpeg");
+      assert.deepEqual(authority.runtimeDependencies, declared);
+    }
     if (descriptor.payload.artifact.release.tag === `${name}-v${source.version}`) {
       assert.equal(descriptor.version, source.version);
       assert.equal(descriptor.hostProtocol, hostProtocol);

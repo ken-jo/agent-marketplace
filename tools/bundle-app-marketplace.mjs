@@ -15,7 +15,7 @@ const result = await Bun.build({
   plugins: [{
     name: "marketplace-check-unused-host-logger",
     setup(build) {
-      build.onResolve({ filter: /\/lib\/logger\.js$/u }, (args) => {
+      build.onResolve({ filter: /\/logger\.js$/u }, (args) => {
         if (resolve(args.resolveDir, args.path) !== loggerImport) return;
         return { path: "unused-host-logger", namespace: "marketplace-check" };
       });
@@ -30,4 +30,7 @@ export function createLogger() { return logger; }`,
 });
 if (!result.success) throw new Error(`checker bundle failed: ${result.logs.map((log) => log.message).join("; ")}`);
 if (result.outputs.length !== 1) throw new Error(`checker bundle expected one output, got ${result.outputs.length}`);
-process.stdout.write(Buffer.from(await result.outputs[0].arrayBuffer()));
+// Bun prints the DLP boundary string's leading tab and newline literally
+// inside a template. Keep the bytes at runtime without trailing whitespace.
+const bundle = await result.outputs[0].text();
+process.stdout.write(bundle.replaceAll("`\t\n", "`\\t\n"));

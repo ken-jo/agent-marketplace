@@ -10,7 +10,7 @@
 import { existsSync, mkdirSync, mkdtempSync, statSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   STAGED_UPLOAD_TTL_MS,
@@ -42,14 +42,14 @@ afterEach(async () => {
 
 describe("stagedUploadRoot", () => {
   it("hangs the domain off pluginDataDir rather than the machine's temp", () => {
-    const dataDir = "/plugins/meeting/data";
+    const dataDir = join(scratch(), "plugins", "meeting", "data");
     const root = stagedUploadRoot(dataDir);
     expect(root).toBe(join(dataDir, "staged-uploads"));
     // The property that matters is containment, not the literal name: a path
     // outside `pluginDataDir` is refused by the child's write jail, and one
     // sitting directly in it would put this feature's working files among
     // everything else the plugin stores.
-    expect(root.startsWith(`${dataDir}/`)).toBe(true);
+    expect(root.startsWith(`${dataDir}${sep}`)).toBe(true);
     expect(root).not.toBe(dataDir);
   });
 });
@@ -64,7 +64,8 @@ describe("cleanupStaleStagedUploadDirs", () => {
     expect(existsSync(root)).toBe(true);
     // 0o700, because a staged upload is the user's audio before it has been
     // transcribed.
-    expect(statSync(root).mode & 0o777).toBe(0o700);
+    // Windows reports a synthetic mode; directory access there is governed by ACLs.
+    if (process.platform !== "win32") expect(statSync(root).mode & 0o777).toBe(0o700);
   });
 
   it("removes an expired directory but not one an upload still holds", () => {

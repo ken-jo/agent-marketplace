@@ -1,6 +1,13 @@
 # Changelog
 
-## [0.10.5] - Unreleased
+## [0.11.0] - Unreleased
+
+- Require Ave 0.17.0 and protocol 5. Use sealed FFmpeg and FFprobe by default on Windows, Linux and macOS. Explicit host tools remain optional.
+- Stop the upload on a dependency seal mismatch and prompt for an FFmpeg reinstall.
+- Keep staged input read-only for workers. After exit, Ave publishes copies of the listed audio segments and retains the originals in the worker slot.
+- Retire the startup installer and its network and background worker permissions. Leave legacy FFmpeg caches intact on upgrade.
+
+## [0.10.5]
 
 Declare the two effects the extension runs outside a tool call, so Ave can ask for them once when the extension is enabled instead of refusing them. `background:call-llm` covers the intermediate summaries made while a live recording streams audio, and the final summary written when the extension shuts down with a recording still open. `background:spawn-worker` covers the FFmpeg runtime check and install that starts once the extension is published.
 

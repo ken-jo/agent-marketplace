@@ -1,5 +1,6 @@
 
 
+import { isUploadErrorCode, UploadError, uploadErrorText } from "../uploadErrors.ts";
 import { connectView, applyHostContext, watchChanges } from "./mcp-app.mjs";
 import { shouldRefreshView, createErrorConsumer, createPendingChanges, endedSessionToOpen, endedSessionToNotify, deferCompletionNavigation } from "./viewUpdates.ts";
 import {
@@ -3636,6 +3637,14 @@ function pickNearestIndex(list) {
 }
 
 
+async function readLocalFile(read) {
+  try {
+    return await read();
+  } catch {
+    throw new UploadError("file-read-failed");
+  }
+}
+
 function fileToBase64(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -3703,15 +3712,14 @@ async function* readFileTransferChunks(file, chunkBytes, signal, paceMs = 0) {
       await waitForUploadPace(paceMs, signal);
     }
     throwIfUploadAborted(signal);
-    const buf = await file.slice(offset, offset + chunkBytes).arrayBuffer();
+    const buf = await readLocalFile(() => file.slice(offset, offset + chunkBytes).arrayBuffer());
     throwIfUploadAborted(signal);
     yield new Uint8Array(buf);
     index += 1;
   }
 }
 
-async function uploadLargeFileViaStagedChunks(file, ctx, statusEl, bridge, opts = {}) {
-  const sessionId = (crypto.randomUUID?.() ?? `upload-${Date.now()}`);
+async function uploadLargeFileViaStagedChunks(file, ctx, statusEl, bridge, sessionId, opts = {}) {
   let uploadId = null;
 
   try {
@@ -3722,9 +3730,7 @@ async function uploadLargeFileViaStagedChunks(file, ctx, statusEl, bridge, opts 
       context: ctx,
       file: { name: file.name, mimeType: file.type, size: file.size },
     });
-    if (begin?.ok === false) {
-      throw new Error(begin.error ?? "staged upload begin failed");
-    }
+    if (begin?.ok === false) throw begin;
     uploadId = begin?.uploadId;
     if (!uploadId) throw new Error("staged upload id missing");
     opts.onUploadId?.(uploadId);
@@ -3747,9 +3753,7 @@ async function uploadLargeFileViaStagedChunks(file, ctx, statusEl, bridge, opts 
         offset,
         bytesBase64,
       });
-      if (res?.ok === false) {
-        throw new Error(`업로드 청크 ${index + 1}/${totalChunks} 실패: ${res.error ?? "unknown"}`);
-      }
+      if (res?.ok === false) throw res;
       offset += chunk.byteLength;
       index += 1;
       const pct = Math.min(100, Math.round((offset / file.size) * 100));
@@ -3765,10 +3769,7 @@ async function uploadLargeFileViaStagedChunks(file, ctx, statusEl, bridge, opts 
     const result = await bridge.callTool("meeting_stage_upload_finish", {
       uploadId,
     });
-    if (result?.ok === false) {
-      throw new Error(result.error ?? "staged upload finish failed");
-    }
-    return sessionId;
+    if (result?.ok === false) throw result;
   } catch (err) {
     if (uploadId) {
       try {
@@ -3855,10 +3856,21 @@ async function mount() {
   let activeFloatingSessionId = null;
   const initialState = await bridge.callTool("meeting_view_state", {});
   const consumeError = createErrorConsumer(initialState.lastError);
+  function uploadMessage(failure) {
+    const locale = bridge.app.getHostContext()?.locale ?? "ko";
+    // Older validation results use an exact error tag instead of a code.
+    const tag = failure?.error;
+    const legacy = ["file-too-large", "session-busy", "session-exists", "too-many-active-uploads"];
+    return uploadErrorText(locale, failure?.code ?? (legacy.includes(tag) ? tag : undefined));
+  }
   const pendingChanges = createPendingChanges();
   async function refreshChanges(result) {
     const state = await bridge.callTool("meeting_view_state", {});
-    if (consumeError(state.lastError)) showErrorToast("회의 처리 중 오류가 발생했습니다. 설정과 전사를 확인하세요.");
+    if (consumeError(state.lastError)) {
+      const failure = state.lastError.value;
+      const upload = failure?.mode === "upload" || isUploadErrorCode(failure?.code);
+      showErrorToast(upload ? uploadMessage(failure) : "회의 처리 중 오류가 발생했습니다. 설정과 전사를 확인하세요.");
+    }
     const editing = !!scope.querySelector('.summary[data-summary-mode="edit"], .summary[data-summary-mode="busy"], .summary[data-summary-mode="regen"], .prompt-overlay');
     const dirty = !!scope.querySelector('[data-dirty="true"]');
     const detailTab = viewArea.querySelector(".detail-body")?.dataset.tab ?? "summary";
@@ -4711,27 +4723,24 @@ async function mount() {
     navSessionsBtn.disabled = true;
     try {
       if (file.size > LARGE_UPLOAD_RAW_MAX_BYTES) {
-        throw new Error(`파일이 너무 큽니다 (최대 ${LARGE_UPLOAD_RAW_MAX_BYTES / 1024 / 1024}MB)`);
+        statusEl.classList.add("error");
+        statusEl.textContent = uploadMessage({ code: "file-too-large" }) + ` (${LARGE_UPLOAD_RAW_MAX_BYTES / 1024 / 1024} MB)`;
+        return;
       }
-      let sessionId;
+      const sessionId = crypto.randomUUID?.() ?? `upload-${Date.now()}`;
       if (file.size <= LARGE_UPLOAD_INLINE_MAX_BYTES) {
         // ≤25MB: 기존 inline base64 + meeting_upload_file 경로 그대로.
-        const bytesBase64 = await fileToBase64(file);
-        sessionId = (crypto.randomUUID?.() ?? `upload-${Date.now()}`);
+        const bytesBase64 = await readLocalFile(() => fileToBase64(file));
         statusEl.textContent = "업로드 + 전사 + 요약 중…";
         const result = await bridge.callTool("meeting_upload_file", {
           sessionId,
           context: ctx,
           file: { name: file.name, mimeType: file.type, bytesBase64 },
         });
-        if (result?.ok === false) {
-          statusEl.classList.add("error");
-          statusEl.textContent = `업로드 실패: ${result.error ?? "unknown"}`;
-          return;
-        }
+        if (result?.ok === false) throw result;
       } else {
         activeUploadAbortController = new AbortController();
-        sessionId = await uploadLargeFileViaStagedChunks(file, ctx, statusEl, bridge, {
+        await uploadLargeFileViaStagedChunks(file, ctx, statusEl, bridge, sessionId, {
           signal: activeUploadAbortController.signal,
           onUploadId: (uploadId) => {
             activeStagedUploadId = uploadId;
@@ -4742,7 +4751,7 @@ async function mount() {
       setView("session-detail", sessionId);
     } catch (err) {
       statusEl.classList.add("error");
-      statusEl.textContent = `오류: ${(err?.message ?? err).toString().slice(0, 120)}`;
+      statusEl.textContent = uploadMessage(activeUploadAbortController?.signal.aborted ? { code: "upload-cancelled" } : err);
     } finally {
       uploadInFlight = false;
       activeUploadAbortController = null;

@@ -1,3 +1,4 @@
+import { UploadError } from "../uploadErrors.js";
 /**
  * OpenAI Whisper STT Provider — 실시간 음성 전사 + Speaker Diarization
  *
@@ -182,7 +183,7 @@ export class OpenAIWhisperSttProvider implements SttProvider {
       }
     }
     if (audioBytes > audioLimit || estimatedBytes + parts * 16 * 1024 >= limit) {
-      throw new Error("file-too-large: serialized multipart request exceeds 16 MiB");
+      throw new UploadError("file-too-large", "file-too-large: serialized multipart request exceeds 16 MiB");
     }
   }
 

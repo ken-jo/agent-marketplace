@@ -47,9 +47,6 @@ describe("large upload memory guard", () => {
     expect(host).toContain("STAGED_UPLOAD_MAX_DURATION_SEC");
     expect(host).toContain("STAGED_UPLOAD_FFMPEG_TIMEOUT_MS");
     expect(host).toContain("parsePcmWavDurationSec");
-    expect(host).toContain("resolveFfmpegExecutable");
-    expect(host).toContain("dist/vendor/ffmpeg");
-    expect(host).toContain("expected plugin-managed binary");
     expect(host).toContain("runFfmpegSegmenter");
     expect(host).toContain('"-threads"');
     expect(host).toContain("cleanupStaleStagedUploads");
@@ -58,35 +55,4 @@ describe("large upload memory guard", () => {
     expect(host).toContain("state.lastActivityAt = Date.now()");
     expect(host.indexOf("statSync(filePath).size")).toBeLessThan(host.indexOf("readFileSync(filePath)"));
   });
-  it("bootstraps FFmpeg runtime per platform at plugin boot", () => {
-    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
-      scripts: Record<string, string>;
-    };
-    const build = pkg.scripts.build;
-    expect(build).not.toContain("scripts/install-ffmpeg-vendor.mjs");
-    expect(build).toContain("scripts/copy-ffmpeg-vendor.mjs");
-
-    const host = readFileSync(new URL("../src/hostPlugin.ts", import.meta.url), "utf8");
-    expect(host).toContain("scheduleFfmpegRuntimeCheck();");
-    expect(host).toContain("await requireFfmpegRuntime();");
-    expect(host).toContain("managedFfmpegPlatformDir(context.pluginDataDir)");
-    expect(host).toContain("ffmpegRuntimeLibraryEnv(executable)");
-
-    const runtime = readFileSync(new URL("../src/ffmpegRuntime.ts", import.meta.url), "utf8");
-    for (const platform of ["win32-x64", "win32-arm64", "linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64"]) {
-      expect(runtime).toContain(`"${platform}"`);
-    }
-    expect(runtime).toContain("AVE_MEETING_FFMPEG_AUTO_INSTALL");
-    expect(runtime).toContain("pluginDataDir");
-    expect(runtime).toContain("BtbN/FFmpeg-Builds");
-    expect(runtime).toContain("ColorsWind/FFmpeg-macOS");
-
-    const copyScript = readFileSync(new URL("../scripts/copy-ffmpeg-vendor.mjs", import.meta.url), "utf8");
-    expect(copyScript).toContain("skipped; no local FFmpeg vendor");
-    expect(copyScript).not.toContain("REQUIRED_PLATFORMS");
-
-    const installScript = readFileSync(new URL("../scripts/install-ffmpeg-vendor.mjs", import.meta.url), "utf8");
-    expect(installScript).toContain("darwin-arm64");
-    expect(installScript).toContain("linux-arm64");
-    expect(installScript).not.toContain("only Windows x64 is supported");
-  });});
+});

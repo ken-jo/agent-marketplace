@@ -17,14 +17,14 @@ import { SessionStore, type PersistedSession } from "./persistence/sessionStore.
 import { PrepStore } from "./persistence/prepStore.js";
 import { CategoryStore } from "./persistence/categoryStore.js";
 import {
-  FFMPEG_VENDOR_PLATFORM,
-  MediatedSpawnStartError,
-  ensureFfmpegRuntime,
-  ffmpegExecutableName,
-  ffmpegRuntimeLibraryEnv,
-  managedFfmpegPlatformDir,
+  disposeFfmpegSegments,
+  FfmpegSealMismatchError,
+  FfmpegUploadError,
+  MediatedCommandStoppedError,
+  resolveFfmpegExecutable,
   runMediatedCommand,
 } from "./ffmpegRuntime.js";
+import { UploadError, workerRefusalCode } from "./uploadErrors.js";
 import { normalizeSessionCategory, projectSessionMetadata } from "./persistence/sessionMetadata.js";
 import {
   cloneBundledGuideSession,
@@ -36,7 +36,7 @@ import { randomUUID } from "node:crypto";
 import type { AlertInput, ApiKeyLease, HostFetchInit, PluginHostApi } from "@ave/plugin-contract";
 import { raiseWithDiagnostics } from "./alerts/alert-result.js";
 import { summaryReadyAlert } from "./alerts/meeting-summary-detector.js";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import {
   appendFileSync,
   copyFileSync,
@@ -80,8 +80,6 @@ import type {
   AudioCaptureHandle,
   AudioCaptureRequest,
   FloatingPanelHandle,
-  PluginWorkerSpec,
-  SpawnedPluginWorker,
 } from "@ave/plugin-contract";
 
 /**
@@ -130,7 +128,8 @@ type HostPluginContext = {
      * reach this member exists to remove, on the hosts least able to contain
      * it.
      */
-    spawnWorker?(spec: PluginWorkerSpec): Promise<SpawnedPluginWorker>;
+    spawnWorker?: PluginHostApi["spawnWorker"];
+    publishWorkerOutput?: PluginHostApi["publishWorkerOutput"];
     /**
      * Host-owned audio capture (Ave >= 0.6.4). The host runs the renderer,
      * the worklet and the loopback wiring; this plugin supplies a sample rate,
@@ -206,39 +205,6 @@ export const STAGED_UPLOAD_TTL_MS = 30 * 60 * 1000;
 const STAGED_UPLOAD_DIR_PREFIX = "upload-";
 const STAGED_UPLOAD_FFPROBE_TIMEOUT_MS = 30_000;
 const STAGED_UPLOAD_FFMPEG_TIMEOUT_MS = 45 * 60 * 1000;
-let ffmpegManagedPlatformDir: string | null = null;
-
-function resolveFfmpegExecutable(name: "ffmpeg" | "ffprobe"): string {
-  const exe = ffmpegExecutableName(name);
-  const explicitPath =
-    name === "ffmpeg"
-      ? process.env.AVE_MEETING_FFMPEG_PATH
-      : process.env.AVE_MEETING_FFPROBE_PATH;
-  const explicitDir = process.env.AVE_MEETING_FFMPEG_DIR;
-  const candidates = [
-    explicitPath,
-    explicitDir ? join(explicitDir, exe) : undefined,
-    explicitDir ? join(explicitDir, "bin", exe) : undefined,
-    ffmpegManagedPlatformDir ? join(ffmpegManagedPlatformDir, "bin", exe) : undefined,
-    ffmpegManagedPlatformDir ? join(ffmpegManagedPlatformDir, exe) : undefined,
-    join(__dirname, "vendor", "ffmpeg", FFMPEG_VENDOR_PLATFORM, "bin", exe),
-    join(__dirname, "vendor", "ffmpeg", FFMPEG_VENDOR_PLATFORM, exe),
-  ].filter((candidate): candidate is string => typeof candidate === "string" && candidate.length > 0);
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
-  }
-  return name;
-}
-
-function missingFfmpegMessage(name: "ffmpeg" | "ffprobe"): string {
-  const exe = ffmpegExecutableName(name);
-  return (
-    `${name} executable is required for >25MB uploads; ` +
-    `expected plugin-managed binary at pluginDataDir/vendor/ffmpeg/${FFMPEG_VENDOR_PLATFORM}/bin/${exe}, ` +
-    `bundled binary at dist/vendor/ffmpeg/${FFMPEG_VENDOR_PLATFORM}/bin/${exe}, ` +
-    "or install FFmpeg on PATH"
-  );
-}
 const STAGED_SEGMENT_MIME = "audio/wav";
 
 /**
@@ -377,12 +343,8 @@ interface StagedUploadState {
   createdAt: number;
   lastActivityAt: number;
   status: "receiving" | "finishing";
-  /**
-   * Which pair of worker ids this upload's FFmpeg runs use. See
-   * {@link takeFfmpegWorkerSlot} — it is a SLOT, held for the upload's
-   * lifetime, not a value derived per run.
-   */
-  workerSlot: number;
+  /** Reserved from the start of finishing until cleanupStagedUpload removes this state. */
+  workerSlot?: number;
   abortController?: AbortController;
 }
 
@@ -390,7 +352,7 @@ interface StagedUploadState {
  * `spawnWorker` refuses a second worker with an id that is already running, and
  * two staged uploads run at once by design — so the id cannot be a constant.
  * Nor can it be fresh per run: the host's registry would then name runs that no
- * longer exist. A slot held for the upload's lifetime is both stable and
+ * longer exist. A slot held throughout finishing is both stable and
  * unique, and the pool is sized to the cap the uploads already have.
  *
  * The two tools get SEPARATE id families rather than sharing the slot's id.
@@ -404,10 +366,29 @@ export function ffmpegWorkerId(tool: "ffmpeg" | "ffprobe", slot: number): string
   return `meeting-${tool}-${slot}`;
 }
 
-export function takeFfmpegWorkerSlot(inUse: ReadonlySet<number>): number {
+interface WorkerSlotRecovery {
+  lastReservation: number;
+  probePending: boolean;
+  cleanupPending: boolean;
+  recovering?: Promise<void>;
+}
+
+export function takeFfmpegWorkerSlot(inUse: ReadonlySet<number>, slots?: readonly WorkerSlotRecovery[]): number {
+  let fallback: number | undefined;
+  let oldestReservation = Infinity;
   for (let slot = 0; slot < STAGED_UPLOAD_MAX_ACTIVE; slot += 1) {
-    if (!inUse.has(slot)) return slot;
+    if (inUse.has(slot)) continue;
+    const recovery = slots?.[slot];
+    if (!recovery?.probePending && !recovery?.cleanupPending) return slot;
+    // Avoid picking the same refused ID forever while another pending slot
+    // finishes startup cleanup or becomes available again.
+    if (recovery.lastReservation < oldestReservation) {
+      fallback = slot;
+      oldestReservation = recovery.lastReservation;
+    }
   }
+  // Reserve a pending slot only when no clean slot is free. Probing still waits for cleanup.
+  if (fallback !== undefined) return fallback;
   // Unreachable while the active-upload cap and this pool are the same number.
   // A throw rather than a queue: if they have drifted apart, waiting would hide
   // the drift behind a hang.
@@ -435,7 +416,7 @@ function normaliseStagedUploadFilePayload(raw: unknown): StagedUploadFilePayload
   const size = assertSafeByteCount(file.size, "file.size");
   if (size === 0) throw new Error("file is empty");
   if (size > STAGED_UPLOAD_MAX_BYTES) {
-    throw new Error(`file-too-large: max ${STAGED_UPLOAD_MAX_BYTES} bytes`);
+    throw new UploadError("file-too-large");
   }
   return {
     name: file.name,
@@ -570,46 +551,41 @@ function throwIfStagedUploadAborted(state: StagedUploadState): void {
  */
 interface FfmpegToolRun {
   readonly tool: "ffmpeg" | "ffprobe";
+  readonly recovery?: WorkerSlotRecovery;
   readonly args: readonly string[];
   readonly workerId: string;
   readonly spawnWorker: NonNullable<HostPluginContext["hostApi"]["spawnWorker"]>;
-  /** Extra paths the tool reads or writes; the host grants nothing from argv. */
-  readonly readPaths?: readonly string[];
-  readonly writePaths?: readonly string[];
+  readonly dataDir: string;
   readonly timeoutMs: number;
   readonly signal?: AbortSignal;
 }
 
 async function runFfmpegTool(run: FfmpegToolRun): Promise<{ stdout: string; stderr: string }> {
-  const executable = resolveFfmpegExecutable(run.tool);
-  // `resolveFfmpegExecutable` answers with the BARE NAME when it found no
-  // bundled or managed runtime, which means "let PATH decide" — a real source
-  // (`ensureFfmpegRuntime` calls it `path`). Keeping the distinction lets a
-  // failure to start be reported as the missing runtime it usually is, rather
-  // than as a generic spawn error.
-  const relyingOnPath = executable === run.tool || executable === `${run.tool}.exe`;
-
+  const command = resolveFfmpegExecutable(run.tool);
+  if (run.signal?.aborted) throw new Error(`${run.tool} aborted`);
+  const readPaths = [run.dataDir];
+  if (typeof command === "string" && isAbsolute(command)) readPaths.push(command);
+  const commandRun = runMediatedCommand({
+    spawnWorker: run.spawnWorker,
+    workerId: run.workerId,
+    command,
+    args: run.args,
+    readPaths,
+    stateDirectory: run.tool === "ffmpeg",
+    timeoutMs: run.timeoutMs,
+    signal: run.signal,
+    label: run.tool,
+  });
+  if (run.tool !== "ffprobe" || !run.recovery) return commandRun;
+  // No probe disposer exists. When every free slot is pending, the next
+  // real probe on this ID tests admission. A WAV sweep cannot clear it.
   try {
-    return await runMediatedCommand({
-      spawnWorker: run.spawnWorker,
-      workerId: run.workerId,
-      command: executable,
-      args: run.args,
-      env: ffmpegRuntimeLibraryEnv(executable),
-      readPaths: [...(relyingOnPath ? [] : [executable]), ...(run.readPaths ?? [])],
-      writePaths: run.writePaths,
-      timeoutMs: run.timeoutMs,
-      signal: run.signal,
-      label: run.tool,
-    });
-  } catch (err) {
-    // Only a START failure becomes "please install FFmpeg". A tool that ran
-    // and exited non-zero has already given its own verdict, and overwriting
-    // it here would report a corrupt input file as a missing runtime.
-    if (err instanceof MediatedSpawnStartError && relyingOnPath) {
-      throw new Error(missingFfmpegMessage(run.tool));
-    }
-    throw err;
+    const result = await commandRun;
+    run.recovery.probePending = false;
+    return result;
+  } catch (error) {
+    if (!(error instanceof FfmpegSealMismatchError)) run.recovery.probePending = true;
+    throw error;
   }
 }
 
@@ -617,6 +593,8 @@ export async function runFfprobeDurationSec(
   inputPath: string,
   opts: {
     workerId: string;
+    recovery?: WorkerSlotRecovery;
+    dataDir: string;
     spawnWorker: NonNullable<HostPluginContext["hostApi"]["spawnWorker"]>;
     signal?: AbortSignal;
     timeoutMs?: number;
@@ -624,6 +602,7 @@ export async function runFfprobeDurationSec(
 ): Promise<number> {
   const { stdout } = await runFfmpegTool({
     tool: "ffprobe",
+    recovery: opts.recovery,
     args: [
       "-v",
       "error",
@@ -637,7 +616,7 @@ export async function runFfprobeDurationSec(
     ],
     workerId: opts.workerId,
     spawnWorker: opts.spawnWorker,
-    readPaths: [inputPath],
+    dataDir: opts.dataDir,
     timeoutMs: opts.timeoutMs ?? STAGED_UPLOAD_FFPROBE_TIMEOUT_MS,
     signal: opts.signal,
   });
@@ -648,17 +627,60 @@ export async function runFfprobeDurationSec(
   return duration;
 }
 
+interface SegmenterOptions {
+  deferCleanup?: () => void;
+  workerId: string;
+  dataDir: string;
+  spawnWorker: NonNullable<HostPluginContext["hostApi"]["spawnWorker"]>;
+  publishWorkerOutput: NonNullable<PluginHostApi["publishWorkerOutput"]>;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
 export async function runFfmpegSegmenter(
-  inputPath: string,
-  outputPattern: string,
-  opts: {
-    workerId: string;
-    spawnWorker: NonNullable<HostPluginContext["hostApi"]["spawnWorker"]>;
-    signal?: AbortSignal;
-    timeoutMs?: number;
-  },
+  inputPath: string, segmentDir: string, opts: SegmenterOptions,
 ): Promise<void> {
-  await runFfmpegTool({
+  if (!opts.publishWorkerOutput) throw new FfmpegUploadError("ffmpeg-worker-unavailable");
+  if (!/^meeting-ffmpeg-[0-9]+$/u.test(opts.workerId)) throw new Error("Invalid FFmpeg worker id");
+  opts.signal?.throwIfAborted();
+  async function cleanup(): Promise<void> {
+    try {
+      // Even a partial decode can leave files missing from the output list.
+      await disposeFfmpegSegments(opts.spawnWorker, opts.workerId);
+    } catch (error) {
+      opts.deferCleanup?.();
+      opts.signal?.throwIfAborted();
+      throw error;
+    }
+  }
+
+  try {
+    await decodeAndPublish(inputPath, segmentDir, opts);
+  } catch (error) {
+    // Ave rejected the seal before launch. There is no partial output to dispose.
+    if (error instanceof FfmpegSealMismatchError) throw error;
+    if (error instanceof MediatedCommandStoppedError) {
+      // stop() detached the exit listener without confirming release of the ID.
+      opts.deferCleanup?.();
+    } else {
+      await cleanup().catch(() => { /* preserve the original failure */ });
+    }
+    throw error;
+  }
+  await cleanup();
+}
+
+async function decodeAndPublish(
+  inputPath: string, segmentDir: string,
+  opts: SegmenterOptions,
+): Promise<void> {
+  // AVE_WORKER_STATE_DIR is injected into the environment, not expanded
+  // in argv. Use the sibling layout documented by PluginWorkerSpec.
+  const stateDir = join(dirname(opts.dataDir), "workers", opts.workerId);
+  // Ave keeps the source. Reuse names in this exclusive slot and collect only
+  // the files FFmpeg lists on stdout for this invocation, never stale files.
+  const outputPattern = join(stateDir, "segment-%05d.wav");
+  const { stdout } = await runFfmpegTool({
     tool: "ffmpeg",
     args: [
       "-nostdin",
@@ -687,17 +709,31 @@ export async function runFfmpegSegmenter(
       String(STAGED_UPLOAD_SEGMENT_SEC),
       "-reset_timestamps",
       "1",
+      "-segment_list_type",
+      "flat",
+      "-segment_list",
+      "pipe:1",
       outputPattern,
     ],
     workerId: opts.workerId,
     spawnWorker: opts.spawnWorker,
-    readPaths: [inputPath],
-    // The segmenter writes `segment-%05d.wav` into this directory, so the
-    // DIRECTORY is the grant — the files do not exist yet to be named.
-    writePaths: [dirname(outputPattern)],
+    dataDir: opts.dataDir,
     timeoutMs: opts.timeoutMs ?? STAGED_UPLOAD_FFMPEG_TIMEOUT_MS,
     signal: opts.signal,
   });
+
+  // Even 481 names with CRLF fit in the runner's 10,000-character window.
+  const limit = Math.ceil(STAGED_UPLOAD_MAX_DURATION_SEC / STAGED_UPLOAD_SEGMENT_SEC) + 1;
+  const names = stdout.trimEnd().split(/\r?\n/u);
+  if (names.length > limit || names.some((name, i) => name !== "segment-" + String(i).padStart(5, "0") + ".wav")) {
+    throw new FfmpegUploadError("ffmpeg-invalid-segments", "Invalid FFmpeg segment list");
+  }
+  const destination = relative(opts.dataDir, segmentDir).split(sep).join("/");
+  for (const name of names) {
+    opts.signal?.throwIfAborted();
+    await opts.publishWorkerOutput(destination + "/" + name, opts.workerId, name);
+    opts.signal?.throwIfAborted();
+  }
 }
 
 
@@ -1226,67 +1262,6 @@ export default async function createPlugin(context: HostPluginContext) {
     invalidate("meeting.summary.created", payload);
     raiseSummaryAlert(payload);
   };
-  ffmpegManagedPlatformDir = managedFfmpegPlatformDir(context.pluginDataDir);
-
-  // Unset until the first check is scheduled. NOT scheduled here: this factory
-  // also runs for a replacement generation that is still preparing, and the
-  // host refuses `spawnWorker` and `hostFetch` to that generation
-  // (`plugin_hostapi_denied`, "unavailable while a replacement generation is
-  // preparing") — every boot logged two WARN lines for a check that could not
-  // run yet. The check starts from `onPublished`, or from the first use that
-  // needs the runtime, whichever comes first.
-  let ffmpegRuntimeReady: Promise<unknown> | undefined;
-  const scheduleFfmpegRuntimeCheck = () => {
-    ffmpegRuntimeReady = ensureFfmpegRuntime({
-      pluginDataDir: context.pluginDataDir,
-      pluginDistDir: __dirname,
-      // The runtime archive comes off the internet, and a plugin child has no
-      // direct egress. Bound here rather than read inside: one place decides
-      // where the plugin's network goes.
-      hostFetch: requireHostFetch(),
-      // Same rule for processes. Installing the runtime runs `tar`/`unzip`/
-      // `otool` and then the new binaries themselves; a confined child has no
-      // `child_process`, and the host is what declares the grants each of
-      // those runs gets.
-      spawnWorker: requireSpawnWorker(),
-      diagnostic,
-    }).catch((err) => {
-      const message = (err as Error).message;
-      diagnostic("warn", "meeting_ffmpeg_runtime.unavailable", {
-        platform: FFMPEG_VENDOR_PLATFORM,
-        error: message,
-      });
-      throw err;
-    });
-    void ffmpegRuntimeReady.catch(() => { /* reported to stderr */ });
-  };
-  const requireFfmpegRuntime = async () => {
-    // A tool can be called after publication but before `onPublished` ran.
-    if (!ffmpegRuntimeReady) scheduleFfmpegRuntimeCheck();
-    const attempt = ffmpegRuntimeReady;
-    try {
-      await attempt;
-    } catch {
-      // One retry per failed attempt: the first caller to see the failure
-      // schedules it, and a concurrent caller joins that retry rather than
-      // starting a second install. (ensureFfmpegRuntime coalesces as well.)
-      if (ffmpegRuntimeReady === attempt) scheduleFfmpegRuntimeCheck();
-      await ffmpegRuntimeReady;
-    }
-  };
-  if (process.env.VITEST === "true") {
-    // Settled, so neither `onPublished` nor a first use schedules a check.
-    ffmpegRuntimeReady = Promise.resolve();
-    diagnostic("info", "meeting_ffmpeg_runtime.skipped", {
-      reason: "vitest",
-      platform: FFMPEG_VENDOR_PLATFORM,
-    });
-  }
-  /** Start the check once the generation is live. Not awaited: it may download. */
-  const warmFfmpegRuntime = () => {
-    if (!ffmpegRuntimeReady) scheduleFfmpegRuntimeCheck();
-  };
-
   // §9.2 Track B: configSchema-declared keys 는 호스트의 `hostApi.config.get`
   // accessor 로 읽는다. 과거 코드는 존재하지 않는 `hostApi.getConfig` 를
   // 가리키고 있어 (호스트 SDK 의 실제 surface 는 `hostApi.config.{get,set,onChange}`)
@@ -1823,10 +1798,28 @@ export default async function createPlugin(context: HostPluginContext) {
   const waitForSttLeaseRelease = async (sessionId: string): Promise<void> => {
     await Promise.all(pendingSttLeaseReleases.get(sessionId) ?? []);
   };
+  // Upload handlers publish one sanitized snapshot after cleanup. Recording
+  // errors still use the recorder and provider notifications below.
+  const uploadSessions = new Map<string, AbortController>();
+
+  function reserveUpload(sessionId: string) {
+    const controller = new AbortController();
+    activeSessions.add(sessionId);
+    uploadSessions.set(sessionId, controller);
+    return controller;
+  }
+
+  // Only the upload's finally releases the id, even after cancellation.
+  function releaseUpload(sessionId: string) {
+    activeSessions.delete(sessionId);
+    uploadSessions.delete(sessionId);
+  }
+
   async function sttProviderFactory(
     { sessionId, signal }: { sessionId: string; signal: AbortSignal },
   ): Promise<import("./providers.js").SttProvider> {
     if (sttBaseUrlInvalidReason) {
+      if (uploadSessions.has(sessionId)) throw new UploadError("stt-endpoint-invalid");
       invalidate("meeting.error", {
         sessionId,
         reason: `stt-base-url-invalid:${sttBaseUrlInvalidReason}`,
@@ -1860,6 +1853,7 @@ export default async function createPlugin(context: HostPluginContext) {
     if (sttKeySource === "plugin") {
       const currentPluginSttApiKey = await readPluginSttApiKey();
       if (!currentPluginSttApiKey) {
+        if (uploadSessions.has(sessionId)) throw new UploadError("stt-key-unavailable");
         invalidate("meeting.error", {
           sessionId,
           reason: "stt-key-unavailable:plugin-stt-key-missing",
@@ -1867,6 +1861,7 @@ export default async function createPlugin(context: HostPluginContext) {
         throw new Error("Cannot start meeting: STT key unavailable (plugin sttApiKey is not configured)");
       }
       if (looksLikeEndpointUrlSecret(currentPluginSttApiKey)) {
+        if (uploadSessions.has(sessionId)) throw new UploadError("stt-key-is-url");
         invalidate("meeting.error", {
           sessionId,
           reason: "stt-key-unavailable:plugin-stt-key-is-url",
@@ -1883,6 +1878,7 @@ export default async function createPlugin(context: HostPluginContext) {
     const resolver = hostApi.resolveApiKey;
 
     if (typeof resolver !== "function") {
+      if (uploadSessions.has(sessionId)) throw new UploadError("stt-key-unavailable");
       invalidate("meeting.error", {
         sessionId,
         reason: "stt-key-unavailable:no-host-resolveApiKey",
@@ -1893,6 +1889,7 @@ export default async function createPlugin(context: HostPluginContext) {
     // vendor is omitted — host maps to user's active LLM provider (#955).
     const handle = await resolver({ purpose: "stt", exposure: "lease", signal });
     if (!handle.ok) {
+      if (uploadSessions.has(sessionId)) throw new UploadError("stt-key-unavailable");
       invalidate("meeting.error", {
         sessionId,
         reason: `stt-key-unavailable:${handle.reason}`,
@@ -1948,6 +1945,7 @@ export default async function createPlugin(context: HostPluginContext) {
         });
         releaseOnce();
         await waitForSttLeaseRelease(sessionId);
+        if (uploadSessions.has(sessionId)) throw new UploadError("stt-endpoint-invalid");
         throw new Error(`Cannot start meeting: host STT endpoint invalid (${validated.error})`);
       }
     }
@@ -2015,31 +2013,6 @@ export default async function createPlugin(context: HostPluginContext) {
   const activeSessions = new Set<string>();
   const stagedUploads = new Map<string, StagedUploadState>();
   /**
-   * The mediated spawn, or a refusal.
-   *
-   * Read at the CALL SITE rather than captured once at activation, so a host
-   * that publishes the member gets it and one that does not gets a message
-   * naming the version rather than a `TypeError`. There is no other branch on
-   * purpose: reaching for `child_process.spawn` here would restore the ambient
-   * reach the member exists to remove, on exactly the hosts least able to
-   * contain it.
-   */
-  /**
-   * The mediated egress, or a refusal — the same shape as
-   * {@link requireSpawnWorker} and for the same reason. A direct-socket branch
-   * here would be direct egress, which is the whole of ambient axis 1.
-   */
-  function requireHostFetch(): NonNullable<HostPluginContext["hostApi"]["hostFetch"]> {
-    const hostFetch = hostApi.hostFetch;
-    if (!hostFetch) {
-      throw new Error(
-        "[meeting] requires a host with hostApi.hostFetch to install the FFmpeg runtime; host-mediated egress is not optional.",
-      );
-    }
-    return hostFetch.bind(hostApi);
-  }
-
-  /**
    * Opening a link in the user's browser, through the host.
    *
    * The plugin used to reach `shell.openExternal` by resolving the `electron`
@@ -2061,7 +2034,8 @@ export default async function createPlugin(context: HostPluginContext) {
   function requireSpawnWorker(): NonNullable<HostPluginContext["hostApi"]["spawnWorker"]> {
     const spawnWorker = hostApi.spawnWorker;
     if (!spawnWorker) {
-      throw new Error(
+      throw new FfmpegUploadError(
+        "ffmpeg-worker-unavailable",
         "[meeting] requires a host with the spawnWorker capability to run FFmpeg. Please update Ave.",
       );
     }
@@ -2410,7 +2384,6 @@ export default async function createPlugin(context: HostPluginContext) {
   function cleanupStagedUpload(uploadId: string, opts: { abort?: boolean; reason?: string } = {}): void {
     const state = stagedUploads.get(uploadId);
     if (!state) return;
-    stagedUploads.delete(uploadId);
     if (opts.abort) {
       try { state.abortController?.abort(); } catch { /* best-effort */ }
       try { pipeline.abortSession(state.sessionId); } catch { /* best-effort */ }
@@ -2420,7 +2393,11 @@ export default async function createPlugin(context: HostPluginContext) {
         reason: opts.reason ?? "cleanup",
         status: state.status,
       });
+      // Publication can still hold the directory and finish a copy after abort.
+      // The finishing session owns both the directory and its slot until finally.
+      if (state.status === "finishing") return;
     }
+    stagedUploads.delete(uploadId);
     try {
       rmSync(state.dir, { recursive: true, force: true });
     } catch {
@@ -2435,7 +2412,12 @@ export default async function createPlugin(context: HostPluginContext) {
       cleanupStagedUpload(uploadId, { abort: true, reason: "ttl-expired" });
     }
     const protectedDirs = new Set([...stagedUploads.values()].map((state) => state.dir));
-    const removedDirs = cleanupStaleStagedUploadDirs(stagedUploadsDir, now, protectedDirs);
+    let removedDirs: number;
+    try {
+      removedDirs = cleanupStaleStagedUploadDirs(stagedUploadsDir, now, protectedDirs);
+    } catch {
+      throw new UploadError("upload-failed");
+    }
     if (removedDirs > 0) {
       diagnostic("info", "meeting_stage_upload.tmp_sweep", { removedDirs });
     }
@@ -2448,13 +2430,79 @@ export default async function createPlugin(context: HostPluginContext) {
     return false;
   }
 
-  async function runStagedUploadSession(state: StagedUploadState) {
+  // No background worker grant. Recover both slots after restart, then only
+  // slots with unconfirmed cleanup. Never sweep another upload's live slot.
+  let reservationSequence = 0;
+  const workerSlots: WorkerSlotRecovery[] = Array.from(
+    { length: STAGED_UPLOAD_MAX_ACTIVE },
+    () => ({ lastReservation: 0, probePending: false, cleanupPending: true }),
+  );
+
+  function nextWorkerSlot(): number {
+    const inUse = new Set<number>();
+    for (const active of stagedUploads.values()) {
+      if (active.workerSlot !== undefined) inUse.add(active.workerSlot);
+    }
+    return takeFfmpegWorkerSlot(inUse, workerSlots);
+  }
+
+  function recoverWorkerSlots(assigned: number): Promise<void> | undefined {
+    const spawn = requireSpawnWorker();
+    for (const [slot, recovery] of workerSlots.entries()) {
+      if (!recovery.cleanupPending || recovery.recovering) continue;
+      recovery.recovering = disposeFfmpegSegments(spawn, ffmpegWorkerId("ffmpeg", slot))
+        .then(() => { recovery.cleanupPending = false; })
+        .finally(() => { recovery.recovering = undefined; });
+      // A refusal on another slot leaves it pending. Its owner still sees the rejection.
+      if (slot !== assigned) void recovery.recovering.catch(() => {});
+    }
+    return workerSlots[assigned]?.recovering;
+  }
+
+  function createUploadFiles(bytes: Buffer) {
     try {
-      await requireFfmpegRuntime();
-      throwIfStagedUploadAborted(state);
+      const dir = mkdtempSync(join(stagedUploadsDir, STAGED_UPLOAD_DIR_PREFIX));
+      const inputPath = join(dir, "source");
+      writeFileSync(inputPath, bytes);
+      return { dir, inputPath, segmentDir: join(dir, "segments") };
+    } catch {
+      // A partial directory remains eligible for the existing stale-file sweep.
+      return null;
+    }
+  }
+
+  function failTransfer(sessionId: string) {
+    const code = "upload-failed";
+    invalidate("meeting.error", { sessionId, mode: "upload", code });
+    diagnostic("warn", code);
+    return { ok: false, error: code, code };
+  }
+
+  function failUpload(sessionId: string, error: unknown, cancelled = false) {
+    // Only local errors may claim a validation code. A rejected host call
+    // (including publication) can supply a known refusal, never display text.
+    const code = cancelled ? "upload-cancelled"
+      : error instanceof UploadError ? error.code : workerRefusalCode(error);
+    invalidate("meeting.error", { sessionId, mode: "upload", code });
+    invalidate("meeting.ended", { sessionId, cancelled: true });
+    if (cancelled) {
+      if (error instanceof MediatedCommandStoppedError) throw error;
+      throw new Error("upload aborted");
+    }
+    diagnostic("warn", code);
+    return { ok: false, error: code, code, ...(code === "file-too-large" && { maxBytes: STT_AUDIO_MAX_BYTES }) };
+  }
+
+  async function runStagedUploadSession(state: StagedUploadState) {
+    state.abortController = reserveUpload(state.sessionId);
+    try {
+      // Choose from the slots free now, and reserve before another finish can run.
+      const workerSlot = nextWorkerSlot();
+      state.workerSlot = workerSlot;
+      const recovery = workerSlots[workerSlot]!;
+      recovery.lastReservation = ++reservationSequence;
 
       recorder.start(state.sessionId, state.context);
-      activeSessions.add(state.sessionId);
       invalidate("meeting.started", { sessionId: state.sessionId, mode: "upload" });
       diagnostic("info", "meeting_stage_upload.finish.start", {
         sessionId: state.sessionId,
@@ -2464,14 +2512,26 @@ export default async function createPlugin(context: HostPluginContext) {
       });
 
       throwIfStagedUploadAborted(state);
+      if (!hostApi.publishWorkerOutput) throw new FfmpegUploadError("ffmpeg-worker-unavailable");
+      if (workerSlots.some((slot) => slot.cleanupPending)) {
+        try {
+          await recoverWorkerSlots(workerSlot);
+        } catch (error) {
+          throwIfStagedUploadAborted(state);
+          throw error;
+        }
+      }
+      throwIfStagedUploadAborted(state);
       const durationSec = await runFfprobeDurationSec(state.inputPath, {
-        workerId: ffmpegWorkerId("ffprobe", state.workerSlot),
+        workerId: ffmpegWorkerId("ffprobe", workerSlot),
+        recovery,
+        dataDir: context.pluginDataDir,
         spawnWorker: requireSpawnWorker(),
         signal: state.abortController?.signal,
         timeoutMs: STAGED_UPLOAD_FFPROBE_TIMEOUT_MS,
       });
       if (durationSec > STAGED_UPLOAD_MAX_DURATION_SEC) {
-        throw new Error(`재생 길이가 4시간을 초과합니다 (${Math.round(durationSec)}s)`);
+        throw new UploadError("duration-limit");
       }
       diagnostic("info", "meeting_stage_upload.probed", {
         sessionId: state.sessionId,
@@ -2481,9 +2541,12 @@ export default async function createPlugin(context: HostPluginContext) {
 
       mkdirSync(state.segmentDir, { recursive: true });
       throwIfStagedUploadAborted(state);
-      await runFfmpegSegmenter(state.inputPath, join(state.segmentDir, "segment-%05d.wav"), {
-        workerId: ffmpegWorkerId("ffmpeg", state.workerSlot),
+      await runFfmpegSegmenter(state.inputPath, state.segmentDir, {
+        workerId: ffmpegWorkerId("ffmpeg", workerSlot),
+        deferCleanup: () => { recovery.cleanupPending = true; },
+        dataDir: context.pluginDataDir,
         spawnWorker: requireSpawnWorker(),
+        publishWorkerOutput: hostApi.publishWorkerOutput.bind(hostApi),
         signal: state.abortController?.signal,
         timeoutMs: STAGED_UPLOAD_FFMPEG_TIMEOUT_MS,
       });
@@ -2502,7 +2565,7 @@ export default async function createPlugin(context: HostPluginContext) {
         const filePath = join(state.segmentDir, segmentFiles[i] ?? "");
         const segmentSize = statSync(filePath).size;
         if (segmentSize > STT_AUDIO_MAX_BYTES) {
-          throw new Error(`file-too-large: segmented audio exceeds ${STT_AUDIO_MAX_BYTES} bytes`);
+          throw new UploadError("file-too-large");
         }
         const bytes = readFileSync(filePath);
         if (bytes.length === 0) {
@@ -2528,7 +2591,6 @@ export default async function createPlugin(context: HostPluginContext) {
       });
       await releaseSessionStt(state.sessionId);
       throwIfStagedUploadAborted(state);
-      activeSessions.delete(state.sessionId);
       pushChunkLimiter.forget(state.sessionId);
       invalidate("meeting.ended", { sessionId: state.sessionId });
 
@@ -2557,7 +2619,6 @@ export default async function createPlugin(context: HostPluginContext) {
         finalSummary: final,
       };
     } catch (err) {
-      activeSessions.delete(state.sessionId);
       pushChunkLimiter.forget(state.sessionId);
 
       try {
@@ -2581,20 +2642,10 @@ export default async function createPlugin(context: HostPluginContext) {
         // Best-effort cleanup only; preserve the original failure.
       }
 
-      invalidate("meeting.error", {
-        sessionId: state.sessionId,
-        error: (err as Error).message,
-      });
-      invalidate("meeting.ended", {
-        sessionId: state.sessionId,
-        cancelled: true,
-      });
-      if (err instanceof Error && err.message.startsWith("file-too-large:")) {
-        return { ok: false, error: "file-too-large" as const, maxBytes: STT_AUDIO_MAX_BYTES };
-      }
-      throw err;
+      return failUpload(state.sessionId, err, state.abortController?.signal.aborted);
     } finally {
       cleanupStagedUpload(state.uploadId);
+      releaseUpload(state.sessionId);
     }
   }
 
@@ -2893,6 +2944,7 @@ export default async function createPlugin(context: HostPluginContext) {
   });
 
   recorder.on("error", ({ sessionId, error }) => {
+    if (uploadSessions.has(sessionId)) return;
     diagnostic("error", "meeting_pipeline_error");
     invalidate("meeting.error", { sessionId, error: (error as Error).message });
   });
@@ -3984,7 +4036,7 @@ export default async function createPlugin(context: HostPluginContext) {
         try {
           file = normaliseStagedUploadFilePayload(body.file);
         } catch (err) {
-          if (err instanceof Error && err.message.startsWith("file-too-large:")) {
+          if (err instanceof UploadError && err.code === "file-too-large") {
             return { ok: false, error: "file-too-large" as const, maxBytes: STAGED_UPLOAD_MAX_BYTES };
           }
           throw err;
@@ -3992,19 +4044,14 @@ export default async function createPlugin(context: HostPluginContext) {
         const uploadTier =
           pickLengthTier(body.lengthTier) ?? pickLengthTier(body.context?.lengthTier);
         const uploadId = randomUUID();
-        const workerSlot = takeFfmpegWorkerSlot(
-          new Set([...stagedUploads.values()].map((active) => active.workerSlot)),
-        );
-        const dir = mkdtempSync(join(stagedUploadsDir, STAGED_UPLOAD_DIR_PREFIX));
-        const inputPath = join(dir, "source");
-        const segmentDir = join(dir, "segments");
+        const files = createUploadFiles(Buffer.alloc(0));
+        if (!files) return failTransfer(body.sessionId);
+        const { dir, inputPath, segmentDir } = files;
         const fileName = safeFileName(file.name);
-        writeFileSync(inputPath, Buffer.alloc(0));
 
         const now = Date.now();
         stagedUploads.set(uploadId, {
           uploadId,
-          workerSlot,
           sessionId: body.sessionId,
           context: body.context,
           lengthTier: uploadTier,
@@ -4052,7 +4099,11 @@ export default async function createPlugin(context: HostPluginContext) {
         if (state.receivedBytes + bytes.length > state.declaredSize) {
           throw new Error("received bytes exceed declared file size");
         }
-        appendFileSync(state.inputPath, bytes);
+        try {
+          appendFileSync(state.inputPath, bytes);
+        } catch {
+          return failTransfer(state.sessionId);
+        }
         state.receivedBytes += bytes.length;
         state.lastActivityAt = Date.now();
         return {
@@ -4078,7 +4129,6 @@ export default async function createPlugin(context: HostPluginContext) {
         }
         state.lastActivityAt = Date.now();
         state.status = "finishing";
-        state.abortController = new AbortController();
         return runStagedUploadSession(state);
       },
 
@@ -4158,20 +4208,16 @@ export default async function createPlugin(context: HostPluginContext) {
             return { ok: false, error: "too-many-active-uploads", maxActive: STAGED_UPLOAD_MAX_ACTIVE };
           }
           const uploadId = randomUUID();
-          const workerSlot = takeFfmpegWorkerSlot(
-            new Set([...stagedUploads.values()].map((active) => active.workerSlot)),
-          );
-          const dir = mkdtempSync(join(stagedUploadsDir, STAGED_UPLOAD_DIR_PREFIX));
-          const inputPath = join(dir, "source");
-          const segmentDir = join(dir, "segments");
-          writeFileSync(inputPath, bytes);
+          const files = createUploadFiles(bytes);
+          if (!files) return failTransfer(body.sessionId);
+          const { dir, inputPath, segmentDir } = files;
           const now = Date.now();
           const state: StagedUploadState = {
-            uploadId, workerSlot, sessionId: body.sessionId, context: body.context,
+            uploadId, sessionId: body.sessionId, context: body.context,
             lengthTier: uploadTier, fileName, mimeType: file.mimeType,
             declaredSize: bytes.length, receivedBytes: bytes.length,
             dir, inputPath, segmentDir, createdAt: now, lastActivityAt: now,
-            status: "finishing", abortController: new AbortController(),
+            status: "finishing",
           };
           stagedUploads.set(uploadId, state);
           return runStagedUploadSession(state);
@@ -4180,24 +4226,24 @@ export default async function createPlugin(context: HostPluginContext) {
         // Open a session, push the whole file as one batch, finalise, then
         // emit the same lifecycle events as a streaming session so downstream
         // consumers (notification, task ingestion) work uniformly.
-        recorder.start(body.sessionId, body.context);
-        activeSessions.add(body.sessionId);
-        invalidate("meeting.started", { sessionId: body.sessionId, mode: "upload" });
-        diagnostic("info", "meeting_upload_file.start", {
-          sessionId: body.sessionId,
-          bytes: bytes.length,
-          fileName,
-        });
-
+        const { signal } = reserveUpload(body.sessionId);
         try {
+          recorder.start(body.sessionId, body.context);
+          invalidate("meeting.started", { sessionId: body.sessionId, mode: "upload" });
+          diagnostic("info", "meeting_upload_file.start", {
+            sessionId: body.sessionId,
+            bytes: bytes.length,
+            fileName,
+          });
+
           await pipeline.ingestAudioFile(body.sessionId, {
             bytes,
             mimeType: file.mimeType,
             fileName,
           });
-          await recorder.stop(body.sessionId, uploadTier ? { lengthTier: uploadTier } : undefined);
+          await recorder.stop(body.sessionId, { lengthTier: uploadTier, signal });
           await releaseSessionStt(body.sessionId);
-          activeSessions.delete(body.sessionId);
+          signal.throwIfAborted();
           pushChunkLimiter.forget(body.sessionId);
           invalidate("meeting.ended", { sessionId: body.sessionId });
 
@@ -4225,7 +4271,6 @@ export default async function createPlugin(context: HostPluginContext) {
             finalSummary: final,
           };
         } catch (err) {
-          activeSessions.delete(body.sessionId);
           pushChunkLimiter.forget(body.sessionId);
 
           try {
@@ -4249,18 +4294,9 @@ export default async function createPlugin(context: HostPluginContext) {
             // Best-effort cleanup only; preserve the original failure.
           }
 
-          invalidate("meeting.error", {
-            sessionId: body.sessionId,
-            error: (err as Error).message,
-          });
-          invalidate("meeting.ended", {
-            sessionId: body.sessionId,
-            cancelled: true,
-          });
-          if (err instanceof Error && err.message.startsWith("file-too-large:")) {
-            return { ok: false, error: "file-too-large" as const, maxBytes: STT_AUDIO_MAX_BYTES };
-          }
-          throw err;
+          return failUpload(body.sessionId, err, signal.aborted);
+        } finally {
+          releaseUpload(body.sessionId);
         }
       },
 
@@ -4475,6 +4511,18 @@ export default async function createPlugin(context: HostPluginContext) {
       meeting_cancel: async (payload?: unknown) => {
         const body = (payload ?? {}) as { sessionId?: string };
         assertSessionId(body.sessionId);
+        const upload = uploadSessions.get(body.sessionId);
+        if (upload) {
+          upload.abort();
+          await releaseSessionStt(body.sessionId);
+          return { ok: true };
+        }
+        // A staged upload still receiving chunks has no upload controller yet.
+        // A recording may share its session ID, so continue with the cleanup below.
+        for (const state of stagedUploads.values()) {
+          if (state.sessionId !== body.sessionId) continue;
+          cleanupStagedUpload(state.uploadId, { abort: true, reason: "session-cancel" });
+        }
         // Drop the session WITHOUT calling summaryProvider — saves LLM cost
         // when the user cancels mid-recording. Also removes the persisted
         // session JSON so the cancelled meeting doesn't show in 회의록 list.
@@ -4666,13 +4714,6 @@ export default async function createPlugin(context: HostPluginContext) {
         return newSummary;
       },
 
-    },
-
-    // Host lifecycle: runs once this generation is the active pointer, when
-    // `spawnWorker` and `hostFetch` answer. The FFmpeg check belongs here, not
-    // in the factory (see `ffmpegRuntimeReady`).
-    onPublished: () => {
-      warmFfmpegRuntime();
     },
 
     stop: async () => {
