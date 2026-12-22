@@ -19,6 +19,7 @@ import { CategoryStore } from "./persistence/categoryStore.js";
 import {
   cleanupFfmpegCache,
   disposeFfmpegSegments,
+  MediatedCommandStoppedError,
   resolveFfmpegExecutable,
   runMediatedCommand,
 } from "./ffmpegRuntime.js";
@@ -595,6 +596,7 @@ export async function runFfprobeDurationSec(
 }
 
 interface SegmenterOptions {
+  deferCleanup?: () => void;
   workerId: string;
   dataDir: string;
   spawnWorker: NonNullable<HostPluginContext["hostApi"]["spawnWorker"]>;
@@ -609,13 +611,29 @@ export async function runFfmpegSegmenter(
   if (!opts.publishWorkerOutput) throw new Error("[meeting] Please update Ave to publish FFmpeg worker output.");
   if (!/^meeting-ffmpeg-[0-9]+$/u.test(opts.workerId)) throw new Error("Invalid FFmpeg worker id");
   opts.signal?.throwIfAborted();
+  async function cleanup(): Promise<void> {
+    try {
+      // Even a partial decode can leave files missing from the output list.
+      await disposeFfmpegSegments(opts.spawnWorker, opts.workerId);
+    } catch (error) {
+      opts.deferCleanup?.();
+      opts.signal?.throwIfAborted();
+      throw error;
+    }
+  }
+
   try {
     await decodeAndPublish(inputPath, segmentDir, opts);
-  } finally {
-    // The list may be missing or incomplete. Sweep the slot independently
-    // of stdout and the cancelled upload signal, before any STT request.
-    await disposeFfmpegSegments(opts.spawnWorker, opts.workerId);
+  } catch (error) {
+    if (error instanceof MediatedCommandStoppedError) {
+      // stop() detached the exit listener without confirming release of the ID.
+      opts.deferCleanup?.();
+    } else {
+      await cleanup().catch(() => { /* preserve the original failure */ });
+    }
+    throw error;
   }
+  await cleanup();
 }
 
 async function decodeAndPublish(
@@ -2349,13 +2367,15 @@ export default async function createPlugin(context: HostPluginContext) {
     return false;
   }
 
-  // No background worker grant. Recover all slots on the first upload tool
-  // call after restart, sharing the barrier so no sweep races a live decode.
+  // No background worker grant. Recover both slots after restart, then only
+  // slots with unconfirmed cleanup. Never sweep another upload's live slot.
+  const pendingRecovery = new Set(Array.from({ length: STAGED_UPLOAD_MAX_ACTIVE }, (_, slot) => slot));
   let recovery: Promise<void> | undefined;
   async function recoverWorkerSlots(): Promise<void> {
     const spawn = requireSpawnWorker();
-    for (let slot = 0; slot < STAGED_UPLOAD_MAX_ACTIVE; slot++) {
+    for (const slot of pendingRecovery) {
       await disposeFfmpegSegments(spawn, ffmpegWorkerId("ffmpeg", slot));
+      pendingRecovery.delete(slot);
     }
   }
 
@@ -2375,11 +2395,15 @@ export default async function createPlugin(context: HostPluginContext) {
 
       throwIfStagedUploadAborted(state);
       if (!hostApi.publishWorkerOutput) throw new Error("[meeting] Please update Ave to publish FFmpeg worker output.");
-      recovery ??= recoverWorkerSlots().catch((error) => {
-        recovery = undefined;
-        throw error;
-      });
-      await recovery;
+      if (pendingRecovery.size) {
+        recovery ??= recoverWorkerSlots().finally(() => { recovery = undefined; });
+        try {
+          await recovery;
+        } catch (error) {
+          throwIfStagedUploadAborted(state);
+          throw error;
+        }
+      }
       throwIfStagedUploadAborted(state);
       const durationSec = await runFfprobeDurationSec(state.inputPath, {
         workerId: ffmpegWorkerId("ffprobe", state.workerSlot),
@@ -2401,6 +2425,7 @@ export default async function createPlugin(context: HostPluginContext) {
       throwIfStagedUploadAborted(state);
       await runFfmpegSegmenter(state.inputPath, state.segmentDir, {
         workerId: ffmpegWorkerId("ffmpeg", state.workerSlot),
+        deferCleanup: () => { pendingRecovery.add(state.workerSlot); },
         dataDir: context.pluginDataDir,
         spawnWorker: requireSpawnWorker(),
         publishWorkerOutput: hostApi.publishWorkerOutput.bind(hostApi),

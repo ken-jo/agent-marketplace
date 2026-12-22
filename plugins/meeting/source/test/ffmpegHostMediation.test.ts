@@ -30,7 +30,7 @@ function makeHandle(): Handle {
   return {
     control: "output-only-v1",
     pid: 4242,
-    stop: vi.fn(),
+    stop: vi.fn(() => { stdout.length = exit.length = 0; }),
     onStdout: (listener) => { stdout.push(listener); },
     onStderr: () => {},
     onExit: (listener) => { exit.push(listener); },
@@ -224,18 +224,37 @@ describe("dependency workers", () => {
     }
   });
 
-  it("waits for cancelled FFmpeg to exit before starting the slot disposer", async () => {
+  it("rejects a cancelled decode without waiting for an exit after stop", async () => {
+    vi.useFakeTimers();
     const controller = new AbortController();
     const { spawnWorker, specs, handle } = stubSpawn(() => controller.abort());
     const pending = runFfmpegSegmenter("in.m4a", "segments", {
       workerId: "meeting-ffmpeg-0", dataDir: tmpdir(), spawnWorker,
       publishWorkerOutput: vi.fn(), signal: controller.signal,
     });
-    await vi.waitFor(() => expect(handle.stop).toHaveBeenCalledOnce());
+    const result = vi.fn();
+    void pending.catch(result);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(handle.stop).toHaveBeenCalledOnce();
+    expect(result).toHaveBeenCalledWith(expect.objectContaining({ message: "ffmpeg aborted" }));
     expect(specs).toHaveLength(1);
-    handle.emitExit(null);
-    await expect(pending).rejects.toThrow(/aborted/);
-    expect(specs[1]).toMatchObject({ command: process.execPath, workerId: "meeting-ffmpeg-0" });
+  });
+
+  it.each(["publication", "cleanup"])("preserves cancellation during %s when cleanup is refused", async (phase) => {
+    const controller = new AbortController();
+    const { spawnWorker } = stubSpawn((h) => { h.emitStdout("segment-00000.wav\n"); h.emitExit(0); });
+    const pending = runFfmpegSegmenter("in.m4a", "segments", {
+      workerId: "meeting-ffmpeg-0", dataDir: tmpdir(), spawnWorker, signal: controller.signal,
+      publishWorkerOutput: async () => {
+        spawnWorker.mockImplementationOnce(async () => {
+          if (phase === "cleanup") controller.abort();
+          throw new Error("worker-already-running");
+        });
+        if (phase === "publication") controller.abort();
+      },
+    });
+    await expect(pending).rejects.toThrow(/abort/i);
+    expect(spawnWorker).toHaveBeenCalledTimes(2);
   });
 
   it("rejects an invalid list before publishing even its first segment", async () => {

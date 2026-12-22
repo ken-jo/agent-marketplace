@@ -106,13 +106,13 @@ function makeContext(opts: {
   };
 }
 
-function uploadWorker(root: string, count: number, failDecode = false) {
+function uploadWorker(root: string, count: number, decode: "exit" | "fail" | "hold" = "exit") {
   return vi.fn(async (spec: PluginWorkerSpec): Promise<SpawnedPluginWorker> => {
     const stdout: Array<(chunk: string) => void> = [];
     const exit: Array<(info: { code: number | null; signal: NodeJS.Signals | null; reason: "exited" }) => void> = [];
     const worker: SpawnedPluginWorker = {
       control: "output-only-v1", pid: 12345,
-      stop: async () => {},
+      stop: () => { stdout.length = exit.length = 0; },
       onStdout: (listener) => { stdout.push(listener); },
       onStderr: () => {},
       onExit: (listener) => { exit.push(listener); },
@@ -160,7 +160,8 @@ function uploadWorker(root: string, count: number, failDecode = false) {
           for (const listener of stdout) listener("segment-" + number + ".wav\n");
         }
       }
-      const code = failDecode && spec.workerId.includes("ffmpeg") ? 1 : 0;
+      if (decode === "hold" && spec.workerId.includes("ffmpeg")) return;
+      const code = decode === "fail" && spec.workerId.includes("ffmpeg") ? 1 : 0;
       for (const listener of exit) listener({ code, signal: null, reason: "exited" });
     }, 0);
     return worker;
@@ -258,10 +259,57 @@ describe("STT key resolution — resolveApiKey contract", () => {
     }
   });
 
+  it("recovers a cancelled decode after Ave releases the worker ID", async () => {
+    const resolveApiKey = vi.fn();
+    const { root, context } = makeContext({ resolveApiKey });
+    context.pluginDataDir = join(root, "data");
+    const fetch = vi.fn();
+    const publish = vi.fn();
+    context.hostApi.hostFetch = fetch;
+    context.hostApi.publishWorkerOutput = publish;
+    const spawn = uploadWorker(root, 1, "hold");
+    const partial = join(root, "workers", "meeting-ffmpeg-0", "segment-00000.wav");
+    let slot: "free" | "reserved" | "released" = "free";
+    context.hostApi.spawnWorker = async (spec) => {
+      if (slot === "released" && spec.workerId.includes("ffprobe")) throw new Error("reached next probe");
+      if (slot === "reserved" && spec.workerId === "meeting-ffmpeg-0") throw new Error("worker-already-running");
+      if (spec.command !== process.execPath && spec.workerId === "meeting-ffmpeg-0") slot = "reserved";
+      return spawn(spec);
+    };
+    const plugin = await createPlugin(context);
+    async function stage(sessionId: string) {
+      const { uploadId } = await plugin.handlers.meeting_stage_upload_begin({
+        sessionId, file: { name: "audio.wav", size: 1 },
+      }) as { uploadId: string };
+      await plugin.handlers.meeting_stage_upload_chunk({ uploadId, offset: 0, bytesBase64: "AQ==" });
+      return { uploadId };
+    }
+    try {
+      const upload = await stage("cancel-decode");
+      const pending = plugin.handlers.meeting_stage_upload_finish(upload);
+      await vi.waitFor(() => expect(existsSync(partial)).toBe(true));
+      await plugin.handlers.meeting_stage_upload_cancel(upload);
+      await expect(pending).rejects.toThrow("ffmpeg aborted");
+      await expect(plugin.handlers.meeting_stage_upload_finish(await stage("busy"))).rejects.toThrow(/worker-already-running/);
+      expect(existsSync(partial)).toBe(true);
+      // Stop at the next probe so a fresh decode cannot overwrite the evidence.
+      slot = "released";
+      await expect(plugin.handlers.meeting_stage_upload_finish(await stage("retry"))).rejects.toThrow(/reached next probe/);
+      expect(existsSync(partial)).toBe(false);
+      expect(publish).not.toHaveBeenCalled();
+      expect(resolveApiKey).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+      expect(readdirSync(join(context.pluginDataDir, "staged-uploads"))).toEqual([]);
+    } finally {
+      await plugin.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 15_000);
+
   it("disposes partial output when FFmpeg fails without a usable list", async () => {
     const { root, context } = makeContext({});
     context.pluginDataDir = join(root, "data");
-    context.hostApi.spawnWorker = uploadWorker(root, 2, true);
+    context.hostApi.spawnWorker = uploadWorker(root, 2, "fail");
     const publish = vi.fn();
     context.hostApi.publishWorkerOutput = publish;
     const plugin = await createPlugin(context);

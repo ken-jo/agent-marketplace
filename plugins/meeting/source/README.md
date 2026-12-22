@@ -39,7 +39,9 @@ Ave #1124 supports sealed dependency commands on Windows only. On Linux and macO
 
 The worker reads staged input under Meeting data and writes WAV files in its private state directory. After FFmpeg exits successfully, Meeting calls `publishWorkerOutput` for each segment listed by that run. Ave atomically copies each file into the staged upload and leaves the source in worker state. Cancellation keeps the directory and worker slot reserved until any pending copy settles.
 
-Before transcription, a host-supervised Node worker in the same slot deletes numbered segment WAVs. It also runs on decode or publication failure and cancellation. It uses only the slot's private state grant. Meeting has no background worker permission, so the first segmented upload after restart sweeps both slots before decoding to recover from an interrupted run. If the host refuses cleanup, the upload fails and files may remain until recovery succeeds.
+Before transcription, a host-supervised Node worker deletes numbered segment WAVs using only the slot's private state grant. It also runs after a failed decode or publication and after a cancelled copy settles.
+
+Cancelling an active decode requests a stop and returns the cancellation immediately. Ave may still hold the worker ID. Meeting retries cleanup on the next segmented upload, before probing. If Ave refuses cleanup, that upload fails before transcription and the slot stays pending for another attempt. Meeting has no background worker permission, so WAVs may remain until a later upload succeeds in cleaning the slot. The first segmented upload after restart checks both slots.
 
 ## 제공 Extension API
 

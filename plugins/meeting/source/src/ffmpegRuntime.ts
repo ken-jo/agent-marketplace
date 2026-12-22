@@ -82,6 +82,9 @@ export async function disposeFfmpegSegments(spawnWorker: MediatedSpawn, workerId
   });
 }
 
+// Ave drops the exit subscription on stop. The worker ID may still be reserved.
+export class MediatedCommandStoppedError extends Error {}
+
 export class MediatedSpawnStartError extends Error {
   constructor(command: string, cause: unknown) {
     super(`${command} failed to start: ${cause instanceof Error ? cause.message : String(cause)}`);
@@ -125,6 +128,7 @@ export async function runMediatedCommand(
       allowWritePaths: [],
     });
   } catch (err) {
+    if (run.signal?.aborted) throw new Error(`${label} aborted`);
     throw new MediatedSpawnStartError(label, err);
   }
 
@@ -138,38 +142,22 @@ export async function runMediatedCommand(
       clearTimeout(timer);
       run.signal?.removeEventListener("abort", abort);
       if (err) {
-        // Stopped rather than left running: a rejection that leaves the
-        // process alive turns a timeout into a leak the caller cannot see.
-        if (!stopping) {
-          try { handle.stop(); } catch { /* already gone */ }
-        }
+        try { handle.stop(); } catch { /* already gone */ }
         fail(err);
         return;
       }
       settle({ stdout, stderr });
     };
-    const abort = () => stop(new Error(`${label} aborted`));
-    // stop() only requests termination. A disposer that reuses the same
-    // state directory must wait for exit before it can acquire the slot.
-    let stopping: Error | undefined;
-    function stop(reason: Error): void {
-      if (settled || stopping) return;
-      if (!run.stateDirectory) return finish(reason);
-      stopping = reason;
-      clearTimeout(timer);
-      timer = setTimeout(() => finish(reason), 10_000);
-      try { handle.stop(); } catch { finish(reason); }
-    }
-    let timer = setTimeout(
-      () => stop(new Error(`${label} timed out after ${run.timeoutMs}ms`)),
+    const abort = () => finish(new MediatedCommandStoppedError(`${label} aborted`));
+    const timer = setTimeout(
+      () => finish(new MediatedCommandStoppedError(`${label} timed out after ${run.timeoutMs}ms`)),
       run.timeoutMs,
     );
     if (handle.control !== "output-only-v1") { finish(new Error("Unexpected worker control mode")); return; }
     handle.onStdout((chunk) => { stdout = `${stdout}${chunk}`.slice(-10_000); });
     handle.onStderr((chunk) => { stderr = `${stderr}${chunk}`.slice(-10_000); });
     handle.onExit(({ code }) => {
-      if (stopping) finish(stopping);
-      else if (code === 0) finish();
+      if (code === 0) finish();
       else finish(new Error(`${label} exited with code ${code}: ${stderr.trim().slice(0, 500)}`));
     });
     if (!settled) {
