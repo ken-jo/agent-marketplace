@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, opendirSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import type { PluginWorkerSpec, SpawnedPluginWorker } from "@ave/plugin-contract";
 
@@ -22,41 +22,6 @@ export function resolveFfmpegExecutable(tool: Tool): PluginWorkerSpec["command"]
   }
   // Never retry on PATH after a host refusal, including a failed seal.
   return { dependency: "ffmpeg", executable: tool };
-}
-
-/** One successful sweep per data root. A failed or interrupted pass can resume next start. */
-export function cleanupFfmpegCache(data: string): void {
-  const marker = join(data, ".ffmpeg-cache-cleaned-v1");
-  const stat = (path: string) => lstatSync(path, { throwIfNoEntry: false });
-  if (!stat(data)?.isDirectory()) throw new Error("Invalid Meeting data directory");
-  if (stat(marker)?.isFile()) return;
-
-  let remaining = 4096;
-  function remove(path: string, depth: number): void {
-    if (--remaining < 0 || depth > 16) throw new Error("FFmpeg cleanup limit");
-    const entry = stat(path);
-    if (!entry) return;
-    if (entry.isSymbolicLink() || entry.isFile()) {
-      unlinkSync(path);
-      return;
-    }
-    if (!entry.isDirectory()) throw new Error("Unexpected FFmpeg cache entry");
-    const dir = opendirSync(path);
-    try {
-      for (let child = dir.readSync(); child; child = dir.readSync()) {
-        remove(join(path, child.name), depth + 1);
-      }
-    } finally {
-      dir.closeSync();
-    }
-    rmdirSync(path);
-  }
-
-  const vendor = join(data, "vendor");
-  if (stat(vendor)?.isDirectory()) remove(join(vendor, "ffmpeg"), 0);
-  remove(join(data, "_downloads"), 0);
-  remove(join(data, "_staging"), 0);
-  writeFileSync(marker, "", { flag: "wx", mode: 0o600 });
 }
 
 // Only the worker can write its state. Run fixed code under the same host

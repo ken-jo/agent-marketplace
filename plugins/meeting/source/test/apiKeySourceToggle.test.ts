@@ -375,7 +375,6 @@ describe("STT key resolution — resolveApiKey contract", () => {
       }
       context.hostApi.spawnWorker = uploadWorker(root, 1);
       const restarted = await createPlugin(context);
-      await restarted.onPublished();
       const stagedBytes = Buffer.alloc(26 * 1024 * 1024);
       const begin = await restarted.handlers.meeting_stage_upload_begin({
         sessionId: "staged-26mb", file: { name: "long.wav", size: stagedBytes.length },

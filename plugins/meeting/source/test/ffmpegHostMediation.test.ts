@@ -1,10 +1,9 @@
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi, afterEach } from "vitest";
 import {
-  cleanupFfmpegCache,
   MediatedSpawnStartError,
   resolveFfmpegExecutable,
   runMediatedCommand,
@@ -280,57 +279,6 @@ describe("dependency workers", () => {
     await expect(runFfmpegSegmenter("in.m4a", "segments", {
       workerId: "meeting-ffmpeg-0", dataDir: tmpdir(), spawnWorker, publishWorkerOutput: vi.fn(),
     })).rejects.toThrow(/exited with code 1/u);
-  });
-});
-
-describe("FFmpeg cache cleanup", () => {
-  it("keeps the live upload and follows neither nested links nor a linked vendor parent", () => {
-    const data = mkdtempSync(join(tmpdir(), "meeting-clean-"));
-    try {
-      const uploads = join(data, "staged-uploads");
-      mkdirSync(join(uploads, "ffmpeg"), { recursive: true });
-      writeFileSync(join(uploads, "ffmpeg", "source"), "recording");
-      const link = (to: string) => symlinkSync(uploads, to, process.platform === "win32" ? "junction" : "dir");
-      link(join(data, "vendor"));
-      mkdirSync(join(data, "_downloads"));
-      link(join(data, "_downloads", "nested"));
-      link(join(data, "_staging"));
-      cleanupFfmpegCache(data);
-      expect(readFileSync(join(uploads, "ffmpeg", "source"), "utf8")).toBe("recording");
-      expect(readdirSync(data).sort()).toEqual([".ffmpeg-cache-cleaned-v1", "staged-uploads", "vendor"]);
-    } finally {
-      rmSync(data, { recursive: true, force: true });
-    }
-  });
-
-  it("retries a depth-limited sweep on the next publication", () => {
-    const data = mkdtempSync(join(tmpdir(), "meeting-clean-"));
-    try {
-      const deep = join(data, "_staging", ...Array<string>(18).fill("d"));
-      mkdirSync(deep, { recursive: true });
-      expect(() => cleanupFfmpegCache(data)).toThrow(/cleanup limit/);
-      rmSync(dirname(dirname(deep)), { recursive: true });
-      cleanupFfmpegCache(data);
-      expect(readdirSync(data)).toEqual([".ffmpeg-cache-cleaned-v1"]);
-    } finally {
-      rmSync(data, { recursive: true, force: true });
-    }
-  });
-
-  it("removes the runtime once and preserves other vendor data", () => {
-    const data = mkdtempSync(join(tmpdir(), "meeting-clean-"));
-    try {
-      const vendor = join(data, "vendor");
-      mkdirSync(join(vendor, "ffmpeg", "bin"), { recursive: true });
-      writeFileSync(join(vendor, "other"), "keep");
-      cleanupFfmpegCache(data);
-      expect(readdirSync(vendor)).toEqual(["other"]);
-      mkdirSync(join(vendor, "ffmpeg"));
-      cleanupFfmpegCache(data);
-      expect(readdirSync(vendor).sort()).toEqual(["ffmpeg", "other"]);
-    } finally {
-      rmSync(data, { recursive: true, force: true });
-    }
   });
 });
 

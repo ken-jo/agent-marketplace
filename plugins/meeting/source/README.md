@@ -29,6 +29,8 @@ bun run clean
 
 Ave installs the pinned FFmpeg and FFprobe pair from `runtimeDependencies` during installation or update. The host verifies the archive size, SHA-256 and library layout. License files stay with the binaries in the sealed root.
 
+Meeting leaves older installer caches in place. Upgrading does not scan or delete `vendor/ffmpeg`, `_downloads` or `_staging` under the plugin data directory.
+
 | Platform | Builds for x64 and arm64 | Archive license |
 | --- | --- | --- |
 | Windows | [BtbN shared](https://github.com/BtbN/FFmpeg-Builds/releases/tag/autobuild-2026-09-30-13-08) | LGPL v3 |

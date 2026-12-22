@@ -4,7 +4,7 @@
 
 - Require Ave 0.17.0 and protocol 5. Sealed FFmpeg launch requires Windows. Linux and macOS need explicitly configured host tools.
 - Keep staged input read-only for workers. After exit, Ave publishes copies of the listed audio segments and retains the originals in the worker slot.
-- Retire the startup installer and its network and background worker permissions. Clean up obsolete cache directories on publication.
+- Retire the startup installer and its network and background worker permissions. Leave legacy FFmpeg caches intact on upgrade.
 
 ## [0.10.5]
 

@@ -17,7 +17,6 @@ import { SessionStore, type PersistedSession } from "./persistence/sessionStore.
 import { PrepStore } from "./persistence/prepStore.js";
 import { CategoryStore } from "./persistence/categoryStore.js";
 import {
-  cleanupFfmpegCache,
   disposeFfmpegSegments,
   MediatedCommandStoppedError,
   resolveFfmpegExecutable,
@@ -4611,15 +4610,6 @@ export default async function createPlugin(context: HostPluginContext) {
         return newSummary;
       },
 
-    },
-
-    // A preparing replacement must not touch the active generation's cache.
-    onPublished: () => {
-      try {
-        cleanupFfmpegCache(context.pluginDataDir);
-      } catch {
-        diagnostic("warn", "meeting_ffmpeg_cache.cleanup_failed");
-      }
     },
 
     stop: async () => {
