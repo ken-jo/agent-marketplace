@@ -24,7 +24,7 @@ import {
   resolveFfmpegExecutable,
   runMediatedCommand,
 } from "./ffmpegRuntime.js";
-import { isUploadErrorCode } from "./uploadErrors.js";
+import { UploadError, workerRefusalCode } from "./uploadErrors.js";
 import { normalizeSessionCategory, projectSessionMetadata } from "./persistence/sessionMetadata.js";
 import {
   cloneBundledGuideSession,
@@ -416,7 +416,7 @@ function normaliseStagedUploadFilePayload(raw: unknown): StagedUploadFilePayload
   const size = assertSafeByteCount(file.size, "file.size");
   if (size === 0) throw new Error("file is empty");
   if (size > STAGED_UPLOAD_MAX_BYTES) {
-    throw new Error(`file-too-large: max ${STAGED_UPLOAD_MAX_BYTES} bytes`);
+    throw new UploadError("file-too-large");
   }
   return {
     name: file.name,
@@ -1798,10 +1798,14 @@ export default async function createPlugin(context: HostPluginContext) {
   const waitForSttLeaseRelease = async (sessionId: string): Promise<void> => {
     await Promise.all(pendingSttLeaseReleases.get(sessionId) ?? []);
   };
+  // Upload handlers publish one sanitized snapshot after cleanup. Recording
+  // errors still use the recorder and provider notifications below.
+  const uploadSessions = new Set<string>();
   async function sttProviderFactory(
     { sessionId, signal }: { sessionId: string; signal: AbortSignal },
   ): Promise<import("./providers.js").SttProvider> {
     if (sttBaseUrlInvalidReason) {
+      if (uploadSessions.has(sessionId)) throw new UploadError("stt-endpoint-invalid");
       invalidate("meeting.error", {
         sessionId,
         reason: `stt-base-url-invalid:${sttBaseUrlInvalidReason}`,
@@ -1835,6 +1839,7 @@ export default async function createPlugin(context: HostPluginContext) {
     if (sttKeySource === "plugin") {
       const currentPluginSttApiKey = await readPluginSttApiKey();
       if (!currentPluginSttApiKey) {
+        if (uploadSessions.has(sessionId)) throw new UploadError("stt-key-unavailable");
         invalidate("meeting.error", {
           sessionId,
           reason: "stt-key-unavailable:plugin-stt-key-missing",
@@ -1842,6 +1847,7 @@ export default async function createPlugin(context: HostPluginContext) {
         throw new Error("Cannot start meeting: STT key unavailable (plugin sttApiKey is not configured)");
       }
       if (looksLikeEndpointUrlSecret(currentPluginSttApiKey)) {
+        if (uploadSessions.has(sessionId)) throw new UploadError("stt-key-is-url");
         invalidate("meeting.error", {
           sessionId,
           reason: "stt-key-unavailable:plugin-stt-key-is-url",
@@ -1858,6 +1864,7 @@ export default async function createPlugin(context: HostPluginContext) {
     const resolver = hostApi.resolveApiKey;
 
     if (typeof resolver !== "function") {
+      if (uploadSessions.has(sessionId)) throw new UploadError("stt-key-unavailable");
       invalidate("meeting.error", {
         sessionId,
         reason: "stt-key-unavailable:no-host-resolveApiKey",
@@ -1868,6 +1875,7 @@ export default async function createPlugin(context: HostPluginContext) {
     // vendor is omitted — host maps to user's active LLM provider (#955).
     const handle = await resolver({ purpose: "stt", exposure: "lease", signal });
     if (!handle.ok) {
+      if (uploadSessions.has(sessionId)) throw new UploadError("stt-key-unavailable");
       invalidate("meeting.error", {
         sessionId,
         reason: `stt-key-unavailable:${handle.reason}`,
@@ -1923,6 +1931,7 @@ export default async function createPlugin(context: HostPluginContext) {
         });
         releaseOnce();
         await waitForSttLeaseRelease(sessionId);
+        if (uploadSessions.has(sessionId)) throw new UploadError("stt-endpoint-invalid");
         throw new Error(`Cannot start meeting: host STT endpoint invalid (${validated.error})`);
       }
     }
@@ -2389,7 +2398,12 @@ export default async function createPlugin(context: HostPluginContext) {
       cleanupStagedUpload(uploadId, { abort: true, reason: "ttl-expired" });
     }
     const protectedDirs = new Set([...stagedUploads.values()].map((state) => state.dir));
-    const removedDirs = cleanupStaleStagedUploadDirs(stagedUploadsDir, now, protectedDirs);
+    let removedDirs: number;
+    try {
+      removedDirs = cleanupStaleStagedUploadDirs(stagedUploadsDir, now, protectedDirs);
+    } catch {
+      throw new UploadError("upload-failed");
+    }
     if (removedDirs > 0) {
       diagnostic("info", "meeting_stage_upload.tmp_sweep", { removedDirs });
     }
@@ -2431,7 +2445,42 @@ export default async function createPlugin(context: HostPluginContext) {
     return workerSlots[assigned]?.recovering;
   }
 
+  function createUploadFiles(bytes: Buffer) {
+    try {
+      const dir = mkdtempSync(join(stagedUploadsDir, STAGED_UPLOAD_DIR_PREFIX));
+      const inputPath = join(dir, "source");
+      writeFileSync(inputPath, bytes);
+      return { dir, inputPath, segmentDir: join(dir, "segments") };
+    } catch {
+      // A partial directory remains eligible for the existing stale-file sweep.
+      return null;
+    }
+  }
+
+  function failTransfer(sessionId: string) {
+    const code = "upload-failed";
+    invalidate("meeting.error", { sessionId, code });
+    diagnostic("warn", code);
+    return { ok: false, error: code, code };
+  }
+
+  function failUpload(sessionId: string, error: unknown, cancelled = false) {
+    // Only local errors may claim a validation code. A rejected host call
+    // (including publication) can supply a known refusal, never display text.
+    const code = cancelled ? "upload-cancelled"
+      : error instanceof UploadError ? error.code : workerRefusalCode(error);
+    invalidate("meeting.error", { sessionId, code });
+    invalidate("meeting.ended", { sessionId, cancelled: true });
+    if (cancelled) {
+      if (error instanceof MediatedCommandStoppedError) throw error;
+      throw new Error("staged upload aborted");
+    }
+    diagnostic("warn", code);
+    return { ok: false, error: code, code, ...(code === "file-too-large" && { maxBytes: STT_AUDIO_MAX_BYTES }) };
+  }
+
   async function runStagedUploadSession(state: StagedUploadState) {
+    uploadSessions.add(state.sessionId);
     try {
       throwIfStagedUploadAborted(state);
       // Choose from the slots free now, and reserve before another finish can run.
@@ -2470,7 +2519,7 @@ export default async function createPlugin(context: HostPluginContext) {
         timeoutMs: STAGED_UPLOAD_FFPROBE_TIMEOUT_MS,
       });
       if (durationSec > STAGED_UPLOAD_MAX_DURATION_SEC) {
-        throw new Error(`재생 길이가 4시간을 초과합니다 (${Math.round(durationSec)}s)`);
+        throw new UploadError("duration-limit");
       }
       diagnostic("info", "meeting_stage_upload.probed", {
         sessionId: state.sessionId,
@@ -2504,7 +2553,7 @@ export default async function createPlugin(context: HostPluginContext) {
         const filePath = join(state.segmentDir, segmentFiles[i] ?? "");
         const segmentSize = statSync(filePath).size;
         if (segmentSize > STT_AUDIO_MAX_BYTES) {
-          throw new Error(`file-too-large: segmented audio exceeds ${STT_AUDIO_MAX_BYTES} bytes`);
+          throw new UploadError("file-too-large");
         }
         const bytes = readFileSync(filePath);
         if (bytes.length === 0) {
@@ -2583,27 +2632,9 @@ export default async function createPlugin(context: HostPluginContext) {
         // Best-effort cleanup only; preserve the original failure.
       }
 
-      // Thrown tool errors lose custom fields in transit. Use plain data for
-      // both the calling view and other views refreshing their error snapshot.
-      const code = err && typeof err === "object" && "code" in err && isUploadErrorCode(err.code)
-        ? err.code : undefined;
-      invalidate("meeting.error", {
-        sessionId: state.sessionId,
-        ...(code ? { code } : { error: (err as Error).message }),
-      });
-      invalidate("meeting.ended", {
-        sessionId: state.sessionId,
-        cancelled: true,
-      });
-      if (code) {
-        diagnostic("warn", code);
-        return { ok: false, error: code, code };
-      }
-      if (err instanceof Error && err.message.startsWith("file-too-large:")) {
-        return { ok: false, error: "file-too-large" as const, maxBytes: STT_AUDIO_MAX_BYTES };
-      }
-      throw err;
+      return failUpload(state.sessionId, err, state.abortController?.signal.aborted);
     } finally {
+      uploadSessions.delete(state.sessionId);
       cleanupStagedUpload(state.uploadId);
     }
   }
@@ -2903,6 +2934,7 @@ export default async function createPlugin(context: HostPluginContext) {
   });
 
   recorder.on("error", ({ sessionId, error }) => {
+    if (uploadSessions.has(sessionId)) return;
     diagnostic("error", "meeting_pipeline_error");
     invalidate("meeting.error", { sessionId, error: (error as Error).message });
   });
@@ -3994,7 +4026,7 @@ export default async function createPlugin(context: HostPluginContext) {
         try {
           file = normaliseStagedUploadFilePayload(body.file);
         } catch (err) {
-          if (err instanceof Error && err.message.startsWith("file-too-large:")) {
+          if (err instanceof UploadError && err.code === "file-too-large") {
             return { ok: false, error: "file-too-large" as const, maxBytes: STAGED_UPLOAD_MAX_BYTES };
           }
           throw err;
@@ -4002,11 +4034,10 @@ export default async function createPlugin(context: HostPluginContext) {
         const uploadTier =
           pickLengthTier(body.lengthTier) ?? pickLengthTier(body.context?.lengthTier);
         const uploadId = randomUUID();
-        const dir = mkdtempSync(join(stagedUploadsDir, STAGED_UPLOAD_DIR_PREFIX));
-        const inputPath = join(dir, "source");
-        const segmentDir = join(dir, "segments");
+        const files = createUploadFiles(Buffer.alloc(0));
+        if (!files) return failTransfer(body.sessionId);
+        const { dir, inputPath, segmentDir } = files;
         const fileName = safeFileName(file.name);
-        writeFileSync(inputPath, Buffer.alloc(0));
 
         const now = Date.now();
         stagedUploads.set(uploadId, {
@@ -4058,7 +4089,11 @@ export default async function createPlugin(context: HostPluginContext) {
         if (state.receivedBytes + bytes.length > state.declaredSize) {
           throw new Error("received bytes exceed declared file size");
         }
-        appendFileSync(state.inputPath, bytes);
+        try {
+          appendFileSync(state.inputPath, bytes);
+        } catch {
+          return failTransfer(state.sessionId);
+        }
         state.receivedBytes += bytes.length;
         state.lastActivityAt = Date.now();
         return {
@@ -4164,10 +4199,9 @@ export default async function createPlugin(context: HostPluginContext) {
             return { ok: false, error: "too-many-active-uploads", maxActive: STAGED_UPLOAD_MAX_ACTIVE };
           }
           const uploadId = randomUUID();
-          const dir = mkdtempSync(join(stagedUploadsDir, STAGED_UPLOAD_DIR_PREFIX));
-          const inputPath = join(dir, "source");
-          const segmentDir = join(dir, "segments");
-          writeFileSync(inputPath, bytes);
+          const files = createUploadFiles(bytes);
+          if (!files) return failTransfer(body.sessionId);
+          const { dir, inputPath, segmentDir } = files;
           const now = Date.now();
           const state: StagedUploadState = {
             uploadId, sessionId: body.sessionId, context: body.context,
@@ -4183,16 +4217,17 @@ export default async function createPlugin(context: HostPluginContext) {
         // Open a session, push the whole file as one batch, finalise, then
         // emit the same lifecycle events as a streaming session so downstream
         // consumers (notification, task ingestion) work uniformly.
-        recorder.start(body.sessionId, body.context);
-        activeSessions.add(body.sessionId);
-        invalidate("meeting.started", { sessionId: body.sessionId, mode: "upload" });
-        diagnostic("info", "meeting_upload_file.start", {
-          sessionId: body.sessionId,
-          bytes: bytes.length,
-          fileName,
-        });
-
+        uploadSessions.add(body.sessionId);
         try {
+          recorder.start(body.sessionId, body.context);
+          activeSessions.add(body.sessionId);
+          invalidate("meeting.started", { sessionId: body.sessionId, mode: "upload" });
+          diagnostic("info", "meeting_upload_file.start", {
+            sessionId: body.sessionId,
+            bytes: bytes.length,
+            fileName,
+          });
+
           await pipeline.ingestAudioFile(body.sessionId, {
             bytes,
             mimeType: file.mimeType,
@@ -4252,18 +4287,9 @@ export default async function createPlugin(context: HostPluginContext) {
             // Best-effort cleanup only; preserve the original failure.
           }
 
-          invalidate("meeting.error", {
-            sessionId: body.sessionId,
-            error: (err as Error).message,
-          });
-          invalidate("meeting.ended", {
-            sessionId: body.sessionId,
-            cancelled: true,
-          });
-          if (err instanceof Error && err.message.startsWith("file-too-large:")) {
-            return { ok: false, error: "file-too-large" as const, maxBytes: STT_AUDIO_MAX_BYTES };
-          }
-          throw err;
+          return failUpload(body.sessionId, err);
+        } finally {
+          uploadSessions.delete(body.sessionId);
         }
       },
 

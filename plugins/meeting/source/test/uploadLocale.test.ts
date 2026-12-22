@@ -1,3 +1,4 @@
+import { generic, refusals } from "./uploadFailures.js";
 import { afterEach, expect, it, vi } from "vitest";
 
 // Exercise the shipped file input, MCP response reader and change watcher in Node.
@@ -32,25 +33,35 @@ afterEach(() => {
 });
 
 const messages = [
-  ["en-US", "dependency-seal-mismatch", "FFmpeg failed its integrity check. Reinstall the Meeting plugin. The upload was not transcribed."],
-  ["ko-KR", "dependency-seal-mismatch", "FFmpeg 무결성 검사에 실패했습니다. 회의 플러그인을 다시 설치하세요. 업로드한 파일은 전사되지 않았습니다."],
-  ["en", "ffmpeg-worker-unavailable", "Update Ave to process audio with FFmpeg. The upload was not transcribed."],
-  ["ko", "ffmpeg-worker-unavailable", "FFmpeg로 오디오를 처리하려면 Ave를 업데이트하세요. 업로드한 파일은 전사되지 않았습니다."],
-  ["en", "ffmpeg-invalid-path", "Check the configured FFmpeg paths. The upload was not transcribed."],
-  ["ko", "ffmpeg-invalid-path", "FFmpeg 경로 설정을 확인하세요. 업로드한 파일은 전사되지 않았습니다."],
-  ["en", "ffmpeg-invalid-segments", "FFmpeg returned an invalid audio segment list. The upload was not transcribed."],
-  ["ko", "ffmpeg-invalid-segments", "FFmpeg가 잘못된 오디오 구간 목록을 반환했습니다. 업로드한 파일은 전사되지 않았습니다."],
+  ...refusals,
+  ["ffmpeg-worker-unavailable", "Update Ave to process audio with FFmpeg. The upload was not transcribed.", "FFmpeg로 오디오를 처리하려면 Ave를 업데이트하세요. 업로드한 파일은 전사되지 않았습니다."],
+  ["ffmpeg-invalid-path", "Check the configured FFmpeg paths. The upload was not transcribed.", "FFmpeg 경로 설정을 확인하세요. 업로드한 파일은 전사되지 않았습니다."],
+  ["ffmpeg-invalid-segments", "FFmpeg returned an invalid audio segment list. The upload was not transcribed.", "FFmpeg가 잘못된 오디오 구간 목록을 반환했습니다. 업로드한 파일은 전사되지 않았습니다."],
+  ["file-too-large", "The audio file is too large. Choose a smaller file.", "오디오 파일이 너무 큽니다. 더 작은 파일을 선택하세요."],
+  ["duration-limit", "Choose a recording of four hours or less.", "재생 길이가 4시간 이하인 파일을 선택하세요."],
+  ["stt-key-unavailable", "Check your speech-to-text API key in settings.", "설정에서 음성 전사 API 키를 확인하세요."],
+  ["upload-failed", ...generic],
+  ["ffmpeg-new-refusal", ...generic],
+  [undefined, ...generic],
 ] as const;
 
-const cases = messages.flatMap(([locale, code, expected]) =>
-  [16, 26].map(mib => ({ locale, code, expected, mib, isError: false })),
+const cases = messages.flatMap(([code, en, ko]) =>
+  ["en-US", "ko-KR"].flatMap(locale =>
+    [16, 26].flatMap(mib =>
+      ["returned", "envelope", "thrown"].map(mode => ({
+        locale, code, expected: locale === "en-US" ? en : ko, mib, mode,
+      })),
+    ),
+  ),
 );
-for (const row of cases.filter(row => row.code === "dependency-seal-mismatch")) {
-  cases.push({ ...row, isError: true });
-}
 
-it.each(cases)("renders $locale upload status and toast for $code ($mib MiB, isError=$isError)", async (test) => {
-  const { locale, code, expected, mib, isError } = test;
+cases.push(
+  { locale: "en-US", code: undefined, expected: generic[0], mib: 16, mode: "unrelated toast" },
+  { locale: "en-US", code: "file-too-large", expected: "The audio file is too large. Choose a smaller file.", mib: 16, mode: "legacy tag" },
+);
+
+it.each(cases)("renders $locale upload status and toast for $code ($mib MiB, $mode)", async (test) => {
+  const { locale, code, expected, mib, mode } = test;
   vi.useFakeTimers();
   const nodes: ElementStub[] = [];
   vi.stubGlobal("document", {
@@ -66,10 +77,12 @@ it.each(cases)("renders $locale upload status and toast for $code ($mib MiB, isE
     readAsDataURL() { this.onload?.(); }
   });
   sdk.getHostContext.mockReturnValue({ locale });
+  let sessionId: string;
   let lastError: unknown = null;
   let wake: (result: unknown) => void;
   const change = new Promise(resolve => { wake = resolve; });
-  sdk.callServerTool.mockImplementation(async ({ name }) => {
+  sdk.callServerTool.mockImplementation(async ({ name, arguments: args }) => {
+    if (name === "meeting_stage_upload_begin" || name === "meeting_upload_file") sessionId = args.sessionId;
     switch (name) {
       case "meeting_list_preps": return { structuredContent: [{ id: "prep" }] };
       case "meeting_view_state": return { structuredContent: { lastError, config: {}, activeSessions: [] } };
@@ -79,9 +92,13 @@ it.each(cases)("renders $locale upload status and toast for $code ($mib MiB, isE
       case "meeting_stage_upload_cancel": return { structuredContent: { ok: true } };
       case "meeting_stage_upload_finish":
       case "meeting_upload_file": {
-        lastError = { sequence: 1, value: { code } };
+        const failure = mode === "legacy tag" ? { error: "file-too-large" }
+          : { ...(code === undefined ? {} : { code }), error: "opaque detail /private/path" };
+        lastError = { sequence: 1, value: { sessionId: mode === "unrelated toast" ? "recording" : sessionId, ...failure } };
         wake({ structuredContent: { cursor: "test:1", changes: [{ kind: "meeting.error" }] } });
-        const result = { ok: false, code, error: "opaque detail" };
+        if (mode === "thrown") throw Object.assign(new Error(failure.error), failure);
+        const isError = mode === "envelope";
+        const result = { ok: false, ...failure };
         return name === "meeting_upload_file" ? { isError, structuredContent: result }
           : { isError, content: [{ type: "text", text: JSON.stringify(result) }] };
       }
@@ -100,5 +117,7 @@ it.each(cases)("renders $locale upload status and toast for $code ($mib MiB, isE
   input.listeners.get("change")!({ target: { files: [file] } });
   await vi.advanceTimersByTimeAsync(13_000);
   expect.soft(status.textContent).toBe(expected);
-  expect.soft(nodes.find(node => node.className === "toast-error")?.textContent).toBe(expected);
+  expect.soft(nodes.find(node => node.className === "toast-error")?.textContent).toBe(
+    mode === "unrelated toast" ? "회의 처리 중 오류가 발생했습니다. 설정과 전사를 확인하세요." : expected,
+  );
 });

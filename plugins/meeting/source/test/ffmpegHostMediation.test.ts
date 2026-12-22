@@ -201,7 +201,7 @@ describe("dependency workers", () => {
     }));
     await expect(runFfprobeDurationSec("source", {
       dataDir: tmpdir(), workerId: "meeting-ffprobe-0", spawnWorker,
-    })).rejects.toThrow("ffprobe failed to start: dependency-seal-mismatch");
+    })).rejects.toMatchObject({ code: "worker-already-running", message: "ffprobe failed to start" });
     expect(spawnWorker).toHaveBeenCalledOnce();
   });
 

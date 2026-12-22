@@ -1,3 +1,4 @@
+import { refusals } from "./uploadFailures.js";
 import * as diagnostics from "../src/diagnostic.js";
 import { ChangeStream } from "../src/changeStream.js";
 /**
@@ -106,7 +107,7 @@ function makeContext(opts: {
   };
 }
 
-function uploadWorker(root: string, count: number, decode: "exit" | "fail" | "hold" = "exit") {
+function uploadWorker(root: string, count: number, decode: "exit" | "fail" | "hold" = "exit", duration = 1) {
   return vi.fn(async (spec: PluginWorkerSpec): Promise<SpawnedPluginWorker> => {
     const stdout: Array<(chunk: string) => void> = [];
     const exit: Array<(info: { code: number | null; signal: NodeJS.Signals | null; reason: "exited" }) => void> = [];
@@ -137,7 +138,7 @@ function uploadWorker(root: string, count: number, decode: "exit" | "fail" | "ho
         return;
       }
       if (spec.workerId.includes("ffprobe")) {
-        for (const listener of stdout) listener("1\n");
+        for (const listener of stdout) listener(duration + "\n");
       } else {
         const pattern = spec.args!.at(-1)!;
         mkdirSync(dirname(pattern), { recursive: true });
@@ -244,9 +245,9 @@ describe("STT key resolution — resolveApiKey contract", () => {
         copyFileSync(join(root, "workers", workerId, fileName), target);
       });
       context.hostApi.publishWorkerOutput = publish;
-      await expect(plugin.handlers.meeting_stage_upload_finish({ uploadId })).rejects.toThrow(
-        action === "cancel" ? /abort/i : /publication refused/,
-      );
+      const finish = plugin.handlers.meeting_stage_upload_finish({ uploadId });
+      if (action === "cancel") await expect(finish).rejects.toThrow(/abort/i);
+      else await expect(finish).resolves.toEqual({ ok: false, code: "upload-failed", error: "upload-failed" });
       expect(publish).toHaveBeenCalledTimes(2);
       expect(resolveApiKey).not.toHaveBeenCalled();
       expect(fetch).not.toHaveBeenCalled();
@@ -289,12 +290,41 @@ describe("STT key resolution — resolveApiKey contract", () => {
     return { plugin, stage, finish };
   }
 
+  it("keeps staging write paths out of upload failures", async () => {
+    const { root, context } = stagedWorkerContext();
+    const { plugin, stage } = await stagedUploads(context);
+    const sessionId = "chunk-write";
+    try {
+      const { uploadId } = await stage(sessionId, 2);
+      const staging = join(context.pluginDataDir, "staged-uploads");
+      const [dir] = readdirSync(staging);
+      // A directory in place of the staged file makes the next append fail.
+      const input = join(staging, dir!, "source");
+      rmSync(input);
+      mkdirSync(input);
+      await expect(plugin.handlers.meeting_stage_upload_chunk({ uploadId, offset: 1, bytesBase64: "AQ==" }))
+        .resolves.toEqual({ ok: false, error: "upload-failed", code: "upload-failed" });
+      expect(await plugin.handlers.meeting_view_state()).toMatchObject({ lastError: { value: { sessionId, code: "upload-failed" } } });
+      await plugin.handlers.meeting_stage_upload_cancel({ uploadId });
+      expect(readdirSync(staging)).toEqual([]);
+    } finally {
+      await plugin.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  const workerCases = [
+    ...refusals.map(([code]) => ({ hostCode: code, code })),
+    ...["ffmpeg-new-refusal", undefined, "/private/path", "constructor", "file-too-large", 42].map(
+      hostCode => ({ hostCode, code: "upload-failed" }),
+    ),
+  ];
   it.each([
-    ["ffprobe", "dependency-seal-mismatch"],
-    ["ffmpeg", "dependency-seal-mismatch"],
-    ["publishWorkerOutput", "ffmpeg-worker-unavailable"],
-    ["spawnWorker", "ffmpeg-worker-unavailable"],
-  ])("returns a portable upload failure for %s without retry or STT", async (failure, code) => {
+    ...workerCases.flatMap(row => ["ffprobe", "ffmpeg"].map(failure => ({ ...row, failure }))),
+    ...["publishWorkerOutput", "spawnWorker"].map(failure => ({
+      failure, hostCode: undefined, code: "ffmpeg-worker-unavailable",
+    })),
+  ])("returns a portable upload failure for $failure ($hostCode) without retry or STT", async ({ failure, hostCode, code }) => {
     const { root, context, spawn, publish, resolveApiKey, fetch } = stagedWorkerContext();
     // Observe the actual diagnostic and invalidation paths stubbed by makeContext.
     vi.mocked(diagnostics.diagnostic).mockRestore();
@@ -310,7 +340,11 @@ describe("STT key resolution — resolveApiKey contract", () => {
         if (spec.command !== process.execPath) {
           const tool = typeof spec.command === "string" ? spec.command : spec.command.executable;
           launches.push(tool);
-          if (tool === failure) throw { code, message: "host detail" };
+          if (tool === failure) {
+            const detail = "file-too-large: host detail /private/path";
+            const fields = hostCode === undefined ? {} : { code: hostCode };
+            throw tool === "ffprobe" ? { ...fields, message: detail } : Object.assign(new Error(detail), fields);
+          }
         }
         return spawn(spec);
       };
@@ -330,6 +364,7 @@ describe("STT key resolution — resolveApiKey contract", () => {
       expect(changes).toContainEqual({ kind: "meeting.error" });
       expect(state.lastError.value).toEqual({ sessionId, code });
       expect(write).toHaveBeenCalledWith(JSON.stringify({ plugin: "meeting", level: "warn", code }) + "\n");
+      expect(JSON.stringify(write.mock.calls)).not.toMatch(/host detail|private|ffmpeg-new-refusal|constructor/);
       expect(state.activeSessions).toEqual([]);
       expect(await plugin.handlers.meeting_session_detail({ sessionId })).toBeNull();
       expect(launches).toEqual(failure === "ffmpeg" ? ["ffprobe", "ffmpeg"] : failure === "ffprobe" ? ["ffprobe"] : []);
@@ -344,6 +379,29 @@ describe("STT key resolution — resolveApiKey contract", () => {
     }
   });
 
+  it.each([
+    ["duration-limit", "staged"],
+    ["stt-key-unavailable", "staged"],
+    ["stt-key-unavailable", "inline"],
+  ])("keeps the specific %s upload remedy (%s)", async (code, route) => {
+    const { root, context, fetch, resolveApiKey } = stagedWorkerContext();
+    resolveApiKey.mockResolvedValue({ ok: false, reason: "no-host-vendor" });
+    context.hostApi.spawnWorker = uploadWorker(root, 1, "exit", code === "duration-limit" ? 14401 : 1);
+    vi.mocked(ChangeStream.prototype.publish).mockRestore();
+    const { plugin, stage, finish } = await stagedUploads(context);
+    const sessionId = "specific-failure";
+    try {
+      const result = route === "staged" ? await finish(await stage(sessionId)) :
+        await plugin.handlers.meeting_upload_file({ sessionId, file: { name: "audio.wav", bytesBase64: "AQ==" } });
+      expect(result).toEqual({ ok: false, error: code, code });
+      expect(await plugin.handlers.meeting_view_state()).toMatchObject({ lastError: { value: { sessionId, code } } });
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      await plugin.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it.each(["cancel", "failed exit", "rejected start"])("uses probe 1 while Ave holds probe 0 after %s", async (end) => {
     const { root, context, spawn, publish, resolveApiKey, fetch } = stagedWorkerContext();
     const probes: string[] = [];
@@ -353,7 +411,7 @@ describe("STT key resolution — resolveApiKey contract", () => {
       if (!spec.workerId.includes("ffprobe")) return spawn(spec);
       probes.push(spec.workerId);
       if (spec.workerId === "meeting-ffprobe-0") {
-        if (end === "rejected start" || probes.length > 1) throw new Error("worker-already-running");
+        if (end === "rejected start" || probes.length > 1) throw Object.assign(new Error("busy"), { code: "worker-already-running" });
         return {
           control: "output-only-v1", pid: 12345, stop,
           onStdout() {}, onStderr() {}, onExit(listener) { exit = listener; },
@@ -367,7 +425,7 @@ describe("STT key resolution — resolveApiKey contract", () => {
       const a = await stage("probe-a");
       const pending = finish(a);
       if (end === "rejected start") {
-        await expect(pending).rejects.toThrow(/worker-already-running/);
+        await expect(pending).resolves.toMatchObject({ ok: false, code: "worker-already-running" });
       } else {
         await vi.waitFor(() => expect(exit).toBeDefined());
       }
@@ -378,7 +436,7 @@ describe("STT key resolution — resolveApiKey contract", () => {
         expect(stop).toHaveBeenCalledOnce();
       } else if (end === "failed exit") {
         exit!({ code: 1, signal: null, reason: "exited" });
-        await expect(pending).rejects.toThrow("ffprobe exited with code 1");
+        await expect(pending).resolves.toMatchObject({ ok: false, code: "upload-failed" });
       }
       expect(publish).not.toHaveBeenCalled();
       expect(resolveApiKey).not.toHaveBeenCalled();
@@ -399,13 +457,13 @@ describe("STT key resolution — resolveApiKey contract", () => {
     const probes: string[] = [];
     context.hostApi.spawnWorker = async (spec) => {
       if (spec.workerId.includes("ffprobe")) probes.push(spec.workerId);
-      if (held.has(spec.workerId)) throw new Error("worker-already-running");
+      if (held.has(spec.workerId)) throw Object.assign(new Error("busy"), { code: "worker-already-running" });
       return spawn(spec);
     };
     const { plugin, stage, finish } = await stagedUploads(context);
     try {
       for (const session of ["first", "second", "both-held"]) {
-        await expect(finish(await stage(session))).rejects.toThrow(/worker-already-running/);
+        await expect(finish(await stage(session))).resolves.toMatchObject({ ok: false, code: "worker-already-running" });
       }
       expect(probes).toEqual(["meeting-ffprobe-0", "meeting-ffprobe-1", "meeting-ffprobe-0"]);
       expect(publish).not.toHaveBeenCalled();
@@ -441,7 +499,7 @@ describe("STT key resolution — resolveApiKey contract", () => {
         if (spec.workerId === "meeting-ffprobe-0") expect(existsSync(partial)).toBe(false);
       }
       if (spec.workerId === "meeting-ffmpeg-0") {
-        if (slot === "reserved") throw new Error("worker-already-running");
+        if (slot === "reserved") throw Object.assign(new Error("busy"), { code: "worker-already-running" });
         if (slot === "recovering") {
           expect(spec.command).toBe(process.execPath);
           recoveries++;
@@ -470,7 +528,7 @@ describe("STT key resolution — resolveApiKey contract", () => {
       // A holds slot 1. A second finish can only try the still-reserved slot 0.
       const a = finish(other);
       await vi.waitFor(() => expect(probes.at(-1)).toBe("meeting-ffprobe-1"));
-      await expect(finish(await stage("busy"))).rejects.toThrow(/worker-already-running/);
+      await expect(finish(await stage("busy"))).resolves.toMatchObject({ ok: false, code: "worker-already-running" });
       expect(probes).toHaveLength(2);
 
       // B starts sending chunks while A is running, but finishes after A frees slot 1.
@@ -525,7 +583,7 @@ describe("STT key resolution — resolveApiKey contract", () => {
         sessionId: "decode-error", file: { name: "audio.wav", size: 1 },
       }) as { uploadId: string };
       await plugin.handlers.meeting_stage_upload_chunk({ uploadId, offset: 0, bytesBase64: "AQ==" });
-      await expect(plugin.handlers.meeting_stage_upload_finish({ uploadId })).rejects.toThrow(/exited with code 1/);
+      await expect(plugin.handlers.meeting_stage_upload_finish({ uploadId })).resolves.toMatchObject({ ok: false, code: "upload-failed" });
       expect(publish).not.toHaveBeenCalled();
       expect(readdirSync(join(root, "workers", "meeting-ffmpeg-0"))).toEqual([]);
     } finally {

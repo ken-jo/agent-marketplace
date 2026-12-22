@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import type { PluginWorkerSpec, SpawnedPluginWorker } from "@ave/plugin-contract";
-import { uploadErrorText, type UploadErrorCode } from "./uploadErrors.js";
+import { UploadError, workerRefusalCode } from "./uploadErrors.js";
 
 type Tool = "ffmpeg" | "ffprobe";
 
@@ -51,12 +51,7 @@ export async function disposeFfmpegSegments(spawnWorker: MediatedSpawn, workerId
 // Ave drops the exit subscription on stop. The worker ID may still be reserved.
 export class MediatedCommandStoppedError extends Error {}
 
-export class FfmpegUploadError extends Error {
-  constructor(readonly code: UploadErrorCode, message = uploadErrorText("en", code)) {
-    super(message);
-    this.name = "FfmpegUploadError";
-  }
-}
+export class FfmpegUploadError extends UploadError {}
 
 export class FfmpegSealMismatchError extends FfmpegUploadError {
   constructor() {
@@ -65,9 +60,9 @@ export class FfmpegSealMismatchError extends FfmpegUploadError {
   }
 }
 
-export class MediatedSpawnStartError extends Error {
+export class MediatedSpawnStartError extends FfmpegUploadError {
   constructor(command: string, cause: unknown) {
-    super(`${command} failed to start: ${cause instanceof Error ? cause.message : String(cause)}`);
+    super(workerRefusalCode(cause), `${command} failed to start`);
     this.name = "MediatedSpawnStartError";
   }
 }
@@ -109,11 +104,11 @@ export async function runMediatedCommand(
     });
   } catch (err) {
     if (run.signal?.aborted) throw new Error(`${label} aborted`);
-    if (typeof run.command !== "string" && err && typeof err === "object"
-      && "code" in err && err.code === "dependency-seal-mismatch") {
+    const failure = new MediatedSpawnStartError(label, err);
+    if (typeof run.command !== "string" && failure.code === "dependency-seal-mismatch") {
       throw new FfmpegSealMismatchError();
     }
-    throw new MediatedSpawnStartError(label, err);
+    throw failure;
   }
 
   return await new Promise<{ stdout: string; stderr: string }>((settle, fail) => {
@@ -142,7 +137,7 @@ export async function runMediatedCommand(
     handle.onStderr((chunk) => { stderr = `${stderr}${chunk}`.slice(-10_000); });
     handle.onExit(({ code }) => {
       if (code === 0) finish();
-      else finish(new Error(`${label} exited with code ${code}: ${stderr.trim().slice(0, 500)}`));
+      else finish(new Error(`${label} exited with code ${code}`));
     });
     if (!settled) {
       run.signal?.addEventListener("abort", abort, { once: true });
