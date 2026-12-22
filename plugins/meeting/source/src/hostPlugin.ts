@@ -19,10 +19,12 @@ import { CategoryStore } from "./persistence/categoryStore.js";
 import {
   disposeFfmpegSegments,
   FfmpegSealMismatchError,
+  FfmpegUploadError,
   MediatedCommandStoppedError,
   resolveFfmpegExecutable,
   runMediatedCommand,
 } from "./ffmpegRuntime.js";
+import { isUploadErrorCode } from "./uploadErrors.js";
 import { normalizeSessionCategory, projectSessionMetadata } from "./persistence/sessionMetadata.js";
 import {
   cloneBundledGuideSession,
@@ -638,7 +640,7 @@ interface SegmenterOptions {
 export async function runFfmpegSegmenter(
   inputPath: string, segmentDir: string, opts: SegmenterOptions,
 ): Promise<void> {
-  if (!opts.publishWorkerOutput) throw new Error("[meeting] Please update Ave to publish FFmpeg worker output.");
+  if (!opts.publishWorkerOutput) throw new FfmpegUploadError("ffmpeg-worker-unavailable");
   if (!/^meeting-ffmpeg-[0-9]+$/u.test(opts.workerId)) throw new Error("Invalid FFmpeg worker id");
   opts.signal?.throwIfAborted();
   async function cleanup(): Promise<void> {
@@ -724,7 +726,7 @@ async function decodeAndPublish(
   const limit = Math.ceil(STAGED_UPLOAD_MAX_DURATION_SEC / STAGED_UPLOAD_SEGMENT_SEC) + 1;
   const names = stdout.trimEnd().split(/\r?\n/u);
   if (names.length > limit || names.some((name, i) => name !== "segment-" + String(i).padStart(5, "0") + ".wav")) {
-    throw new Error("Invalid FFmpeg segment list");
+    throw new FfmpegUploadError("ffmpeg-invalid-segments", "Invalid FFmpeg segment list");
   }
   const destination = relative(opts.dataDir, segmentDir).split(sep).join("/");
   for (const name of names) {
@@ -2009,7 +2011,8 @@ export default async function createPlugin(context: HostPluginContext) {
   function requireSpawnWorker(): NonNullable<HostPluginContext["hostApi"]["spawnWorker"]> {
     const spawnWorker = hostApi.spawnWorker;
     if (!spawnWorker) {
-      throw new Error(
+      throw new FfmpegUploadError(
+        "ffmpeg-worker-unavailable",
         "[meeting] requires a host with the spawnWorker capability to run FFmpeg. Please update Ave.",
       );
     }
@@ -2448,7 +2451,7 @@ export default async function createPlugin(context: HostPluginContext) {
       });
 
       throwIfStagedUploadAborted(state);
-      if (!hostApi.publishWorkerOutput) throw new Error("[meeting] Please update Ave to publish FFmpeg worker output.");
+      if (!hostApi.publishWorkerOutput) throw new FfmpegUploadError("ffmpeg-worker-unavailable");
       if (workerSlots.some((slot) => slot.cleanupPending)) {
         try {
           await recoverWorkerSlots(workerSlot);
@@ -2580,14 +2583,22 @@ export default async function createPlugin(context: HostPluginContext) {
         // Best-effort cleanup only; preserve the original failure.
       }
 
+      // Thrown tool errors lose custom fields in transit. Use plain data for
+      // both the calling view and other views refreshing their error snapshot.
+      const code = err && typeof err === "object" && "code" in err && isUploadErrorCode(err.code)
+        ? err.code : undefined;
       invalidate("meeting.error", {
         sessionId: state.sessionId,
-        error: (err as Error).message,
+        ...(code ? { code } : { error: (err as Error).message }),
       });
       invalidate("meeting.ended", {
         sessionId: state.sessionId,
         cancelled: true,
       });
+      if (code) {
+        diagnostic("warn", code);
+        return { ok: false, error: code, code };
+      }
       if (err instanceof Error && err.message.startsWith("file-too-large:")) {
         return { ok: false, error: "file-too-large" as const, maxBytes: STT_AUDIO_MAX_BYTES };
       }

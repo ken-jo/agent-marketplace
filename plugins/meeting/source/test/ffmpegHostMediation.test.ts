@@ -173,7 +173,10 @@ describe("dependency workers", () => {
     }));
     await expect(runFfprobeDurationSec("source", {
       dataDir: tmpdir(), workerId: "meeting-ffprobe-0", spawnWorker,
-    })).rejects.toThrow(/FFmpeg.*재설치/u);
+    })).rejects.toMatchObject({
+      code: "dependency-seal-mismatch",
+      message: "FFmpeg failed its integrity check. Reinstall the Meeting plugin. The upload was not transcribed.",
+    });
     expect(spawnWorker).toHaveBeenCalledOnce();
   });
 
@@ -184,7 +187,10 @@ describe("dependency workers", () => {
     const publishWorkerOutput = vi.fn();
     await expect(runFfmpegSegmenter("source", "segments", {
       workerId: "meeting-ffmpeg-0", dataDir: tmpdir(), spawnWorker, publishWorkerOutput,
-    })).rejects.toThrow(/FFmpeg.*재설치/u);
+    })).rejects.toMatchObject({
+      code: "dependency-seal-mismatch",
+      message: "FFmpeg failed its integrity check. Reinstall the Meeting plugin. The upload was not transcribed.",
+    });
     expect(spawnWorker).toHaveBeenCalledOnce();
     expect(publishWorkerOutput).not.toHaveBeenCalled();
   });
@@ -197,6 +203,15 @@ describe("dependency workers", () => {
       dataDir: tmpdir(), workerId: "meeting-ffprobe-0", spawnWorker,
     })).rejects.toThrow("ffprobe failed to start: dependency-seal-mismatch");
     expect(spawnWorker).toHaveBeenCalledOnce();
+  });
+
+  it("reports a relative FFmpeg override before launch", async () => {
+    vi.stubEnv("AVE_MEETING_FFPROBE_PATH", "./ffprobe");
+    const spawnWorker = vi.fn();
+    await expect(runFfprobeDurationSec("source", {
+      dataDir: tmpdir(), workerId: "meeting-ffprobe-0", spawnWorker,
+    })).rejects.toMatchObject({ code: "ffmpeg-invalid-path", message: "Expected an absolute ffprobe path" });
+    expect(spawnWorker).not.toHaveBeenCalled();
   });
 
   it("requests the sealed probe by name and supports an explicit system PATH choice", async () => {
@@ -295,7 +310,7 @@ describe("dependency workers", () => {
     const publishWorkerOutput = vi.fn();
     await expect(runFfmpegSegmenter("in.m4a", join(tmpdir(), "segments"), {
       workerId: "meeting-ffmpeg-0", dataDir: tmpdir(), spawnWorker, publishWorkerOutput,
-    })).rejects.toThrow(/Invalid FFmpeg segment list/u);
+    })).rejects.toMatchObject({ code: "ffmpeg-invalid-segments", message: "Invalid FFmpeg segment list" });
     expect(publishWorkerOutput).not.toHaveBeenCalled();
   });
 

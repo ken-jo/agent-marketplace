@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import type { PluginWorkerSpec, SpawnedPluginWorker } from "@ave/plugin-contract";
+import { uploadErrorText, type UploadErrorCode } from "./uploadErrors.js";
 
 type Tool = "ffmpeg" | "ffprobe";
 
@@ -11,12 +12,12 @@ export function resolveFfmpegExecutable(tool: Tool): PluginWorkerSpec["command"]
   const exe = process.platform === "win32" ? tool + ".exe" : tool;
   if (path === tool || path === exe) return path; // explicitly use system PATH
   if (path) {
-    if (!isAbsolute(path)) throw new Error("Expected an absolute " + tool + " path");
+    if (!isAbsolute(path)) throw new FfmpegUploadError("ffmpeg-invalid-path", "Expected an absolute " + tool + " path");
     return path;
   }
   const dir = process.env.AVE_MEETING_FFMPEG_DIR;
   if (dir) {
-    if (!isAbsolute(dir)) throw new Error("Expected an absolute FFmpeg directory");
+    if (!isAbsolute(dir)) throw new FfmpegUploadError("ffmpeg-invalid-path", "Expected an absolute FFmpeg directory");
     const direct = join(dir, exe);
     return existsSync(direct) ? direct : join(dir, "bin", exe);
   }
@@ -50,9 +51,16 @@ export async function disposeFfmpegSegments(spawnWorker: MediatedSpawn, workerId
 // Ave drops the exit subscription on stop. The worker ID may still be reserved.
 export class MediatedCommandStoppedError extends Error {}
 
-export class FfmpegSealMismatchError extends Error {
+export class FfmpegUploadError extends Error {
+  constructor(readonly code: UploadErrorCode, message = uploadErrorText("en", code)) {
+    super(message);
+    this.name = "FfmpegUploadError";
+  }
+}
+
+export class FfmpegSealMismatchError extends FfmpegUploadError {
   constructor() {
-    super("FFmpeg 의존성의 무결성을 확인할 수 없습니다. Ave에서 FFmpeg 의존성을 재설치하세요.");
+    super("dependency-seal-mismatch");
     this.name = "FfmpegSealMismatchError";
   }
 }

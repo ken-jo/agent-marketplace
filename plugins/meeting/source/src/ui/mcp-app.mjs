@@ -5,11 +5,17 @@ export async function connectView(name) {
   await app.connect();
   const callTool = async (name, args = {}, options) => {
     const result = await app.callServerTool({ name, arguments: args }, options);
-    if (result.isError) throw new Error('요청이 거부되었거나 실패했습니다.');
-    if (result.structuredContent !== undefined) return result.structuredContent;
-    const text = result.content?.find(item => item.type === 'text')?.text;
-    if (text === undefined) return null;
-    try { return JSON.parse(text); } catch { return text; }
+    let value = result.structuredContent;
+    if (value === undefined) {
+      const text = result.content?.find(item => item.type === 'text')?.text;
+      try { value = JSON.parse(text ?? "null"); } catch { value = text; }
+    }
+    if (result.isError) {
+      const error = new Error('요청이 거부되었거나 실패했습니다.');
+      if (typeof value?.code === "string") error.code = value.code;
+      throw error;
+    }
+    return value;
   };
   let disposed = false;
   const dispose = () => {

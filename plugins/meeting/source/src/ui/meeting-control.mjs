@@ -1,5 +1,6 @@
 
 
+import { isUploadErrorCode, uploadErrorText } from "../uploadErrors.ts";
 import { connectView, applyHostContext, watchChanges } from "./mcp-app.mjs";
 import { shouldRefreshView, createErrorConsumer, createPendingChanges, endedSessionToOpen, endedSessionToNotify, deferCompletionNavigation } from "./viewUpdates.ts";
 import {
@@ -3766,6 +3767,7 @@ async function uploadLargeFileViaStagedChunks(file, ctx, statusEl, bridge, opts 
       uploadId,
     });
     if (result?.ok === false) {
+      if (isUploadErrorCode(result.code)) throw result;
       throw new Error(result.error ?? "staged upload finish failed");
     }
     return sessionId;
@@ -3855,10 +3857,17 @@ async function mount() {
   let activeFloatingSessionId = null;
   const initialState = await bridge.callTool("meeting_view_state", {});
   const consumeError = createErrorConsumer(initialState.lastError);
+  function uploadMessage(failure) {
+    if (isUploadErrorCode(failure?.code)) {
+      return uploadErrorText(bridge.app.getHostContext()?.locale ?? "ko", failure.code);
+    }
+  }
   const pendingChanges = createPendingChanges();
   async function refreshChanges(result) {
     const state = await bridge.callTool("meeting_view_state", {});
-    if (consumeError(state.lastError)) showErrorToast("회의 처리 중 오류가 발생했습니다. 설정과 전사를 확인하세요.");
+    if (consumeError(state.lastError)) {
+      showErrorToast(uploadMessage(state.lastError.value) ?? "회의 처리 중 오류가 발생했습니다. 설정과 전사를 확인하세요.");
+    }
     const editing = !!scope.querySelector('.summary[data-summary-mode="edit"], .summary[data-summary-mode="busy"], .summary[data-summary-mode="regen"], .prompt-overlay');
     const dirty = !!scope.querySelector('[data-dirty="true"]');
     const detailTab = viewArea.querySelector(".detail-body")?.dataset.tab ?? "summary";
@@ -4726,7 +4735,7 @@ async function mount() {
         });
         if (result?.ok === false) {
           statusEl.classList.add("error");
-          statusEl.textContent = `업로드 실패: ${result.error ?? "unknown"}`;
+          statusEl.textContent = uploadMessage(result) ?? `업로드 실패: ${result.error ?? "unknown"}`;
           return;
         }
       } else {
@@ -4742,7 +4751,7 @@ async function mount() {
       setView("session-detail", sessionId);
     } catch (err) {
       statusEl.classList.add("error");
-      statusEl.textContent = `오류: ${(err?.message ?? err).toString().slice(0, 120)}`;
+      statusEl.textContent = uploadMessage(err) ?? `오류: ${(err?.message ?? err).toString().slice(0, 120)}`;
     } finally {
       uploadInFlight = false;
       activeUploadAbortController = null;

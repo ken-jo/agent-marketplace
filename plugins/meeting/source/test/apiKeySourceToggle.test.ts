@@ -289,6 +289,61 @@ describe("STT key resolution — resolveApiKey contract", () => {
     return { plugin, stage, finish };
   }
 
+  it.each([
+    ["ffprobe", "dependency-seal-mismatch"],
+    ["ffmpeg", "dependency-seal-mismatch"],
+    ["publishWorkerOutput", "ffmpeg-worker-unavailable"],
+    ["spawnWorker", "ffmpeg-worker-unavailable"],
+  ])("returns a portable upload failure for %s without retry or STT", async (failure, code) => {
+    const { root, context, spawn, publish, resolveApiKey, fetch } = stagedWorkerContext();
+    // Observe the actual diagnostic and invalidation paths stubbed by makeContext.
+    vi.mocked(diagnostics.diagnostic).mockRestore();
+    vi.mocked(ChangeStream.prototype.publish).mockRestore();
+    const launches: string[] = [];
+    const write = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    vi.stubEnv("AVE_MEETING_FFMPEG_PATH", undefined);
+    vi.stubEnv("AVE_MEETING_FFPROBE_PATH", undefined);
+    vi.stubEnv("AVE_MEETING_FFMPEG_DIR", undefined);
+    if (failure === "publishWorkerOutput") delete context.hostApi.publishWorkerOutput;
+    if (failure !== "spawnWorker") {
+      context.hostApi.spawnWorker = async (spec) => {
+        if (spec.command !== process.execPath) {
+          const tool = typeof spec.command === "string" ? spec.command : spec.command.executable;
+          launches.push(tool);
+          if (tool === failure) throw { code, message: "host detail" };
+        }
+        return spawn(spec);
+      };
+    }
+    const { plugin, stage, finish } = await stagedUploads(context);
+    try {
+      const sessionId = "failed-upload";
+      const { cursor } = await plugin.handlers.meeting_wait_changes({ cursor: "", waitMs: 0 });
+      const result = failure === "ffmpeg"
+        ? await plugin.handlers.meeting_upload_file({
+            sessionId, file: { name: "audio.wav", bytesBase64: Buffer.alloc(16 * 1024 * 1024).toString("base64") },
+          })
+        : await finish(await stage(sessionId));
+      expect(JSON.parse(JSON.stringify(result))).toEqual({ ok: false, error: code, code });
+      const state = JSON.parse(JSON.stringify(await plugin.handlers.meeting_view_state()));
+      const { changes } = await plugin.handlers.meeting_wait_changes({ cursor, waitMs: 0 });
+      expect(changes).toContainEqual({ kind: "meeting.error" });
+      expect(state.lastError.value).toEqual({ sessionId, code });
+      expect(write).toHaveBeenCalledWith(JSON.stringify({ plugin: "meeting", level: "warn", code }) + "\n");
+      expect(state.activeSessions).toEqual([]);
+      expect(await plugin.handlers.meeting_session_detail({ sessionId })).toBeNull();
+      expect(launches).toEqual(failure === "ffmpeg" ? ["ffprobe", "ffmpeg"] : failure === "ffprobe" ? ["ffprobe"] : []);
+      expect(publish).not.toHaveBeenCalled();
+      expect(resolveApiKey).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+      expect(readdirSync(join(context.pluginDataDir, "staged-uploads"))).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+      await plugin.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it.each(["cancel", "failed exit", "rejected start"])("uses probe 1 while Ave holds probe 0 after %s", async (end) => {
     const { root, context, spawn, publish, resolveApiKey, fetch } = stagedWorkerContext();
     const probes: string[] = [];
