@@ -4517,6 +4517,13 @@ export default async function createPlugin(context: HostPluginContext) {
           await releaseSessionStt(body.sessionId);
           return { ok: true };
         }
+        // A staged upload still receiving chunks has no upload controller yet.
+        for (const state of stagedUploads.values()) {
+          if (state.sessionId !== body.sessionId) continue;
+          cleanupStagedUpload(state.uploadId, { abort: true, reason: "session-cancel" });
+          await releaseSessionStt(body.sessionId);
+          return { ok: true };
+        }
         // Drop the session WITHOUT calling summaryProvider — saves LLM cost
         // when the user cancels mid-recording. Also removes the persisted
         // session JSON so the cancelled meeting doesn't show in 회의록 list.

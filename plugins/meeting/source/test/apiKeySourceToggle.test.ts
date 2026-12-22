@@ -291,6 +291,25 @@ describe("STT key resolution — resolveApiKey contract", () => {
     return { plugin, stage, finish };
   }
 
+  it("cancels a staged upload that is still receiving by its session id", async () => {
+    const { root, context } = stagedWorkerContext();
+    const { plugin, stage } = await stagedUploads(context);
+    const append = (uploadId: string) => plugin.handlers.meeting_stage_upload_chunk({
+      uploadId, offset: 1, bytesBase64: "AQ==",
+    });
+    try {
+      const cancelled = await stage("cancelled", 2);
+      const other = await stage("other", 2);
+      await expect(plugin.handlers.meeting_cancel({ sessionId: "cancelled" })).resolves.toEqual({ ok: true });
+      await expect(append(cancelled.uploadId)).rejects.toThrow("staged upload not found");
+      await expect(append(other.uploadId)).resolves.toMatchObject({ complete: true });
+      await expect(stage("cancelled", 2)).resolves.toMatchObject({ uploadId: expect.any(String) });
+    } finally {
+      await plugin.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it.each(["direct", "staged"])("reserves the failed %s session until lease cleanup finishes", async route => {
     const { root, context, spawn, resolveApiKey, fetch } = stagedWorkerContext();
     context.hostApi.spawnWorker = spawn;
