@@ -549,7 +549,7 @@ describe("manifest contract — runtime/startup hardening", () => {
     expect(manifest.emittedEvents).toBeUndefined();
     expect(manifest.tools.find(t => t.name === "index_wait_changes")?._meta?.ui?.visibility).toEqual(["app"]);
     expect(manifest.ui[0]).toMatchObject({ kind: "mcp-app", resourceUri: "ui://local-indexer/control" });
-    expect(manifest.uiResources).toEqual([{ uri: "ui://local-indexer/control" }]);
+    expect(manifest.uiResources).toEqual([{ uri: "ui://local-indexer/control", hostCapabilities: ["serverTools", "message"] }]);
     expect(manifest.capabilities).toContain("knowledge-index");
   });
 
