@@ -1483,7 +1483,7 @@ const STYLES = `
   border-radius: 999px;
   background: var(--color-background-info);
   border: 1px solid color-mix(in srgb, var(--color-ring-info) 42%, transparent);
-  color: var(--color-background-info);
+  color: var(--color-text-inverse);
   font-size: 12px;
   font-weight: 800;
 }
@@ -1773,7 +1773,7 @@ const STYLES = `
 .ave-meeting-ui .detail-meta-category {
   background: var(--color-background-info);
   border-color: var(--color-ring-info);
-  color: var(--color-background-info);
+  color: var(--color-text-inverse);
 }
 .ave-meeting-ui .back-btn {
   border-radius: 8px;
