@@ -645,6 +645,8 @@ let notesPollInterval = null;
 let startTime = 0;
 let pausedAccum = 0;
 let pausedAt = 0;
+// Length at the moment a device change failed: nothing is recorded since then.
+let lostAtMs = null;
 let lastNotesCount = -1;
 let rafId = 0;
 
@@ -674,6 +676,9 @@ function setCaptureBadge(mode, hint, hintKey) {
     captureBadge.textContent = detail
       ? `${t("microphoneOnly")} — ${detail}`
       : t("capturingMic");
+  } else if (mode === "lost") {
+    captureBadge.classList.add("mic");
+    captureBadge.textContent = `${t("captureLost")} — ${detail}`;
   } else {
     captureBadge.textContent = t("starting");
   }
@@ -686,6 +691,10 @@ function fmtTime(ms) {
 
 function elapsedMs() {
   if (!started) return 0;
+  return lostAtMs ?? runningMs();
+}
+
+function runningMs() {
   const activePauseMs = isPaused && pausedAt > 0 ? Date.now() - pausedAt : 0;
   return Date.now() - startTime - pausedAccum - activePauseMs;
 }
@@ -702,7 +711,7 @@ function discardText() {
     : t("discardLength").replace("{length}", fmtTime(elapsedMs()));
   return {
     title: t("discardTitle"),
-    body: isPaused ? lost : `${lost}\n${t("discardRunning")}`,
+    body: isPaused || lostAtMs !== null ? lost : `${lost}\n${t("discardRunning")}`,
     keep: t("discardKeep"),
     discard: t("discardConfirm"),
   };
@@ -936,7 +945,16 @@ async function restartCapture() {
       ...(captureMode ? { captureMode } : {}),
       ...(preferredMicId ? { micId: preferredMicId } : {}),
     });
-    if (!res || res.ok !== true) throw new Error(res?.error || "restart refused");
+    if (!res || res.ok !== true) {
+      // The host has closed the previous device by now.
+      lostAtMs ??= runningMs();
+      setCaptureBadge("lost", (res?.error || "restart refused").toString().slice(0, 60));
+      return;
+    }
+    if (lostAtMs !== null) {
+      startTime += runningMs() - lostAtMs;
+      lostAtMs = null;
+    }
     setCaptureBadge(res.mode === "loopback" ? "loopback" : "mic");
   } catch (err) {
     setCaptureBadge("mic", (err?.message ?? err).toString().slice(0, 60));

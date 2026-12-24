@@ -2111,6 +2111,12 @@ export default async function createPlugin(context: HostPluginContext) {
   const sessionCaptures = new Map<string, { capture: AudioCaptureHandle; chunker: AudioChunker }>();
   /** Captures the host is still opening. Ending the capture of a session withdraws its entry. */
   const openingCaptures = new Map<string, object>();
+  /**
+   * Openings and device changes of a recording run one after another: the host
+   * allows one capture. Ending the capture drops the entry, and with it every
+   * change that still waits.
+   */
+  const captureChanges = new Map<string, { last: Promise<unknown> }>();
   class CaptureWithdrawnError extends Error {
     constructor() { super("the recording ended while the audio device was opening"); }
   }
@@ -2254,6 +2260,12 @@ export default async function createPlugin(context: HostPluginContext) {
    */
   async function endSessionCapture(sessionId: string, opts: { flush: boolean }): Promise<void> {
     openingCaptures.delete(sessionId);
+    captureChanges.delete(sessionId);
+    await closeSessionCapture(sessionId, opts);
+  }
+
+  /** The part of `endSessionCapture` that a device change needs: waiting changes stay. */
+  async function closeSessionCapture(sessionId: string, opts: { flush: boolean }): Promise<void> {
     const entry = sessionCaptures.get(sessionId);
     if (!entry) return;
     sessionCaptures.delete(sessionId);
@@ -2352,8 +2364,10 @@ export default async function createPlugin(context: HostPluginContext) {
     if (segmentCount > 0 || (persisted?.transcript?.length ?? 0) > 0) {
       // Preserve. Mark finalized=true so the session appears in
       // listFinished() / 회의록 list with the regenerate button.
-      const base = persisted ?? (session
+      // The stored copy can be behind the one in memory.
+      const base = session && segmentCount > (persisted?.transcript?.length ?? 0)
         ? {
+            ...persisted,
             sessionId,
             context: session.context,
             transcript: [...session.transcript],
@@ -2362,7 +2376,7 @@ export default async function createPlugin(context: HostPluginContext) {
             createdAt: session.createdAt,
             updatedAt: session.updatedAt,
           }
-        : null);
+        : persisted;
       if (base) {
         try {
           sessionStore.save({
@@ -2796,7 +2810,9 @@ export default async function createPlugin(context: HostPluginContext) {
         return { ok: false, mode: "mic" as const, fallbackReason: (err as Error).message };
       }
       try {
-        await beginSessionCapture(sid, { systemAudio: wantsSystemAudio, microphoneDeviceId: micId });
+        const opened = beginSessionCapture(sid, { systemAudio: wantsSystemAudio, microphoneDeviceId: micId });
+        captureChanges.set(sid, { last: opened.catch(() => { /* answered below */ }) });
+        await opened;
       } catch (err) {
         // The recording cannot proceed without audio, so it does not: the
         // session is torn back down rather than left open recording nothing.
@@ -2872,7 +2888,7 @@ export default async function createPlugin(context: HostPluginContext) {
   /**
    * Swap microphone or capture mode mid-recording.
    *
-   * The chunker is NOT rebuilt: `endSessionCapture` flushes what it held and
+   * The chunker is NOT rebuilt: `closeSessionCapture` flushes what it held and
    * the new capture starts a fresh one, so the transcript's time axis restarts
    * at zero for the new chain. That is the same behaviour the renderer had —
    * it preserved its cursor — and it is worth naming as the difference it is
@@ -2886,19 +2902,27 @@ export default async function createPlugin(context: HostPluginContext) {
       captureMode?: unknown;
       micId?: unknown;
     };
-    await endSessionCapture(sid, { flush: true });
-    // Flushing transcribes, which leaves time to stop or cancel.
-    if (!activeSessions.has(sid) || stopInflight.has(sid)) return { ok: false, error: "not recording" };
-    try {
-      await beginSessionCapture(sid, {
-        systemAudio: body.captureMode !== "mic-only",
-        ...(typeof body.micId === "string" && body.micId ? { microphoneDeviceId: body.micId } : {}),
-      });
-    } catch (err) {
-      return { ok: false, error: (err as Error).message };
-    }
-    const opened = sessionCaptures.get(sid)?.capture.opened;
-    return { ok: true, mode: opened?.systemAudio === true ? "loopback" : "mic" };
+    const changes = captureChanges.get(sid) ?? { last: Promise.resolve() };
+    captureChanges.set(sid, changes);
+    const ended = () => captureChanges.get(sid) !== changes || !activeSessions.has(sid) || stopInflight.has(sid);
+    const change = changes.last.then(async () => {
+      if (ended()) return { ok: false, error: "not recording" };
+      await closeSessionCapture(sid, { flush: true });
+      // Flushing transcribes, which leaves time to stop or cancel.
+      if (ended()) return { ok: false, error: "not recording" };
+      try {
+        await beginSessionCapture(sid, {
+          systemAudio: body.captureMode !== "mic-only",
+          ...(typeof body.micId === "string" && body.micId ? { microphoneDeviceId: body.micId } : {}),
+        });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+      const opened = sessionCaptures.get(sid)?.capture.opened;
+      return { ok: true, mode: opened?.systemAudio === true ? "loopback" : "mic" };
+    });
+    changes.last = change.catch(() => { /* the caller has the answer */ });
+    return change;
   };
 
   /**

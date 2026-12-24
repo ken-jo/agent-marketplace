@@ -45,12 +45,13 @@ afterEach(() => {
 });
 
 describe("cancel on the recorder card", () => {
-  async function open(state: Record<string, unknown> = {}, begin: unknown = { ok: true, mode: "mic" }) {
+  async function open(state: Record<string, unknown> = {}, begin: unknown = { ok: true, mode: "mic" }, more: Record<string, unknown> = {}) {
     serve({
       meeting_recorder_state: { sessionId: "s", recording: false, paused: false, ...state },
       meeting_recorder_begin_capture: begin,
       meeting_recorder_levels: { peaks: [] },
       meeting_recorder_microphones: { ok: true, devices: [] },
+      ...more,
     });
     // @ts-ignore a page script has no types
     await import("../src/ui/recorder-card.js");
@@ -116,6 +117,26 @@ describe("cancel on the recorder card", () => {
     await settle();
     expect(question()).toBeNull();
     expect(called("meeting_cancel")).toHaveLength(1);
+  });
+
+  it("says that nothing is recorded after a failed device change, until one works", async () => {
+    let answer: unknown = { ok: false, error: "device busy" };
+    await open({}, undefined, { meeting_recorder_restart_capture: () => answer });
+    await vi.advanceTimersByTimeAsync(5_000);
+    page.click(page.button("마이크만"));
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(page.root.textContent).toContain("녹음이 멈췄습니다 — device busy");
+    expect(page.root.textContent).toContain("00:05");
+    page.click(page.button("취소"));
+    expect(question()?.textContent).toContain("00:05");
+    expect(question()?.textContent).not.toContain("녹음은 계속됩니다");
+    page.click(page.button("녹음 유지"));
+
+    answer = { ok: true, mode: "loopback" };
+    page.click(page.button("혼합"));
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(page.root.textContent).not.toContain("녹음이 멈췄습니다");
+    expect(page.root.textContent).toContain("00:07");
   });
 
   it("claims no length on a card that joined a running recording", async () => {

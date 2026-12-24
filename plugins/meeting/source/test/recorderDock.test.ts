@@ -356,6 +356,60 @@ describe("a recording that ends while the host still opens something for it", ()
     expect(opening[1]!.stop).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ["cancel", (plugin: Awaited<ReturnType<typeof createPlugin>>) => plugin.handlers.meeting_cancel({ sessionId: "dock-a" })],
+    ["stop", (plugin: Awaited<ReturnType<typeof createPlugin>>) => plugin.handlers.meeting_stop({ sessionId: "dock-a" })],
+    ["closing the dock", async () => dock.fireDetached("user-closed")],
+    ["cancel and a new start", async (plugin: Awaited<ReturnType<typeof createPlugin>>) => {
+      await plugin.handlers.meeting_cancel({ sessionId: "dock-a" });
+      await plugin.handlers.meeting_start({ sessionId: "dock-a" });
+      void plugin.handlers.meeting_recorder_begin_capture({});
+    }],
+  ])("drops a device change that still waits after %s", async (how, end) => {
+    const { opening, plugin, started, startAudioCapture } = await begin();
+    await opening[0]!.open();
+    await started;
+    const first = plugin.handlers.meeting_recorder_restart_capture({ micId: "B" });
+    await vi.waitFor(() => expect(opening).toHaveLength(2));
+    const second = plugin.handlers.meeting_recorder_restart_capture({ micId: "C" });
+    // The first change is still opening: ending does not wait for it.
+    await end(plugin);
+    await opening[1]!.open();
+    await expect(first).resolves.toMatchObject({ ok: false });
+    await expect(second).resolves.toMatchObject({ ok: false });
+    expect(opening[1]!.stop).toHaveBeenCalledTimes(1);
+    expect(startAudioCapture).toHaveBeenCalledTimes(how === "cancel and a new start" ? 3 : 2);
+    expect(startAudioCapture).not.toHaveBeenCalledWith(expect.objectContaining({ microphoneDeviceId: "C" }));
+  });
+
+  it("applies device changes made while the recording still opens, the last one last", async () => {
+    const { opening, plugin, started, startAudioCapture } = await begin();
+    const first = plugin.handlers.meeting_recorder_restart_capture({ micId: "B" });
+    const second = plugin.handlers.meeting_recorder_restart_capture({ micId: "C" });
+    await opening[0]!.open();
+    await expect(started).resolves.toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(opening).toHaveLength(2));
+    expect(opening[0]!.stop).toHaveBeenCalledTimes(1);
+    await opening[1]!.open();
+    await expect(first).resolves.toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(opening).toHaveLength(3));
+    expect(opening[1]!.stop).toHaveBeenCalledTimes(1);
+    await opening[2]!.open();
+    await expect(second).resolves.toMatchObject({ ok: true });
+    expect(startAudioCapture).toHaveBeenLastCalledWith(expect.objectContaining({ microphoneDeviceId: "C" }));
+    expect(opening[2]!.stop).not.toHaveBeenCalled();
+  });
+
+  it("keeps the longer transcript when the user closes the dock", async () => {
+    const { opening, started, store } = await begin({}, true);
+    await opening[0]!.open();
+    await started;
+    // The stored copy is behind the one in memory.
+    store.save({ ...store.load("dock-a")!, transcript: [] });
+    dock.fireDetached("user-closed");
+    expect(store.load("dock-a")).toMatchObject({ finalized: true, transcript });
+  });
+
   it("turns a running microphone off when the user closes the dock", async () => {
     const { opening, started } = await begin();
     await opening[0]!.open();
