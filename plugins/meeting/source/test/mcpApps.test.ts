@@ -44,7 +44,7 @@ describe("meeting MCP Apps contract", () => {
   });
 
   it("declares only audited reads and keeps every UI tool app-visible", () => {
-    const reads = ["meeting_transcript", "meeting_sessions", "meeting_previous_sessions", "meeting_sessions_by_category", "meeting_categories", "meeting_session_detail", "meeting_related_sessions", "meeting_list_preps", "meeting_get_prep", "meeting_recorder_state", "meeting_recorder_levels", "meeting_view_state", "meeting_wait_changes"];
+    const reads = ["meeting_transcript", "meeting_sessions", "meeting_previous_sessions", "meeting_sessions_by_category", "meeting_categories", "meeting_session_detail", "meeting_related_sessions", "meeting_list_preps", "meeting_get_prep", "meeting_recorder_microphones", "meeting_recorder_state", "meeting_recorder_levels", "meeting_view_state", "meeting_wait_changes"];
     expect(manifest.tools.filter(t => t.annotations?.readOnlyHint).map(t => t.name).sort()).toEqual(reads.sort());
     for (const file of readdirSync(join(source, "src/ui"))) {
       if (!/\.(mjs|js)$/.test(file)) continue;

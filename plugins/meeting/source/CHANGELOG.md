@@ -3,6 +3,7 @@
 ## [0.11.1] - Unreleased
 
 - Declare that the meeting page and the recorder card call the extension's own tools. Since Ave 0.16.0 a page gets only what it declares, so the meeting page did not load and the recorder card's actions failed with "Method not found".
+- Declare the microphone list as a read, so the recorder card shows it without an approval card.
 
 ## [0.11.0] - Unreleased
 

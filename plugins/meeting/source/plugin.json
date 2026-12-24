@@ -1294,6 +1294,9 @@
                 "app"
               ]
             }
+          },
+          "annotations": {
+            "readOnlyHint": true
           }
         },
         {
