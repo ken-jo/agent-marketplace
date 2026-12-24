@@ -1131,6 +1131,10 @@ class LocalIndexer:
             try:
                 caption = self._caption_one(img.path)
             except Exception as exc:
+                # The plugin is stopping: without this the document would be
+                # saved as complete with its image text missing.
+                if getattr(exc, "cancelled", False):
+                    raise
                 _info(
                     log,
                     "indexer.caption.inline_skipped",

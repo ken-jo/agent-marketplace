@@ -160,11 +160,16 @@ class CaptionError(RuntimeError):
     egress for a runtime reason (a lease that was not issued, a revoked one).
     Missing configuration, an oversized file and a malformed request are
     not retryable; they fail the same way every time.
+
+    ``cancelled`` is True when the plugin ended the request because it is
+    stopping. That says nothing about the image, so the document must be
+    taken again as a whole.
     """
 
-    def __init__(self, message: str, *, retryable: bool = False) -> None:
+    def __init__(self, message: str, *, retryable: bool = False, cancelled: bool = False) -> None:
         super().__init__(message)
         self.retryable = retryable
+        self.cancelled = cancelled
 
 
 # HTTP statuses after which the same caption request may succeed.
@@ -215,8 +220,30 @@ def is_retryable_provider_failure(exc: BaseException) -> bool:
     return _is_transport_failure(exc)
 
 
+def _is_cancelled_by_stop(exc: BaseException) -> bool:
+    """The relay ended the request (499 ``cancelled``), or the channel to the plugin closed."""
+    if _status_of(exc) == 499:
+        try:
+            answer = exc.response.json()  # type: ignore[attr-defined]
+        except (AttributeError, ValueError):
+            return False
+        return isinstance(answer, dict) and answer.get("reason") == "cancelled"
+    seen: set[int] = set()
+    current: Optional[BaseException] = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if type(current).__name__ == "PeerClosed":
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
 def _provider_call_failed(label: str, exc: BaseException) -> CaptionError:
-    return CaptionError(f"{label} 호출 실패: {exc}", retryable=is_retryable_provider_failure(exc))
+    return CaptionError(
+        f"{label} 호출 실패: {exc}",
+        retryable=is_retryable_provider_failure(exc),
+        cancelled=_is_cancelled_by_stop(exc),
+    )
 
 
 def _image_to_data_url(path: Path) -> str:

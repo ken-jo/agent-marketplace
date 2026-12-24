@@ -1753,6 +1753,37 @@ describe("hostPlugin createPlugin", () => {
       await plugin.stop();
     });
 
+    it("a rebuild stopped after its scan, while embedding again, uses up no attempt", async () => {
+      const legacy = await legacyIndexFixture();
+      const docs = await savedFolders();
+      const reindexDefault = reindexMock.getMockImplementation()!;
+      let migrating = false;
+      let reached = false;
+      let stopWorker!: (err: Error) => void;
+      const cutOff = new Promise<never>((_resolve, reject) => { stopWorker = reject; });
+      cutOff.catch(() => undefined);
+      const hang = () => { reached = true; return cutOff; };
+      await oldIndexHolds(docs);
+      for (const doc of mockDocuments) (doc as any).content_state = "embed_failed";
+      // The startup pass repairs the same documents first.
+      reindexMock.mockImplementation(async (path: string) => migrating ? hang() : ({ status: "indexed", embedded: false, path }) as never);
+      const { ctx, logs } = makeContext(hostRoot, {}, { pluginDataDir: hostRoot });
+      const manifest = legacyIndexManifestMock.getMockImplementation();
+      legacyIndexManifestMock.mockImplementationOnce(async (path: string) => { migrating = true; return manifest ? manifest(path) : mockLegacyManifest; });
+      localIndexerStopMock.mockImplementationOnce(async () => { stopWorker(new WorkerCallError("stopped", "worker-incarnation-ended")); });
+      const plugin = await createPlugin(ctx);
+      try {
+        await plugin.onPublished?.();
+        await vi.waitFor(() => expect(reached).toBe(true));
+        await plugin.stop();
+      } finally {
+        reindexMock.mockImplementation(reindexDefault);
+      }
+      expect((await stat(join(legacy, "fts5.sqlite"))).isFile()).toBe(true);
+      await expect(stat(ledgerPath())).rejects.toMatchObject({ code: "ENOENT" });
+      expect(JSON.stringify(logs)).not.toContain("index_migration.completed");
+    });
+
     it("keeps the old index, counts the attempt, and keeps the manifest, when an old document is missing", async () => {
       const legacy = await legacyIndexFixture();
       const docs = await savedFolders();
