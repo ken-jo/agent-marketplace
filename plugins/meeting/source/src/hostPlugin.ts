@@ -2261,15 +2261,15 @@ export default async function createPlugin(context: HostPluginContext) {
   async function endSessionCapture(sessionId: string, opts: { flush: boolean }): Promise<void> {
     openingCaptures.delete(sessionId);
     captureChanges.delete(sessionId);
+    pausedSessions.delete(sessionId);
     await closeSessionCapture(sessionId, opts);
   }
 
-  /** The part of `endSessionCapture` that a device change needs: waiting changes stay. */
+  /** The part of `endSessionCapture` that a device change needs: waiting changes and a pause stay. */
   async function closeSessionCapture(sessionId: string, opts: { flush: boolean }): Promise<void> {
     const entry = sessionCaptures.get(sessionId);
     if (!entry) return;
     sessionCaptures.delete(sessionId);
-    pausedSessions.delete(sessionId);
     try {
       await entry.capture.stop();
     } catch (err) {
