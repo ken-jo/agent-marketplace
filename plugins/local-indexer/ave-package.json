@@ -2,8 +2,8 @@
   "schemaVersion": 2,
   "kind": "plugin",
   "name": "local-indexer",
-  "version": "0.8.5",
-  "minAppVersion": "0.15.0",
+  "version": "0.8.7",
+  "minAppVersion": "0.16.0",
   "hostProtocol": "5",
   "displayName": "Ave Local Indexer",
   "description": "Local Indexer 문서 파일 자동 인덱싱 및 문서 검색 익스텐션. 폴더 감시(chokidar), PDF/Markdown 파싱, 한국어 형태소 분석(kiwi), FTS5 기반 검색. 인덱스 위치: 색인 워커 전용 상태 디렉터리(또는 사용자가 지정한 인덱스 저장 경로)",
@@ -37,7 +37,7 @@
       },
       "requires": {
         "hostProtocol": "5",
-        "minAppVersion": "0.15.0"
+        "minAppVersion": "0.16.0"
       },
       "sandbox": {
         "read": [
@@ -73,9 +73,9 @@
     "artifact": {
       "release": {
         "repo": "ken-jo/agent-marketplace",
-        "tag": "local-indexer-v0.8.5",
-        "asset": "local-indexer-0.8.5.zip",
-        "sha256": "d85c812038bdbfeb36460c3e2c8fcc8941c3ea59013a8f69c829ce67055e0500"
+        "tag": "local-indexer-v0.8.7",
+        "asset": "local-indexer-0.8.7.zip",
+        "sha256": "7b941c1ef1cdb53721d1b40ffb0fc381c8b2f2511feada3677690ce8105c368e"
       }
     }
   }
