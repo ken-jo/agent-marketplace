@@ -336,7 +336,7 @@ describe("the host side", () => {
     store.save(finished(over));
     const before = file();
     await expect(plugin.handlers.meeting_cancel({ sessionId: "done" }))
-      .rejects.toThrow(/already finished, its minutes were kept/);
+      .rejects.toThrow(/already finished, its content was kept/);
     expect(file()).toBe(before);
   });
 

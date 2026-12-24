@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DetachReason } from "@ave/plugin-contract";
 import createPlugin from "../src/hostPlugin.js";
+import { SessionStore, type PersistedSession } from "../src/persistence/sessionStore.js";
 
 type EventHandler = (data: unknown) => void;
 type DetachListener = (reason: DetachReason) => void;
@@ -254,5 +255,136 @@ describe("detach reason decides whether the recording was orphaned", () => {
     // The control: `meeting.started` DID fire, so an empty `meeting.ended`
     // filter means "not cancelled" rather than "no events were recorded".
     expect(events.filter((e) => e.type === "meeting.started")).toHaveLength(1);
+  });
+});
+
+describe("a recording that ends while the host still opens something for it", () => {
+  let dock: ReturnType<typeof makeFakeDock>;
+  beforeEach(() => { dock = makeFakeDock(); });
+
+  /** A host that opens one capture at a time, each when the test says so. */
+  function slowCapture() {
+    const opening: Array<{ open: () => Promise<void>; stop: ReturnType<typeof vi.fn> }> = [];
+    const startAudioCapture = vi.fn(() => new Promise((resolve) => {
+      const stop = vi.fn(async () => {});
+      opening.push({
+        stop,
+        open: async () => {
+          resolve({ captureId: "c", opened: { microphone: true, systemAudio: false }, onFrame: () => {}, onEnd: () => {}, stop });
+          await new Promise((done) => setTimeout(done, 0));
+        },
+      });
+    }));
+    return { opening, startAudioCapture };
+  }
+  const transcript = [{
+    id: "1", speaker: "A", original: "hello", startSec: 0, endSec: 1, isFinal: true, source: "live", createdAt: "2026-01-01T00:00:00.000Z",
+  }] as unknown as PersistedSession["transcript"];
+  /** Begin to record; `resumed` continues an interrupted recording that has a transcript. */
+  async function begin(extra: Record<string, unknown> = {}, resumed = false) {
+    const host = slowCapture();
+    const { context } = makeContext(dock, {
+      startAudioCapture: host.startAudioCapture,
+      callLlm: async () => JSON.stringify({ title: "t", summary: "s", highlights: [], actionItems: [] }),
+      ...extra,
+    });
+    const at = "2026-01-01T00:00:00.000Z";
+    const store = new SessionStore(join(context.pluginDataDir, "sessions"));
+    if (resumed) store.save({ sessionId: "dock-a", transcript, intermediateSummaries: [], finalized: false, createdAt: at, updatedAt: at });
+    const plugin = await createPlugin(context as unknown as Parameters<typeof createPlugin>[0]);
+    await plugin.handlers.meeting_start({ sessionId: "dock-a" });
+    const started = plugin.handlers.meeting_recorder_begin_capture({});
+    return { ...host, plugin, started, store };
+  }
+
+  it.each([
+    ["cancel", (plugin: Awaited<ReturnType<typeof createPlugin>>) => plugin.handlers.meeting_cancel({ sessionId: "dock-a" })],
+    ["stop", (plugin: Awaited<ReturnType<typeof createPlugin>>) => plugin.handlers.meeting_stop({ sessionId: "dock-a" })],
+    ["closing the dock", async () => dock.fireDetached("user-closed")],
+  ])("turns the microphone off again after %s", async (_, end) => {
+    const { opening, plugin, started } = await begin();
+    await end(plugin);
+    await opening[0]!.open();
+    await expect(started).resolves.toMatchObject({ ok: false });
+    expect(opening[0]!.stop).toHaveBeenCalledTimes(1);
+
+    // The next recording gets the microphone and keeps it.
+    await plugin.handlers.meeting_start({ sessionId: "dock-b" });
+    const next = plugin.handlers.meeting_recorder_begin_capture({});
+    await opening[1]!.open();
+    await expect(next).resolves.toMatchObject({ ok: true });
+    expect(opening[1]!.stop).not.toHaveBeenCalled();
+  });
+
+  it("does not disturb the summary of a stop that is still running", async () => {
+    let answer!: (text: string) => void;
+    const callLlm = vi.fn(() => new Promise<string>((resolve) => { answer = resolve; }));
+    const { opening, plugin, started, store } = await begin({ callLlm }, true);
+    const stopped = plugin.handlers.meeting_stop({ sessionId: "dock-a" });
+    await vi.waitFor(() => expect(callLlm).toHaveBeenCalled());
+    await opening[0]!.open();
+    await expect(started).resolves.toMatchObject({ ok: false });
+    expect(opening[0]!.stop).toHaveBeenCalledTimes(1);
+    answer(JSON.stringify({ title: "t", summary: "s", highlights: [], actionItems: [] }));
+    await expect(stopped).resolves.toMatchObject({ title: "t" });
+    expect(store.load("dock-a")).toMatchObject({ finalized: true, transcript, finalSummary: { title: "t" } });
+  });
+
+  it("leaves a new start of the same session alone", async () => {
+    const { opening, plugin, started } = await begin();
+    await plugin.handlers.meeting_cancel({ sessionId: "dock-a" });
+    await plugin.handlers.meeting_start({ sessionId: "dock-a" });
+    const again = plugin.handlers.meeting_recorder_begin_capture({});
+    await opening[0]!.open();
+    await expect(started).resolves.toMatchObject({ ok: false });
+    await opening[1]!.open();
+    await expect(again).resolves.toMatchObject({ ok: true });
+    expect(opening[0]!.stop).toHaveBeenCalledTimes(1);
+    expect(opening[1]!.stop).not.toHaveBeenCalled();
+    await expect(plugin.handlers.meeting_recorder_state()).resolves.toMatchObject({ sessionId: "dock-a", recording: true });
+  });
+
+  it("turns the new microphone off when the recording is cancelled during a device change", async () => {
+    const { opening, plugin, started } = await begin();
+    await opening[0]!.open();
+    await expect(started).resolves.toMatchObject({ ok: true });
+    const changed = plugin.handlers.meeting_recorder_restart_capture({ micId: "other" });
+    await vi.waitFor(() => expect(opening).toHaveLength(2));
+    await plugin.handlers.meeting_cancel({ sessionId: "dock-a" });
+    await opening[1]!.open();
+    await expect(changed).resolves.toMatchObject({ ok: false });
+    expect(opening[1]!.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("turns a running microphone off when the user closes the dock", async () => {
+    const { opening, started } = await begin();
+    await opening[0]!.open();
+    await expect(started).resolves.toMatchObject({ ok: true });
+    dock.fireDetached("user-closed");
+    expect(opening[0]!.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("takes the card down again when it was cancelled before the dock had it", async () => {
+    let attach!: () => void;
+    const ready = new Promise<void>((resolve) => { attach = resolve; });
+    const { context } = makeContext(dock, {
+      attachFloatingPanel: async (request: { extensionId: string }) => { await ready; return dock.attachFloatingPanel(request); },
+    });
+    const plugin = await createPlugin(context as unknown as Parameters<typeof createPlugin>[0]);
+    const started = plugin.handlers.meeting_start({ sessionId: "dock-a" });
+    const refused = expect(started).rejects.toThrow(/cancelled/);
+    await expect(plugin.handlers.meeting_start({ sessionId: "dock-b" })).rejects.toThrow(/already open/);
+    await plugin.handlers.meeting_cancel({ sessionId: "dock-a" });
+    attach();
+    await refused;
+    expect(dock.detached).toEqual(["panel-1"]);
+    await expect(plugin.handlers.meeting_recorder_state()).resolves.toBeNull();
+  });
+
+  it("generates no new minutes for a recording that is still running", async () => {
+    const { opening, plugin, started } = await begin({}, true);
+    await opening[0]!.open();
+    await started;
+    await expect(plugin.handlers.meeting_regenerate_summary({ sessionId: "dock-a" })).rejects.toThrow(/still recording/);
   });
 });

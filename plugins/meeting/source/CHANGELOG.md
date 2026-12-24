@@ -9,6 +9,9 @@ This version asks before a recording or an edited summary is lost.
 - An edit counts wherever it was made: the page reads the stored minutes before it decides whether to ask. Minutes that are edited while new ones are being generated are kept, and the page says so.
 - `meeting_cancel` keeps finished minutes: for a finished session it returns an error instead of deleting it. A capture that still runs for it is ended.
 - A finished session cannot be started again: `meeting_start`, `meeting_open_floating_window` and `batch_processing_audio` return an error for its id. Before, the start wrote an empty session over the minutes and the transcript.
+- The microphone is turned off when a recording is cancelled or stopped while the audio device is still opening, and when the recorder is closed. Before, it could stay on, and the next recording was refused. A recorder that was cancelled before it appeared does not appear any more.
+- A summary or transcription that comes back late no longer writes over a finished meeting or brings a cancelled one back.
+- `meeting_regenerate_summary` returns an error while the session is still recording.
 - The category label of a meeting, the short messages and the error line are readable again: their text had the colour of its background.
 - Declare that the meeting page and the recorder card call the extension's own tools. Since Ave 0.16.0 a page gets only what it declares, so the meeting page did not load and the recorder card's actions failed with "Method not found".
 - Declare the microphone list as a read, so the recorder card shows it without an approval card.

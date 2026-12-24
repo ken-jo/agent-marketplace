@@ -562,6 +562,8 @@ export class MeetingPipeline {
   }
 
   private persistSession(session: SessionState): void {
+    // A summary or transcription can come back after the session was cancelled or finished.
+    if (this.sessions.get(session.sessionId) !== session) return;
     try {
       this.onSessionUpdate?.(session);
     } catch (err) {

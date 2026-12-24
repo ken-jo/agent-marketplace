@@ -2087,6 +2087,8 @@ export default async function createPlugin(context: HostPluginContext) {
    * only way that still holds: every recorder tool acts on THIS session and
    * ignores any sessionId in its arguments.
    */
+  /** A panel the host is still attaching. Cancelling its session clears it. */
+  let attachingPanel: { sessionId: string } | null = null;
   let recorderPanel: {
     sessionId: string;
     context?: MeetingContext;
@@ -2107,6 +2109,11 @@ export default async function createPlugin(context: HostPluginContext) {
    * here does not merely waste a handle, it blocks the next recording.
    */
   const sessionCaptures = new Map<string, { capture: AudioCaptureHandle; chunker: AudioChunker }>();
+  /** Captures the host is still opening. Ending the capture of a session withdraws its entry. */
+  const openingCaptures = new Map<string, object>();
+  class CaptureWithdrawnError extends Error {
+    constructor() { super("the recording ended while the audio device was opening"); }
+  }
   /**
    * Recordings the user has paused.
    *
@@ -2176,13 +2183,33 @@ export default async function createPlugin(context: HostPluginContext) {
       );
     }
     const chunker = createAudioChunker(LOOPBACK_SAMPLE_RATE);
-    const capture = await start.call(hostApi, {
-      sampleRate: LOOPBACK_SAMPLE_RATE,
-      frameMs: CAPTURE_FRAME_MS,
-      microphone: true,
-      systemAudio: opts.systemAudio,
-      ...(opts.microphoneDeviceId ? { microphoneDeviceId: opts.microphoneDeviceId } : {}),
-    });
+    const opening = {};
+    openingCaptures.set(sessionId, opening);
+    let capture: AudioCaptureHandle;
+    try {
+      capture = await start.call(hostApi, {
+        sampleRate: LOOPBACK_SAMPLE_RATE,
+        frameMs: CAPTURE_FRAME_MS,
+        microphone: true,
+        systemAudio: opts.systemAudio,
+        ...(opts.microphoneDeviceId ? { microphoneDeviceId: opts.microphoneDeviceId } : {}),
+      });
+    } catch (err) {
+      if (openingCaptures.get(sessionId) !== opening) throw new CaptureWithdrawnError();
+      openingCaptures.delete(sessionId);
+      throw err;
+    }
+    if (openingCaptures.get(sessionId) !== opening) {
+      // Nobody else knows this capture: left running, it keeps the microphone
+      // on and the host refuses the next recording.
+      try {
+        await capture.stop();
+      } catch (err) {
+        diagnostic("warn", "meeting_capture.stop_failed", { sessionId, error: (err as Error).message });
+      }
+      throw new CaptureWithdrawnError();
+    }
+    openingCaptures.delete(sessionId);
     sessionCaptures.set(sessionId, { capture, chunker });
 
     capture.onFrame((frame) => {
@@ -2226,6 +2253,7 @@ export default async function createPlugin(context: HostPluginContext) {
    * start transcription work for a session about to be deleted.
    */
   async function endSessionCapture(sessionId: string, opts: { flush: boolean }): Promise<void> {
+    openingCaptures.delete(sessionId);
     const entry = sessionCaptures.get(sessionId);
     if (!entry) return;
     sessionCaptures.delete(sessionId);
@@ -2278,6 +2306,7 @@ export default async function createPlugin(context: HostPluginContext) {
     // leak — it blocks every later recording, and nothing would say why. When
     // the session already stopped cleanly this is a no-op.
     void endSessionCapture(sessionId, { flush: false }).catch(() => { /* teardown */ });
+    if (attachingPanel?.sessionId === sessionId) attachingPanel = null;
     const panel = recorderPanel;
     if (!panel || panel.sessionId !== sessionId) return;
     // Cleared BEFORE the await. `detach()` resolves after the host has torn
@@ -2313,6 +2342,8 @@ export default async function createPlugin(context: HostPluginContext) {
    */
   function cancelOrphanedSession(sessionId: string, reason: string): void {
     if (!activeSessions.has(sessionId)) return;
+    // The card is gone, but the host keeps the microphone on until it is told.
+    void endSessionCapture(sessionId, { flush: false });
 
     const session = pipeline.getSession(sessionId);
     const segmentCount = session?.transcript?.length ?? 0;
@@ -2769,8 +2800,11 @@ export default async function createPlugin(context: HostPluginContext) {
       } catch (err) {
         // The recording cannot proceed without audio, so it does not: the
         // session is torn back down rather than left open recording nothing.
-        activeSessions.delete(sid);
-        try { pipeline.resetSession(sid); } catch { /* best-effort */ }
+        // Whoever withdrew the capture already did that, or started it again.
+        if (!(err instanceof CaptureWithdrawnError)) {
+          activeSessions.delete(sid);
+          try { pipeline.resetSession(sid); } catch { /* best-effort */ }
+        }
         return { ok: false, mode: "mic" as const, fallbackReason: (err as Error).message };
       }
     }
@@ -2853,6 +2887,8 @@ export default async function createPlugin(context: HostPluginContext) {
       micId?: unknown;
     };
     await endSessionCapture(sid, { flush: true });
+    // Flushing transcribes, which leaves time to stop or cancel.
+    if (!activeSessions.has(sid) || stopInflight.has(sid)) return { ok: false, error: "not recording" };
     try {
       await beginSessionCapture(sid, {
         systemAudio: body.captureMode !== "mic-only",
@@ -3620,7 +3656,7 @@ export default async function createPlugin(context: HostPluginContext) {
     if (!isFinishedSession(sessionId)) return;
     diagnostic("info", "meeting_start.finished_kept", { sessionId });
     throw new Error(
-      `session is already finished, its minutes were kept: ${sessionId}. Use a new sessionId to record again`,
+      `session is already finished, its content was kept: ${sessionId}. Use a new sessionId to record again`,
     );
   };
 
@@ -3687,9 +3723,11 @@ export default async function createPlugin(context: HostPluginContext) {
     // would watch a recording that cannot start — and it would do so with the
     // first meeting's card gone from the screen. Whoever asked has to end the
     // recording that is running, which is a decision and not ours.
-    if (recorderPanel) {
+    if (attachingPanel?.sessionId === sessionId) return { ok: true, reused: true };
+    const other = recorderPanel ?? attachingPanel;
+    if (other) {
       throw new Error(
-        `[meeting] a recorder is already open for session ${recorderPanel.sessionId}; `
+        `[meeting] a recorder is already open for session ${other.sessionId}; `
         + "stop or cancel it before opening another",
       );
     }
@@ -3702,10 +3740,24 @@ export default async function createPlugin(context: HostPluginContext) {
       );
     }
 
-    const handle = await attach.call(hostApi, {
-      extensionId: RECORDER_PANEL_EXTENSION_ID,
-      height: RECORDER_PANEL_HEIGHT,
-    });
+    const attaching = { sessionId };
+    attachingPanel = attaching;
+    let handle: Awaited<ReturnType<typeof attach>>;
+    try {
+      handle = await attach.call(hostApi, {
+        extensionId: RECORDER_PANEL_EXTENSION_ID,
+        height: RECORDER_PANEL_HEIGHT,
+      });
+    } catch (err) {
+      if (attachingPanel === attaching) attachingPanel = null;
+      throw err;
+    }
+    if (attachingPanel !== attaching) {
+      // A card that appears after the cancel would start recording by itself.
+      await handle.detach().catch(() => { /* the host is already taking it down */ });
+      throw new Error(`[meeting] the recording was cancelled before its recorder opened: ${sessionId}`);
+    }
+    attachingPanel = null;
     recorderPanel = { sessionId, context: body.context, handle };
     invalidate("recorder");
 
@@ -4564,7 +4616,7 @@ export default async function createPlugin(context: HostPluginContext) {
           }
           if (uploadCancelled || panelOpen || running) return { ok: true };
           throw new Error(
-            `session is already finished, its minutes were kept: ${body.sessionId}. meeting_cancel only discards a recording in progress`,
+            `session is already finished, its content was kept: ${body.sessionId}. meeting_cancel only discards a recording in progress`,
           );
         }
         // Drop the session WITHOUT calling summaryProvider — saves LLM cost
@@ -4721,6 +4773,10 @@ export default async function createPlugin(context: HostPluginContext) {
           lengthTier?: unknown;
         };
         assertSessionId(body.sessionId);
+        // Not `activeSessions`: a session whose summary failed stays in there, and this is its way out.
+        if (sessionCaptures.has(body.sessionId)) {
+          throw new Error(`session is still recording: ${body.sessionId}. Use meeting_stop to finish it`);
+        }
         const persisted = sessionStore.load(body.sessionId);
         if (!persisted) throw new Error(`session not found: ${body.sessionId}`);
         if (!Array.isArray(persisted.transcript) || persisted.transcript.length === 0) {
