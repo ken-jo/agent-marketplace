@@ -1753,6 +1753,23 @@ describe("hostPlugin createPlugin", () => {
       await plugin.stop();
     });
 
+    it("does not bring back documents of the former default folder", async () => {
+      await legacyIndexFixture();
+      await oldIndexHolds(await savedFolders());
+      const former = join(hostRoot, "fixtures", "sample.md");
+      await mkdir(dirname(former), { recursive: true });
+      await writeFile(former, "# sample");
+      mockLegacyManifest.push({ ...mockLegacyManifest[0], docId: "old-sample", path: former });
+      const plugin = await createPlugin(makeContext(hostRoot, {}, { pluginDataDir: hostRoot }).ctx);
+      await plugin.onPublished?.();
+      try {
+        expect(await settledMigration(plugin)).toMatchObject({ phase: "completed", legacyDocuments: 2 });
+        expect(indexDocumentMock.mock.calls.map(([path]) => path)).not.toContain(former);
+      } finally {
+        await plugin.stop();
+      }
+    });
+
     it("a rebuild stopped after its scan, while embedding again, uses up no attempt", async () => {
       const legacy = await legacyIndexFixture();
       const docs = await savedFolders();
@@ -3108,12 +3125,79 @@ describe("hostPlugin createPlugin", () => {
     ).rejects.toThrow(/구조 조회 실패 \(d1\): worker offline/);
   });
 
-  it("keeps an explicit empty folders.json instead of falling back to fixtures", async () => {
-    const workspace = join(hostRoot, ".local-indexer-workspace");
+  describe("the folder earlier versions indexed by themselves", () => {
+    const doc = (id: string, path: string) => ({ id, doc_id: id, doc_name: id, doc_type: "md", type: "md", path });
+    const workspace = () => join(hostRoot, "plugin-data", ".local-indexer-workspace");
+    const start = async (documents: any[], saved?: string[], config = {}) => {
+      mockDocuments = documents;
+      if (saved) {
+        await mkdir(workspace(), { recursive: true });
+        await writeFile(join(workspace(), "folders.json"), JSON.stringify({ folders: saved }), "utf-8");
+      }
+      const plugin = await createPlugin(makeContext(hostRoot, config).ctx);
+      await plugin.onPublished();
+      return plugin;
+    };
+    const removed = () => removeDocumentMock.mock.calls.map(([id]) => id);
+
+    it("indexes no folder until one is chosen", async () => {
+      const plugin = await start([]);
+      expect((await plugin.handlers.index_folders()).folders).toEqual([]);
+    });
+
+    it("leaves the list and the index at the first start, and nothing else does", async () => {
+      const former = join(hostRoot, "fixtures");
+      const own = join(hostRoot, "docs");
+      const plugin = await start(
+        [doc("d-former", join(former, "a.md")), doc("d-own", join(own, "b.md")), doc("d-sibling", join(hostRoot, "fixtures-2", "c.md"))],
+        [former, own],
+      );
+      expect((await plugin.handlers.index_folders()).folders).toEqual([own]);
+      expect(JSON.parse(await readFile(join(workspace(), "folders.json"), "utf-8")).folders).toEqual([own]);
+      expect(removed()).toEqual(["d-former"]);
+    });
+
+    it("clears its documents when no folder list was ever saved", async () => {
+      await start([doc("d-former", join(hostRoot, "fixtures", "a.md"))]);
+      expect(removed()).toEqual(["d-former"]);
+    });
+
+    it("stays when the user chose it, a folder in it or a folder around it", async () => {
+      const former = join(hostRoot, "fixtures");
+      for (const folders of [[join(hostRoot, "docs"), former], [join(former, "mine")], [hostRoot]]) {
+        await rm(workspace(), { recursive: true, force: true });
+        const plugin = await start([doc("d-mine", join(former, "mine", "a.md"))], folders);
+        expect((await plugin.handlers.index_folders()).folders).toEqual(folders);
+        await plugin.stop();
+      }
+      await rm(workspace(), { recursive: true, force: true });
+      await start([doc("d-mine", join(former, "a.md"))], undefined, { scanFolders: [former] });
+      expect(removed()).toEqual([]);
+    });
+
+    it("stays when the user adds it after the first start", async () => {
+      const former = join(hostRoot, "fixtures");
+      await (await start([])).stop();
+      const plugin = await start([doc("d-mine", join(former, "a.md"))], [former]);
+      expect((await plugin.handlers.index_folders()).folders).toEqual([former]);
+      expect(removed()).toEqual([]);
+    });
+
+    it("tries again at the next start when a removal failed", async () => {
+      const documents = [doc("d-former", join(hostRoot, "fixtures", "a.md"))];
+      removeDocumentMock.mockRejectedValueOnce(new Error("busy"));
+      await (await start(documents)).stop();
+      await start(documents);
+      expect(removed()).toEqual(["d-former", "d-former"]);
+    });
+  });
+
+  it("keeps an explicit empty folders.json instead of falling back to scanFolders", async () => {
+    const workspace = join(hostRoot, "plugin-data", ".local-indexer-workspace");
     await mkdir(workspace, { recursive: true });
     await writeFile(join(workspace, "folders.json"), JSON.stringify({ folders: [] }), "utf-8");
 
-    const { ctx } = makeContext(hostRoot);
+    const { ctx } = makeContext(hostRoot, { scanFolders: [join(hostRoot, "docs")] });
     const plugin = await createPlugin(ctx);
 
     const res = await plugin.handlers.index_folders();

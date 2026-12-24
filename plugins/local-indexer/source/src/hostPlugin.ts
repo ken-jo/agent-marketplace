@@ -1499,6 +1499,9 @@ export default async function createPlugin(context: PluginRuntimeContext) {
   };
 
   let foldersConfigPath = join(workspaceSelection.path, "folders.json");
+  // Up to 0.8.6 this folder was indexed whenever no folder list was saved.
+  const formerDefaultFolder = resolve(context.hostRoot, "fixtures");
+  const formerDefaultClearedPath = (): string => join(workspaceSelection.path, "former-default-folder-cleared");
   const indexStateStores = [
     new IndexState(join(workspaceSelection.path, "index-state.json")),
     new IndexState(scopedStatePath),
@@ -1959,7 +1962,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
   // M2 fix: let으로 선언하여 rebuildIndexer에서 재할당 가능하게
   let autoIndexer = new FolderAutoIndexer({
     client: plugin,
-    folders: approvedFolders(scanFolders.length > 0 ? scanFolders : [resolve(context.hostRoot, "fixtures")]),
+    folders: approvedFolders(scanFolders),
     imageEmbeddingEnabled: isImageEmbeddingEnabled(),
     resolveScanPath,
     readRefusal: asFolderIoRefusal,
@@ -2064,8 +2067,8 @@ export default async function createPlugin(context: PluginRuntimeContext) {
 
   /**
    * The registered folders, and whether they came from the saved list
-   * (`folders.json`, an explicit empty list included) or from the default set
-   * used when that file is missing or unreadable.
+   * (`folders.json`, an explicit empty list included) or from the configured
+   * `scanFolders`, used when that file is missing or unreadable.
    */
   async function loadPersistedFolderSet(): Promise<{ folders: string[]; source: FolderSource }> {
     // Tool handlers are reachable only after publication, but may be invoked
@@ -2091,6 +2094,15 @@ export default async function createPlugin(context: PluginRuntimeContext) {
               continue;
             }
             const absPath = resolve(trimmed);
+            // Earlier versions saved their default folder ahead of the first
+            // folder the user added; anywhere else in the list the user chose it.
+            if (
+              input === parsed.folders[0] && absPath === formerDefaultFolder
+              && !scanFolders.includes(absPath) && !existsSync(formerDefaultClearedPath())
+            ) {
+              needsRewrite = true;
+              continue;
+            }
             if (isHighChurnFolderPath(absPath, userHome)) {
               console.error("warn", "index_folders.skip_high_churn_folder", {});
               needsRewrite = true;
@@ -2105,20 +2117,46 @@ export default async function createPlugin(context: PluginRuntimeContext) {
             await persistFolders(cleaned);
           }
           // 명시적 빈 folders.json 도 그대로 존중 — 사용자가 모든 폴더를
-          // 제거했는데 fixtures fallback 으로 자동 복원되면 의도가 깨진다.
+          // 제거했는데 scanFolders fallback 으로 자동 복원되면 의도가 깨진다.
           // 파일이 존재해 파싱에 성공했다면 길이와 무관하게 cleaned 를 반환.
           return { folders: cleaned, source: "saved" };
         }
       }
     } catch { /* 파싱 실패 시 기본값 사용 */ }
     return {
-      folders: scanFolders.length > 0 ? scanFolders : [resolve(context.hostRoot, "fixtures")],
+      folders: [...scanFolders],
       source: "fallback",
     };
   }
 
+  function isFormerDefaultDocument(path: string, folders: string[]): boolean {
+    return isWithinFolder(resolve(path), formerDefaultFolder)
+      && !folders.some((folder) => isWithinFolder(resolve(path), folder));
+  }
+
+  /** Once per workspace: drop what earlier versions indexed from the former default folder. */
+  async function clearFormerDefaultFolder(folders: string[]): Promise<void> {
+    if (existsSync(formerDefaultClearedPath())) return;
+    try {
+      const docs = (await plugin.listDocuments()) as LocalIndexerDocumentMeta[];
+      for (const doc of docs) {
+        if (doc.path && isFormerDefaultDocument(doc.path, folders)) await plugin.removeDocument(doc.doc_id);
+      }
+      for (const store of indexStateStores) {
+        const entries = await store.listEntries();
+        await store.removeEntries(
+          entries.map((entry) => entry.filePath).filter((path) => isFormerDefaultDocument(path, folders)),
+        );
+      }
+      await writeFile(formerDefaultClearedPath(), "", "utf-8");
+    } catch (err) {
+      // Without the marker the next start tries again.
+      console.error("warn", "local_indexer.former_default_folder.clear_failed", { error: errorLogFields(err) });
+    }
+  }
+
   // Registered-folder count for the nightly-rescan suggestion gate. Unlike
-  // loadPersistedFolders(), this has NO fixtures fallback — it reflects only
+  // loadPersistedFolders(), this is the union of both sources — it reflects only
   // what the user actually registered (config scanFolders ∪ persisted
   // folders.json). Reads plugin-local state only; never host routine storage.
   async function countRegisteredFolders(): Promise<number> {
@@ -3374,8 +3412,10 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         workspace: workspaceSelection.path,
         loadManifest: async () => {
           try {
-            assertApprovedFolders(await loadPersistedFolders());
+            const folders = await loadPersistedFolders();
+            assertApprovedFolders(folders);
             const manifest = await loadLegacyManifest(location.legacyIndexDir!);
+            manifest.documents = manifest.documents.filter((doc) => !isFormerDefaultDocument(doc.path, folders));
             for (const doc of manifest.documents) assertApprovedDrop(doc.path);
             return manifest;
           } catch (err) {
@@ -3499,6 +3539,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         allowedRoots,
         restrictedRoots: approvedSourceRoots !== null,
       });
+      await clearFormerDefaultFolder(folders);
       // Push the saved settings to the worker so a restart never reverts
       // the toggle. Failure is logged but does not abort startup —
       // captioning is opt-in and BM25/text indexing still works without it.

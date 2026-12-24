@@ -5,6 +5,7 @@
 - Declare what the page asks Ave for: calls to the extension's own tools and posting a question to the chat. Since Ave 0.16.0 a page gets only what it declares, so every action failed with "Method not found".
 - Require Ave 0.16.0, the first release that reads this declaration; an older Ave rejects the manifest.
 - Declare `index_get_settings` as a read, so the page reads its settings without an approval card.
+- Index nothing until a folder is chosen. Earlier versions added a `fixtures` folder inside Ave's own folder by themselves; the first start of this version takes it off the folder list and removes its documents from the index. Folders you added stay.
 
 ## [0.8.6] - Unreleased
 
