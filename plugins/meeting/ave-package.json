@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "kind": "plugin",
   "name": "meeting",
-  "version": "0.11.0",
+  "version": "0.11.2",
   "minAppVersion": "0.17.0",
   "hostProtocol": "5",
   "displayName": "Ave Meeting",
@@ -110,9 +110,9 @@
     "artifact": {
       "release": {
         "repo": "ken-jo/agent-marketplace",
-        "tag": "meeting-v0.11.0",
-        "asset": "meeting-0.11.0.zip",
-        "sha256": "8e26085f379b2620e2b33f3ccffefa2d3572fbd0289559a81df9ecff74fca026"
+        "tag": "meeting-v0.11.2",
+        "asset": "meeting-0.11.2.zip",
+        "sha256": "cc643c00f36da6a65dfbf5c01757b3cf627e8f2b7c1d98602e8710e8f18f0ee6"
       }
     }
   }
