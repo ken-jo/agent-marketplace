@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -38,6 +39,28 @@ def _channel_closed(*_args: Any) -> Dict[str, Any]:
     raise PeerClosed("worker control channel closed (shutdown)")
 
 
+class _Vectors:
+    """Keeps the vectors; ``embeds`` off is the provider that gave none."""
+
+    dimensions = 2
+    embeds = True
+
+    def embed_corpus(self, chunks: list[str]) -> list[list[float]]:
+        return [[0.1, 0.2] for _ in chunks] if self.embeds else []
+
+    def upsert(self, _rows: list[Dict[str, Any]]) -> None: ...
+
+    def delete_by_chunk_ids(self, _ids: list[str]) -> None: ...
+
+
+def _saved(tmp_path: Path) -> tuple[list[Any], list[Any]]:
+    with sqlite3.connect(tmp_path / "fts5.sqlite") as conn:
+        return (
+            conn.execute("SELECT * FROM documents").fetchall(),
+            conn.execute("SELECT * FROM chunks").fetchall(),
+        )
+
+
 def _indexer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: Callable[..., Any], text: str) -> tuple[LocalIndexer, Path]:
     image = tmp_path / "page.png"
     image.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
@@ -48,7 +71,9 @@ def _indexer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: Callable[.
         sqlite_path=str(tmp_path / "fts5.sqlite"),
         lance_path=str(tmp_path / "vectors.lance"),
         openai_api_key=None,
-        vector_store=SimpleNamespace(),
+        embedding_client=_Vectors(),
+        vector_store=_Vectors(),
+        tokenizer=SimpleNamespace(tokenize_for_index=lambda text: text, split_sents=lambda text: [text]),
         egress_relay=EgressRelay(answer),
     )
     indexer.set_image_captioning(enabled=True, provider="openai")
@@ -63,9 +88,14 @@ def _indexer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: Callable[.
     return indexer, pdf
 
 
+STOPS = pytest.mark.parametrize(
+    "answer", [_answer_499("cancelled"), _channel_closed], ids=["cancelled", "channel-closed"],
+)
+
+
 @pytest.mark.parametrize("text", ["", "Body text beside the image."], ids=["scanned", "with-text"])
-@pytest.mark.parametrize("answer", [_answer_499("cancelled"), _channel_closed], ids=["cancelled", "channel-closed"])
-def test_a_document_cut_off_by_the_stop_is_failed_and_taken_again(
+@STOPS
+def test_a_new_document_cut_off_by_the_stop_gets_no_row(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: Callable[..., Any], text: str,
 ) -> None:
     indexer, pdf = _indexer(tmp_path, monkeypatch, answer, text)
@@ -73,8 +103,27 @@ def test_a_document_cut_off_by_the_stop_is_failed_and_taken_again(
     result = indexer.index_file(str(pdf))
 
     assert (result.status, result.failure_kind, result.retryable) == ("failed", "caption", True)
-    with sqlite3.connect(tmp_path / "fts5.sqlite") as conn:
-        assert conn.execute("SELECT status FROM documents").fetchall() == [("failed",)]
+    assert _saved(tmp_path) == ([], [])
+
+
+@pytest.mark.parametrize("state", ["ok", "embed_failed"])
+@STOPS
+def test_a_known_document_cut_off_by_the_stop_keeps_what_it_had(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: Callable[..., Any], state: str,
+) -> None:
+    indexer, pdf = _indexer(tmp_path, monkeypatch, answer, "Earlier text.")
+    monkeypatch.setattr(_Vectors, "embeds", state == "ok")
+    indexer.set_image_captioning(enabled=False, provider="openai")
+    assert indexer.index_file(str(pdf)).content_state == state
+    before = _saved(tmp_path)
+    assert (len(before[0]), len(before[1])) == (1, 1)
+
+    os.utime(pdf, (2_000_000_000, 2_000_000_000))
+    indexer.set_image_captioning(enabled=True, provider="openai")
+    result = indexer.index_file(str(pdf))
+
+    assert (result.status, result.retryable) == ("failed", True)
+    assert _saved(tmp_path) == before
 
 
 def test_one_image_that_timed_out_is_still_skipped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
