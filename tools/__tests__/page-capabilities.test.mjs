@@ -75,6 +75,7 @@ describe("page capability check", () => {
     "an .mjs name for an .mts source": { "panel.mts": 'import "./link.mjs";', "link.mts": link },
     "a script named without ./": { "panel.html": '<script type="module" src="main.js"></script>', "main.js": link },
     "an unquoted script name": { "panel.html": "<script src=main.js></script>", "main.ts": link },
+    "an import inside the page": { "panel.html": '<script type="module">import "./main.js"</script>', "main.ts": link },
   })) {
     it(`follows ${how}`, () => {
       assert.deepEqual(pageCapabilityProblems(source(files), manifest()), ['ui://alpha/panel: the page uses openLink; add "openLinks" to its hostCapabilities']);

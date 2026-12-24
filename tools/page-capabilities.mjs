@@ -56,9 +56,10 @@ function locate(from, specifier) {
 /** What `path` loads by a relative path: the source files, and the specifiers that name no file. */
 function loads(path) {
   const text = readFileSync(path, "utf8");
-  const specifiers = path.endsWith(".html")
-    ? [...text.matchAll(SCRIPT)].map(([, src]) => src).filter((src) => !/^(?:[a-z][a-z\d+.-]*:|\/\/)/iu.test(src))
-    : [...text.matchAll(IMPORT)].map(([, , specifier]) => specifier);
+  const specifiers = [...text.matchAll(IMPORT)].map(([, , specifier]) => specifier);
+  if (path.endsWith(".html")) {
+    specifiers.push(...[...text.matchAll(SCRIPT)].map(([, src]) => src).filter((src) => !/^(?:[a-z][a-z\d+.-]*:|\/\/)/iu.test(src)));
+  }
   const files = [];
   const missing = [];
   for (const specifier of specifiers) {
