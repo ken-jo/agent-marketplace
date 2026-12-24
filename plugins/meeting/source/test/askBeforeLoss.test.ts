@@ -235,6 +235,15 @@ describe("the host side", () => {
   let root: string;
   let store: SessionStore;
   let plugin: Awaited<ReturnType<typeof createPlugin>>;
+  const attach = vi.fn(async () => ({ height: 360, onDetached: () => {}, detach: async () => {} }));
+  const start = () => createPlugin({
+    pluginId: "meeting", pluginRoot: root, hostRoot: root, pluginDataDir: root, log: () => {},
+    hostApi: {
+      getSecret: (): string | null => null,
+      callLlm: async () => JSON.stringify({ title: "new", summary: "new", highlights: [], actionItems: [] }),
+      attachFloatingPanel: attach,
+    },
+  } as unknown as Parameters<typeof createPlugin>[0]);
   const file = () => readFileSync(join(root, "sessions", "done.json"), "utf8");
   const finished = (over: Partial<PersistedSession> = {}): PersistedSession => ({
     sessionId: "done",
@@ -254,13 +263,8 @@ describe("the host side", () => {
     vi.useRealTimers();
     root = mkdtempSync(join(tmpdir(), "ave-meeting-test-loss-"));
     mkdirSync(join(root, "sessions"), { recursive: true });
-    plugin = await createPlugin({
-      pluginId: "meeting", pluginRoot: root, hostRoot: root, pluginDataDir: root, log: () => {},
-      hostApi: {
-        getSecret: (): string | null => null,
-        callLlm: async () => JSON.stringify({ title: "new", summary: "new", highlights: [], actionItems: [] }),
-      },
-    } as unknown as Parameters<typeof createPlugin>[0]);
+    attach.mockClear();
+    plugin = await start();
     store = new SessionStore(join(root, "sessions"));
   });
   afterEach(async () => {
@@ -277,6 +281,47 @@ describe("the host side", () => {
     await expect(plugin.handlers.meeting_cancel({ sessionId: "done" }))
       .rejects.toThrow(/already finished, its minutes were kept/);
     expect(file()).toBe(before);
+  });
+
+  describe.each([
+    ["with minutes", {}],
+    ["with only a transcript", { finalSummary: undefined }],
+  ])("a finished session %s", (_, over) => {
+    it.each(["batch_processing_audio", "meeting_start", "meeting_open_floating_window"] as const)(
+      "is not started again by %s",
+      async (tool) => {
+        store.save(finished(over));
+        const before = file();
+        await expect(plugin.handlers[tool]({ sessionId: "done" })).rejects.toThrow(/already finished.*new sessionId/);
+        expect(file()).toBe(before);
+        expect(attach).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  it("does not record over a session that finished while its card was open", async () => {
+    await plugin.handlers.meeting_start({ sessionId: "done" });
+    store.save(finished());
+    const before = file();
+    await expect(plugin.handlers.meeting_recorder_begin_capture({}))
+      .resolves.toMatchObject({ ok: false, fallbackReason: expect.stringMatching(/already finished/) });
+    expect(file()).toBe(before);
+  });
+
+  it("does not start a meeting again that just ended", async () => {
+    await plugin.handlers.batch_processing_audio({ sessionId: "done" });
+    await plugin.handlers.meeting_stop({ sessionId: "done" });
+    await expect(plugin.handlers.batch_processing_audio({ sessionId: "done" })).rejects.toThrow(/already finished/);
+    expect(store.load("done")?.finalSummary?.title).toBe("new");
+  });
+
+  it("still resumes a recording that was interrupted, with its transcript", async () => {
+    await plugin.stop();
+    store.save(finished({ finalized: false, finalSummary: undefined }));
+    plugin = await start();
+    await expect(plugin.handlers.meeting_start({ sessionId: "done" })).resolves.toMatchObject({ ok: true });
+    await expect(plugin.handlers.batch_processing_audio({ sessionId: "done" })).resolves.toMatchObject({ started: true });
+    expect(store.load("done")?.transcript).toHaveLength(1);
   });
 
   it("still discards a session in progress", async () => {

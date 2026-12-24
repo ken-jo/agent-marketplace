@@ -2756,6 +2756,7 @@ export default async function createPlugin(context: HostPluginContext) {
     if (startTier) sessionLengthTier.set(sid, startTier);
     if (!activeSessions.has(sid)) {
       try {
+        assertNotFinished(sid);
         recorder.start(sid, ctx.context ?? recorderPanel?.context);
         activeSessions.add(sid);
         invalidate("meeting.started", { sessionId: sid, mode: "floating" });
@@ -3608,6 +3609,21 @@ export default async function createPlugin(context: HostPluginContext) {
     return { ids };
   };
 
+  /** Finished: it has minutes, or a transcript that recovery closed. */
+  const isFinishedSession = (sessionId: string): boolean => {
+    const stored = sessionStore.load(sessionId);
+    return finalBySession.has(sessionId) || Boolean(stored?.finalized || stored?.finalSummary);
+  };
+
+  /** Starting writes an empty session over the stored one, so a finished id cannot start again. */
+  const assertNotFinished = (sessionId: string): void => {
+    if (!isFinishedSession(sessionId)) return;
+    diagnostic("info", "meeting_start.finished_kept", { sessionId });
+    throw new Error(
+      `session is already finished, its minutes were kept: ${sessionId}. Use a new sessionId to record again`,
+    );
+  };
+
   const startBatchSession = async (payload?: unknown) => {
     const body = (payload ?? {}) as {
       sessionId?: string;
@@ -3615,6 +3631,7 @@ export default async function createPlugin(context: HostPluginContext) {
       lengthTier?: unknown;
     };
     assertSessionId(body.sessionId);
+    assertNotFinished(body.sessionId);
     recorder.start(body.sessionId, body.context);
     activeSessions.add(body.sessionId);
 
@@ -3654,6 +3671,7 @@ export default async function createPlugin(context: HostPluginContext) {
     };
     assertSessionId(body.sessionId);
     const sessionId = body.sessionId;
+    assertNotFinished(sessionId);
     // Carry per-session tier from either top-level or context. Used at
     // meeting_stop time when the card doesn't supply one.
     const openTier = pickLengthTier(body.lengthTier) ?? pickLengthTier(body.context?.lengthTier);
@@ -4526,8 +4544,7 @@ export default async function createPlugin(context: HostPluginContext) {
           uploadCancelled = true;
         }
         // Finished minutes are not a session in progress: never delete them here.
-        const stored = sessionStore.load(body.sessionId);
-        if (finalBySession.has(body.sessionId) || stored?.finalized || stored?.finalSummary) {
+        if (isFinishedSession(body.sessionId)) {
           diagnostic("info", "meeting_cancel.finished_kept", { sessionId: body.sessionId });
           const panelOpen = recorderPanel?.sessionId === body.sessionId;
           if (panelOpen) detachRecorderPanel(body.sessionId);

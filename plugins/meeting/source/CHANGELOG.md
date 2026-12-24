@@ -2,9 +2,12 @@
 
 ## [0.11.2] - Unreleased
 
+This version asks before a recording or an edited summary is lost.
+
 - Ask before a recording is discarded. Cancel on the recorder card shows how much goes; the recording runs on until you answer. Nothing recorded yet means no question.
 - Ask before new minutes replace minutes that were edited by hand. A stored summary now records whether it was edited. For minutes saved by an earlier version this is not known, so the page asks once and says so.
 - `meeting_cancel` keeps finished minutes: for a finished session it returns an error instead of deleting it.
+- A finished session cannot be started again: `meeting_start`, `meeting_open_floating_window` and `batch_processing_audio` return an error for its id. Before, the start wrote an empty session over the minutes and the transcript.
 - Declare that the meeting page and the recorder card call the extension's own tools. Since Ave 0.16.0 a page gets only what it declares, so the meeting page did not load and the recorder card's actions failed with "Method not found".
 - Declare the microphone list as a read, so the recorder card shows it without an approval card.
 
