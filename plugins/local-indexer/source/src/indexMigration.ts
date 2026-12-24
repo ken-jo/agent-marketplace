@@ -741,7 +741,7 @@ export async function migrateLegacyIndex(deps: IndexMigrationDeps): Promise<Inde
   };
   if (result.canceled) return keep("the rebuild scan was cancelled", false);
   if (scan.folderSource === "fallback") {
-    return keep("the saved folder list was missing or unreadable, so the scan used the default folders");
+    return keep("the saved folder list was missing or unreadable, so the scan did not use it");
   }
 
   let assessed: Assessment;

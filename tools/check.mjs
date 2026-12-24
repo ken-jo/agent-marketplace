@@ -10,7 +10,8 @@
  * - every package sits in its kind's directory under its own name;
  * - official plugins ship as release assets of this repository only (no
  *   tree rung, design §3.1), and their source agrees with itself and with the
- *   descriptor about name and version;
+ *   descriptor about name and version, and declares exactly the host
+ *   capabilities its pages use;
  * - with `--base <ref>`: published versions are immutable, apart from
  *   `yanked` and `rollout`, and stay listed unless their package is
  *   withdrawn whole in tools/withdrawn.json;
@@ -26,6 +27,7 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { pageCapabilityProblems } from "./page-capabilities.mjs";
 import { checkVendored } from "./vendor.mjs";
 import { checkMarketplaceRepository } from "./vendor/marketplace-check.js";
 import {
@@ -122,6 +124,7 @@ function checkOfficialPlugins(problems) {
     if (descriptor && compareVersions(manifest.version, descriptor.version) < 0) {
       problems.push(`${subject}: the source (${manifest.version}) is older than the published descriptor (${descriptor.version})`);
     }
+    for (const problem of pageCapabilityProblems(join(ROOT, dir, "source"), ave)) problems.push(`${subject}: ${manifestPath}: ${problem}`);
     for (const field of ["installPolicy", "publisher"]) {
       if (field in ave) problems.push(`${subject}: ${manifestPath} carries ${field}, which the app refuses (design §5.3)`);
     }

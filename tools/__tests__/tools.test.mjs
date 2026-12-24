@@ -409,6 +409,18 @@ describe("repository check", () => {
     assert.equal(result.status, 0, result.stderr);
   });
 
+  it("refuses a page whose requests its manifest does not declare, in the check and in the release build", () => {
+    const { r } = published();
+    const manifest = JSON.parse(readFileSync(join(r.root, "plugins/alpha/source/plugin.json"), "utf8"));
+    manifest.extensions["ai.agent-connector.ave"].uiResources = [{ uri: "ui://alpha/panel" }];
+    r.write("plugins/alpha/source/plugin.json", manifest);
+    r.write("plugins/alpha/source/src/ui/panel.js", "app.callServerTool({ name });\n");
+    r.commit("page");
+    const message = /ui:\/\/alpha\/panel: the page uses callServerTool; add "serverTools" to its hostCapabilities/u;
+    assert.match(r.tool("check.mjs").stderr, message);
+    assert.match(r.publishTool("release.mjs", "build", "alpha", join(r.root, "out.zip"), "--publish").stderr, message);
+  });
+
   it("refuses a catalog at a schemaVersion the app does not read", () => {
     const r = repo();
     r.write("marketplace.json", { schemaVersion: 3, name: "ave", displayName: "Ave Official", packages: [] });

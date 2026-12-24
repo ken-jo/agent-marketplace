@@ -9,7 +9,8 @@
  *       Zip a built plugin: plugin.json and the paths its package.json
  *       `files` lists, never node_modules, source maps or credential files.
  *   node tools/release.mjs build <name> <out.zip> --publish
- *       Install dependencies, typecheck, build and test, then pack.
+ *       Check what the pages declare, install dependencies, typecheck, build
+ *       and test, then pack.
  *   node tools/release.mjs pin <name> <zip>
  *       Point the descriptor at a released zip: version, minAppVersion,
  *       authority and display fields from the zip's plugin.json, and the
@@ -37,6 +38,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkRepository, releasedManifestsNeeded } from "./check.mjs";
+import { pageCapabilityProblems } from "./page-capabilities.mjs";
 import { checkVendored } from "./vendor.mjs";
 import { runPluginChecks } from "./plugin-check.mjs";
 import { AVE_EXTENSION, DESCRIPTOR, INDEX_PATH, REPOSITORY, ROOT, baseIndexes, canonicalJson, git, hasCommit, isAncestor, pluginAuthority, readJson } from "./repo.mjs";
@@ -138,6 +140,9 @@ export function pack(name, out) {
 /** Run plugin checks before packing a release. */
 export async function build(name, out, { execute } = {}) {
   requirePublicationReady();
+  const manifest = readJson(`plugins/${name}/source/plugin.json`);
+  const problems = pageCapabilityProblems(sourceDir(name), manifest.extensions?.[AVE_EXTENSION] ?? {});
+  if (problems.length > 0) throw new Error(problems.join("\n"));
   await runPluginChecks(`plugins/${name}/source`, { execute });
   return pack(name, out);
 }

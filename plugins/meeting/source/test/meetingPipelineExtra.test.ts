@@ -103,6 +103,30 @@ describe("MeetingPipeline — resetSession cleanup (Fix 6)", () => {
   });
 });
 
+describe("MeetingPipeline — an answer that comes back after the end", () => {
+  it.each(["cancelled", "finished"])("stores nothing more for a %s session", async (how) => {
+    let answer!: () => void;
+    const late = new Promise<void>((resolve) => { answer = resolve; });
+    const summary = new MockSummaryProvider();
+    const summarize = summary.summarizeIntermediate.bind(summary);
+    const asked = vi.spyOn(summary, "summarizeIntermediate").mockImplementation(async (input) => { await late; return summarize(input); });
+    const onSessionUpdate = vi.fn();
+    const pipeline = new MeetingPipeline({
+      sttProvider: new MockSttProvider(), summaryProvider: summary,
+      intermediateEveryFinalSegments: 1, intermediateMinIntervalMs: 0, onSessionUpdate,
+    });
+    pipeline.startSession("late");
+    const ingest = pipeline.ingestTranscriptSegments("late", [makeSegment({ id: "1" })]);
+    expect(asked).toHaveBeenCalled();
+    if (how === "finished") await pipeline.finalizeSession("late");
+    pipeline.resetSession("late");
+    onSessionUpdate.mockClear();
+    answer();
+    await ingest;
+    expect(onSessionUpdate).not.toHaveBeenCalled();
+  });
+});
+
 describe("MeetingPipeline — intermediateMinIntervalMs throttle", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());

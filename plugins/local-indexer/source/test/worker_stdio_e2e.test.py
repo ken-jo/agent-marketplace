@@ -34,7 +34,7 @@ class WorkerProcess:
         env = {
             key: value
             for key, value in os.environ.items()
-            if key in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT")
+            if key in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TEMP", "SYSTEMROOT")
         }
         env.update(AVE_WORKER_STATE_DIR=str(self.state_dir), PYTHONDONTWRITEBYTECODE="1")
         self.proc = subprocess.Popen(
@@ -258,6 +258,26 @@ def test_the_real_worker_speaks_stdio_control_v1(start_worker: Any, tmp_path: Pa
     log = worker.stderr.decode("utf-8", errors="replace")
     assert '"event": "worker.ready"' in log
     assert '"reason": "stdin-eof"' in log
+
+
+def test_a_restarted_worker_removes_an_old_document_without_further_input(start_worker: Any, tmp_path: Path) -> None:
+    old = tmp_path / "old.md"
+    old.write_text("# Orchard\n\nThe harvest report covers apples and pears.\n", encoding="utf-8")
+    first = start_worker()
+    first.hello()
+    first.call("runtime_allowed_roots", {"roots": [str(tmp_path)]})
+    assert first.call("indexer_reindex", {"file_path": str(old)})["status"] == "indexed"
+    first.proc.stdin.close()
+    assert first.proc.wait(30) == 0
+
+    # The removal loads the vector store while the reader waits for a line that
+    # does not come: the extension's start sends nothing before this answer.
+    worker = start_worker()
+    worker.hello()
+    [document] = worker.call("documents_list")["documents"]
+    assert worker.call("documents_delete", {"doc_id": document["doc_id"]})["removed"] is True
+    assert worker.call("indexer_reconcile")["checked"] is True
+    assert worker.call("search_bm25", {"query": "harvest", "topK": 5}) == []
 
 
 def test_shutdown_notification_ends_the_worker(start_worker: Any) -> None:

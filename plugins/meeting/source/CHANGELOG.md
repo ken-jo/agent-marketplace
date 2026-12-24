@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.11.2] - Unreleased
+
+This version asks before a recording or an edited summary is lost.
+
+- Ask before a recording is discarded. Cancel on the recorder card shows how much goes; the recording runs on until you answer. Nothing recorded yet means no question.
+- Ask before new minutes replace minutes that were edited by hand. A stored summary now records whether it was edited. For minutes saved by an earlier version this is not known, so the page asks once and says so.
+- An edit counts wherever it was made: the page reads the stored minutes before it decides whether to ask. Minutes that are edited while new ones are being generated are kept, and the page says so.
+- `meeting_cancel` keeps finished minutes: for a finished session it returns an error instead of deleting it. A capture that still runs for it is ended.
+- A finished session cannot be started again: `meeting_start`, `meeting_open_floating_window` and `batch_processing_audio` return an error for its id. Before, the start wrote an empty session over the minutes and the transcript.
+- The microphone is turned off when a recording is cancelled or stopped while the audio device is still opening, and when the recorder is closed. Before, it could stay on, and the next recording was refused. A recorder that was cancelled before it appeared does not appear any more. When changing the microphone fails, the recorder says that the recording has stopped and holds its timer. Changing the microphone during a pause keeps the recording paused; before, it recorded again while the recorder still said paused. Closing the recorder keeps the whole transcript so far.
+- A summary or transcription that comes back late no longer writes over a finished meeting or brings a cancelled one back.
+- `meeting_regenerate_summary` returns an error while the session is still recording.
+- The category label of a meeting, the short messages and the error line are readable again: their text had the colour of its background.
+- Declare that the meeting page and the recorder card call the extension's own tools. Since Ave 0.16.0 a page gets only what it declares, so the meeting page did not load and the recorder card's actions failed with "Method not found".
+- Declare the microphone list as a read, so the recorder card shows it without an approval card.
+
 ## [0.11.0] - Unreleased
 
 - Require Ave 0.17.0 and protocol 5. Use sealed FFmpeg and FFprobe by default on Windows, Linux and macOS. Explicit host tools remain optional.

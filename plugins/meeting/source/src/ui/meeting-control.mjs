@@ -2,6 +2,8 @@
 
 import { isUploadErrorCode, UploadError, uploadErrorText } from "../uploadErrors.ts";
 import { connectView, applyHostContext, watchChanges } from "./mcp-app.mjs";
+import { createLossQuestion } from "./lossQuestion.mjs";
+import { regenerateQuestion } from "./regenerateQuestion.ts";
 import { shouldRefreshView, createErrorConsumer, createPendingChanges, endedSessionToOpen, endedSessionToNotify, deferCompletionNavigation } from "./viewUpdates.ts";
 import {
   CUSTOM_PROMPT_MAX_BYTES,
@@ -825,6 +827,25 @@ const STYLES = `
   color: var(--color-background-info);
 }
 .ave-meeting-ui .summary-regen-cancel { align-self: flex-end; }
+.ave-meeting-ui .summary-question {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--color-border-primary);
+  border-radius: 8px;
+  background: var(--color-background-tertiary);
+}
+.ave-meeting-ui .summary-question-title { font-size: 14px; font-weight: 700; color: var(--color-text-primary); }
+.ave-meeting-ui .summary-question-body { font-size: 12px; line-height: 1.5; color: var(--color-text-secondary); word-break: keep-all; overflow-wrap: anywhere; }
+.ave-meeting-ui .summary-question .summary-edit-cancel { background: var(--color-background-secondary); color: var(--color-text-primary); }
+.ave-meeting-ui .summary-question .summary-edit-save,
+.ave-meeting-ui .summary-question .summary-edit-save:hover {
+  background: color-mix(in srgb, var(--color-background-danger) 14%, transparent);
+  color: var(--color-text-danger);
+}
+.ave-meeting-ui .summary-question button:focus-visible { outline: 2px solid var(--color-ring-info); outline-offset: 2px; }
 .ave-meeting-ui .summary-busy {
   padding: 16px;
   text-align: center;
@@ -1034,7 +1055,7 @@ const STYLES = `
   background: var(--color-background-danger);
   border: 1px solid color-mix(in srgb, var(--color-background-danger) 25%, transparent);
   border-radius: var(--border-radius-sm, 6px);
-  color: var(--color-background-danger);
+  color: var(--color-text-inverse);
   font-size: var(--font-text-sm-size, 12px);
   margin: 10px;
 }
@@ -1042,7 +1063,7 @@ const STYLES = `
   position: fixed; right: 16px; z-index: 9999;
   padding: 8px 14px; border-radius: var(--border-radius-md, 8px);
   background: var(--color-background-danger);
-  color: var(--color-background-danger);
+  color: var(--color-text-inverse);
   border: 1px solid var(--color-background-danger);
   font-size: var(--font-text-sm-size, 12px); animation: pm-fade-out 3s forwards;
 }
@@ -1050,7 +1071,7 @@ const STYLES = `
   position: fixed; right: 16px; z-index: 9999;
   padding: 8px 14px; border-radius: var(--border-radius-md, 8px);
   background: var(--color-background-success);
-  color: var(--color-background-success);
+  color: var(--color-text-inverse);
   border: 1px solid var(--color-background-success);
   font-size: var(--font-text-sm-size, 12px); animation: pm-fade-out 3s forwards;
 }
@@ -1462,7 +1483,7 @@ const STYLES = `
   border-radius: 999px;
   background: var(--color-background-info);
   border: 1px solid color-mix(in srgb, var(--color-ring-info) 42%, transparent);
-  color: var(--color-background-info);
+  color: var(--color-text-inverse);
   font-size: 12px;
   font-weight: 800;
 }
@@ -1752,7 +1773,7 @@ const STYLES = `
 .ave-meeting-ui .detail-meta-category {
   background: var(--color-background-info);
   border-color: var(--color-ring-info);
-  color: var(--color-background-info);
+  color: var(--color-text-inverse);
 }
 .ave-meeting-ui .back-btn {
   border-radius: 8px;
@@ -3102,7 +3123,9 @@ function buildSummaryCard(finalSummary, fallbackTitle, opts) {
     && !readOnly;
 
   let snapshot = finalSummary;
-  let mode = "read";   // "read" | "edit" | "regen" | "busy"
+  let mode = "read";   // "read" | "edit" | "regen" | "confirm" | "busy"
+  let confirmText = null;
+  let confirmTier;
   let busyText = "";
   const card = el("div", { class: "summary" });
   let activeMoreDismiss = null;
@@ -3114,7 +3137,7 @@ function buildSummaryCard(finalSummary, fallbackTitle, opts) {
   }
 
   function render() {
-    if (mode === "read" && ["edit", "regen", "busy"].includes(card.dataset.summaryMode)) {
+    if (mode === "read" && ["edit", "regen", "confirm", "busy"].includes(card.dataset.summaryMode)) {
       queueMicrotask(() => opts?.onEditClosed?.());
     }
     if (typeof activeMoreDismiss === "function") activeMoreDismiss();
@@ -3125,6 +3148,7 @@ function buildSummaryCard(finalSummary, fallbackTitle, opts) {
     if (editable) renderToolbar();
     if (mode === "edit") return renderEdit();
     if (mode === "regen") return renderRegenPicker();
+    if (mode === "confirm") renderRegenQuestion();
     renderRead();
   }
 
@@ -3180,7 +3204,7 @@ function buildSummaryCard(finalSummary, fallbackTitle, opts) {
     regenSameItem.addEventListener("click", () => {
       dismiss();
       // Reuse the displayed summary's tier explicitly, or omit it for the host default if absent.
-      doRegenerate(undefined);
+      requestRegenerate(undefined);
     });
     pop.appendChild(editPromptItem);
     pop.appendChild(regenSameItem);
@@ -3326,7 +3350,7 @@ function buildSummaryCard(finalSummary, fallbackTitle, opts) {
     for (const t of tiers) {
       const b = el("button", { type: "button", class: "summary-regen-tier" });
       b.textContent = t.label;
-      b.addEventListener("click", () => doRegenerate(t.value));
+      b.addEventListener("click", () => requestRegenerate(t.value));
       tierRow.appendChild(b);
     }
     wrap.appendChild(tierRow);
@@ -3335,6 +3359,49 @@ function buildSummaryCard(finalSummary, fallbackTitle, opts) {
     cancel.addEventListener("click", () => { mode = "read"; render(); });
     wrap.appendChild(cancel);
     card.appendChild(wrap);
+  }
+
+  function askRegenerate(tier, changedMeanwhile) {
+    confirmText = regenerateQuestion(bridge.app?.getHostContext()?.locale ?? "ko", snapshot, changedMeanwhile);
+    if (!confirmText) return false;
+    confirmTier = tier;
+    mode = "confirm"; render();
+    return true;
+  }
+
+  async function requestRegenerate(tier) {
+    busyText = "회의록 확인 중…";
+    mode = "busy"; render();
+    try {
+      // This card's copy misses an edit made on another page or by the assistant.
+      const latest = (await bridge.callTool("meeting_session_detail", { sessionId }))?.finalSummary;
+      if (latest) {
+        snapshot = latest;
+        if (typeof onChanged === "function") onChanged(latest);
+      }
+    } catch (err) {
+      showErrorToast(`재생성 실패: ${(err?.message ?? err).toString().slice(0, 200)}`);
+      mode = "read"; render();
+      return;
+    }
+    if (!askRegenerate(tier, false)) await doRegenerate(tier);
+  }
+
+  function renderRegenQuestion() {
+    const question = createLossQuestion({
+      text: confirmText,
+      className: {
+        root: "summary-question", title: "summary-question-title", body: "summary-question-body",
+        actions: "summary-edit-buttons", keep: "summary-edit-cancel", discard: "summary-edit-save",
+      },
+      onKeep: () => {
+        mode = "read"; render();
+        card.querySelector(".summary-action-regen")?.focus();
+      },
+      onDiscard: () => { void doRegenerate(confirmTier); },
+    });
+    card.appendChild(question.root);
+    question.focus();
   }
 
   async function doRegenerate(tier) {
@@ -3346,8 +3413,10 @@ function buildSummaryCard(finalSummary, fallbackTitle, opts) {
       const updated = await bridge.callTool("meeting_regenerate_summary", {
         sessionId, ...tierArgs,
       });
-      snapshot = updated;
-      if (typeof onChanged === "function") onChanged(updated);
+      const editKept = updated?.code === "summary-edited";
+      snapshot = editKept ? updated.finalSummary : updated;
+      if (typeof onChanged === "function") onChanged(snapshot);
+      if (editKept && askRegenerate(tier, true)) return;
       mode = "read"; render();
     } catch (err) {
       showErrorToast(`재생성 실패: ${(err?.message ?? err).toString().slice(0, 200)}`);
@@ -3871,7 +3940,7 @@ async function mount() {
       const upload = failure?.mode === "upload" || isUploadErrorCode(failure?.code);
       showErrorToast(upload ? uploadMessage(failure) : "회의 처리 중 오류가 발생했습니다. 설정과 전사를 확인하세요.");
     }
-    const editing = !!scope.querySelector('.summary[data-summary-mode="edit"], .summary[data-summary-mode="busy"], .summary[data-summary-mode="regen"], .prompt-overlay');
+    const editing = !!scope.querySelector('.summary[data-summary-mode="edit"], .summary[data-summary-mode="confirm"], .summary[data-summary-mode="busy"], .summary[data-summary-mode="regen"], .prompt-overlay');
     const dirty = !!scope.querySelector('[data-dirty="true"]');
     const detailTab = viewArea.querySelector(".detail-body")?.dataset.tab ?? "summary";
     if (editing || dirty) {
@@ -3897,7 +3966,7 @@ async function mount() {
   }
   let refreshQueue = Promise.resolve();
   function scheduleRefresh(result) {
-    if (scope.querySelector('.summary[data-summary-mode="edit"], .summary[data-summary-mode="busy"], .summary[data-summary-mode="regen"], .prompt-overlay, [data-dirty="true"]')) result = deferCompletionNavigation(result);
+    if (scope.querySelector('.summary[data-summary-mode="edit"], .summary[data-summary-mode="confirm"], .summary[data-summary-mode="busy"], .summary[data-summary-mode="regen"], .prompt-overlay, [data-dirty="true"]')) result = deferCompletionNavigation(result);
     const next = refreshQueue.then(() => refreshChanges(result));
     refreshQueue = next.catch(() => {});
     return next;
@@ -5129,7 +5198,7 @@ async function mount() {
               const created = await bridge.callTool("meeting_regenerate_summary", {
                 sessionId, ...(pickedLengthTier ? { lengthTier: pickedLengthTier } : {}),
               });
-              snapshot.finalSummary = created;
+              snapshot.finalSummary = created?.code === "summary-edited" ? created.finalSummary : created;
               renderSubTab();
             } catch (err) {
               showErrorToast(`생성 실패: ${(err?.message ?? err).toString().slice(0, 200)}`);

@@ -549,8 +549,14 @@ describe("manifest contract — runtime/startup hardening", () => {
     expect(manifest.emittedEvents).toBeUndefined();
     expect(manifest.tools.find(t => t.name === "index_wait_changes")?._meta?.ui?.visibility).toEqual(["app"]);
     expect(manifest.ui[0]).toMatchObject({ kind: "mcp-app", resourceUri: "ui://local-indexer/control" });
-    expect(manifest.uiResources).toEqual([{ uri: "ui://local-indexer/control" }]);
+    expect(manifest.uiResources).toEqual([{ uri: "ui://local-indexer/control", hostCapabilities: ["serverTools", "message"] }]);
     expect(manifest.capabilities).toContain("knowledge-index");
+  });
+
+  it("declares only the tools that change nothing as reads", () => {
+    // Every other tool starts the worker, writes, sends a query or opens a dialog.
+    const reads = manifest.tools.filter(t => t.annotations?.readOnlyHint).map(t => t.name).sort();
+    expect(reads).toEqual(["index_get_settings", "index_preview_folder", "index_wait_changes"]);
   });
 
   it("declares exactly the background effects it runs outside a tool call", () => {

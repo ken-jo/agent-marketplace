@@ -61,7 +61,7 @@ The starter is headless. A UI extension uses a declared MCP App resource, served
 
 ```json
 {
-  "uiResources": [{ "uri": "ui://your-plugin-id/panel" }],
+  "uiResources": [{ "uri": "ui://your-plugin-id/panel", "hostCapabilities": ["serverTools"] }],
   "ui": [{
     "id": "your-plugin-id.sidebar",
     "slot": "sidebar",
@@ -72,7 +72,7 @@ The starter is headless. A UI extension uses a declared MCP App resource, served
 }
 ```
 
-These fields belong inside `extensions["ai.agent-connector.ave"]`. Return HTML only for your declared resource URI. Declare required CSP domains and permissions in `uiResources`; runtime HTML cannot widen them. Use the standard MCP Apps bridge for host context, tool calls and theme updates. The host no longer imports React exports or extension-declared page paths.
+These fields belong inside `extensions["ai.agent-connector.ave"]`. Return HTML only for your declared resource URI. Declare required CSP domains and permissions in `uiResources`; runtime HTML cannot widen them. List in `hostCapabilities` exactly what the page asks Ave for and require Ave 0.16.0 or later: a page gets nothing it does not declare, and the repository check compares the declaration with the page source, `src/ui/<name>-panel.*` for `ui://your-plugin-id/panel`. Use the standard MCP Apps bridge for host context, tool calls and theme updates. The host no longer imports React exports or extension-declared page paths.
 
 ## Update the shared contract
 

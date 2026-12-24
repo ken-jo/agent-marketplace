@@ -46,6 +46,7 @@
 // does for a sidebar card.
 import { connectView, applyHostContext, watchChanges } from "./mcp-app.mjs";
 import { recorderText } from "./recorderI18n.ts";
+import { createLossQuestion } from "./lossQuestion.mjs";
 
 /**
  * The twelve private IPC channels, as tool calls.
@@ -332,6 +333,10 @@ html, body { margin: 0; padding: 0; background: transparent; }
 .btn--pause:hover:not(:disabled) { background: var(--surface-2-hover); }
 .btn--done { background: var(--success-bg); color: var(--success); }
 .btn--done:hover:not(:disabled) { background: var(--success-bg-hover); }
+.question { display: flex; flex-direction: column; gap: 6px; -webkit-app-region: no-drag; }
+.question-title { font-size: 14px; font-weight: 700; }
+.question-body { font-size: 12px; line-height: 1.5; color: var(--text-2); white-space: pre-line; word-break: keep-all; overflow-wrap: anywhere; }
+.question-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 4px; }
 .error {
   font-size: 12px;
   color: var(--danger);
@@ -628,6 +633,10 @@ const PEAK_RING_MAX = 100;
 let sessionId = null;
 let context = null;
 let started = false;
+// The card was opened again on a running recording: its timer starts at zero
+// and does not know the real length.
+let joinedRunning = false;
+let discardQuestion = null;
 let isPaused = false;
 let finalizing = false;
 let activeTab = "meeting";
@@ -636,6 +645,8 @@ let notesPollInterval = null;
 let startTime = 0;
 let pausedAccum = 0;
 let pausedAt = 0;
+// Length at the moment a device change failed: nothing is recorded since then.
+let lostAtMs = null;
 let lastNotesCount = -1;
 let rafId = 0;
 
@@ -665,6 +676,9 @@ function setCaptureBadge(mode, hint, hintKey) {
     captureBadge.textContent = detail
       ? `${t("microphoneOnly")} — ${detail}`
       : t("capturingMic");
+  } else if (mode === "lost") {
+    captureBadge.classList.add("mic");
+    captureBadge.textContent = `${t("captureLost")} — ${detail}`;
   } else {
     captureBadge.textContent = t("starting");
   }
@@ -675,11 +689,32 @@ function fmtTime(ms) {
   return `${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(sec % 60).padStart(2, "0")}`;
 }
 
+function elapsedMs() {
+  if (!started) return 0;
+  return lostAtMs ?? runningMs();
+}
+
+function runningMs() {
+  const activePauseMs = isPaused && pausedAt > 0 ? Date.now() - pausedAt : 0;
+  return Date.now() - startTime - pausedAccum - activePauseMs;
+}
+
 function updateTimer() {
   if (!started) return;
-  const activePauseMs = isPaused && pausedAt > 0 ? Date.now() - pausedAt : 0;
-  const elapsed = Date.now() - startTime - pausedAccum - activePauseMs;
-  timerText.textContent = fmtTime(elapsed);
+  timerText.textContent = fmtTime(elapsedMs());
+  discardQuestion?.setText(discardText());
+}
+
+function discardText() {
+  const lost = joinedRunning
+    ? t("discardUnknownLength")
+    : t("discardLength").replace("{length}", fmtTime(elapsedMs()));
+  return {
+    title: t("discardTitle"),
+    body: isPaused || lostAtMs !== null ? lost : `${lost}\n${t("discardRunning")}`,
+    keep: t("discardKeep"),
+    discard: t("discardConfirm"),
+  };
 }
 
 function drawWave() {
@@ -794,13 +829,36 @@ pauseBtn.addEventListener("click", async () => {
   finally { pauseBtn.disabled = false; }
 });
 
-cancelBtn.addEventListener("click", async () => {
+function showDiscardQuestion(shown) {
+  micControls.style.display = shown ? "none" : "";
+  actions.style.display = shown ? "none" : "";
+  if (!shown) discardQuestion = null;
+}
+
+cancelBtn.addEventListener("click", () => {
+  if (discardQuestion) return;
+  if (!joinedRunning && elapsedMs() < 1000) { void discardRecording(); return; }
+  discardQuestion = createLossQuestion({
+    text: discardText(),
+    className: {
+      root: "question", title: "question-title", body: "question-body", actions: "question-actions",
+      keep: "btn btn--pause", discard: "btn btn--cancel",
+    },
+    onKeep: () => { showDiscardQuestion(false); cancelBtn.focus(); },
+    onDiscard: () => { showDiscardQuestion(false); void discardRecording(); },
+  });
+  showDiscardQuestion(true);
+  shell.appendChild(discardQuestion.root);
+  discardQuestion.focus();
+});
+
+async function discardRecording() {
   setBusy(true);
   // No local teardown: `meeting_cancel` ends the host capture, and
   // ending it in two places would be two authorities for one fact.
   try { await host.cancel(sessionId); } catch (err) { console.warn("cancel failed"); }
   await host.close();
-});
+}
 
 doneBtn.addEventListener("click", async () => {
   setBusy(true);
@@ -887,7 +945,16 @@ async function restartCapture() {
       ...(captureMode ? { captureMode } : {}),
       ...(preferredMicId ? { micId: preferredMicId } : {}),
     });
-    if (!res || res.ok !== true) throw new Error(res?.error || "restart refused");
+    if (!res || res.ok !== true) {
+      // The host has closed the previous device by now.
+      lostAtMs ??= runningMs();
+      setCaptureBadge("lost", (res?.error || "restart refused").toString().slice(0, 60));
+      return;
+    }
+    if (lostAtMs !== null) {
+      startTime += runningMs() - lostAtMs;
+      lostAtMs = null;
+    }
     setCaptureBadge(res.mode === "loopback" ? "loopback" : "mic");
   } catch (err) {
     setCaptureBadge("mic", (err?.message ?? err).toString().slice(0, 60));
@@ -948,6 +1015,7 @@ async function pollLevels() {
 async function start(payload) {
   sessionId = payload?.sessionId;
   context = payload?.context;
+  joinedRunning = payload?.recording === true;
   if (!sessionId) {
     setCaptureBadge("mic", undefined, "sessionMissing");
     return;
@@ -1007,6 +1075,7 @@ function refreshRecorderLabels() {
   if (!notes.classList.contains("has-content")) notes.textContent = t("notesEmpty");
   if (lastSttError !== null) errorBanner.textContent = classifySttError(lastSttError);
   setCaptureBadge(badgeMode, badgeHint, badgeHintKey);
+  discardQuestion?.setText(discardText());
 }
 applyHostContext(bridge.app, shell, () => { refreshRecorderLabels(); refreshWaveColor(); });
 
