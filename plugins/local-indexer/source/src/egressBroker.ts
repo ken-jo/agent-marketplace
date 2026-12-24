@@ -363,6 +363,8 @@ export class EgressBroker {
       });
       return answer;
     } catch (err) {
+      // Also a lease request that the stop ended: its own error says nothing about the lease.
+      if (signal.aborted) return this.denyStructured(499, "cancelled");
       const code = err instanceof EgressLeaseDenied ? err.reason
         : typeof err === "object" && err !== null && "code" in err && typeof err.code === "string"
           ? err.code : "";
@@ -380,7 +382,7 @@ export class EgressBroker {
         });
       }
       if (abort.signal.aborted || code === "aborted" || (err instanceof Error && err.name === "AbortError")) {
-        return this.denyStructured(499, signal.aborted ? "cancelled" : "timeout");
+        return this.denyStructured(499, "timeout");
       }
       this.opts.audit?.("warn", "local_indexer.egress_upstream_error", { code: "transport-failure" });
       return this.deny(502, "upstream request failed");

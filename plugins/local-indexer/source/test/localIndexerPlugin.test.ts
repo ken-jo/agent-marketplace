@@ -438,6 +438,33 @@ describe("LocalIndexerPlugin — worker egress requests", () => {
     });
   });
 
+  it("ends a provider request in progress when the plugin stops, so the worker can close its stores", async () => {
+    await withTempDir("ave-li-egress-stop-", async (dir) => {
+      let closeStores!: () => void;
+      const worker = readyWorker({ worker_shutdown: () => new Promise((resolve) => { closeStores = () => resolve({ bye: true }); }) });
+      let calling!: () => void;
+      const called = new Promise<void>((resolve) => { calling = resolve; });
+      const plugin = makePlugin(spawnSequence(worker).spawnWorker, {
+        pluginDataDir: dir,
+        ...brokerOptions(),
+        shutdownGraceMs: 5_000,
+        egressUpstreamFetch: (_url, init) => new Promise((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+          calling();
+        }),
+      });
+      await plugin.start();
+      // The worker's write waits for this answer; its stores close after the write.
+      const answered = worker.askPlugin("egress_embedding", { method: "POST", path: "/embeddings", body: "{}" });
+      await called;
+      const stopping = plugin.stop();
+      expect(await answered).toMatchObject({ status: 499 });
+      closeStores();
+      await stopping;
+      expect(worker.stopCalls).toBe(1);
+    });
+  });
+
   it("refuses an upstream off the allow-list with 403 and relays nothing", async () => {
     await withTempDir("ave-li-egress-deny-", async (dir) => {
       const worker = readyWorker();

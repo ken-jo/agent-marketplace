@@ -395,7 +395,10 @@ class LocalIndexer:
         except CaptionError as exc:
             if restricted_read and is_source_read_denial(exc):
                 raise PermissionError(errno.EACCES, "Source read denied", abs_path) from exc
-            self._mark_failed(doc_id, abs_path, doc_name, doc_type, mtime_ms)
+            # A stop says nothing about the file. Marking it failed would delete
+            # the text it already has, and a later start does not take failed rows.
+            if not getattr(exc, "cancelled", False):
+                self._mark_failed(doc_id, abs_path, doc_name, doc_type, mtime_ms)
             return IndexResult(
                 doc_id=doc_id,
                 doc_name=doc_name,
@@ -1131,6 +1134,10 @@ class LocalIndexer:
             try:
                 caption = self._caption_one(img.path)
             except Exception as exc:
+                # The plugin is stopping: without this the document would be
+                # saved as complete with its image text missing.
+                if getattr(exc, "cancelled", False):
+                    raise
                 _info(
                     log,
                     "indexer.caption.inline_skipped",

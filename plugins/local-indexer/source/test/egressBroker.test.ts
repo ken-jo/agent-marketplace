@@ -358,6 +358,19 @@ describe("EgressBroker — refused requests answer as HTTP and never relay", () 
     expect(release).toHaveBeenCalledTimes(1);
   });
 
+  it("answers 499 cancelled when the request is withdrawn while its lease is requested", async () => {
+    const workerCancel = new AbortController();
+    const broker = makeBroker({
+      embedding: async () => {
+        workerCancel.abort();
+        throw Object.assign(new Error("no lease"), { code: "lease-unavailable" });
+      },
+    });
+    const answer = await ask(broker, embeddingRequest(), EGRESS_EMBEDDING_METHOD, workerCancel.signal);
+    expect(answer.status).toBe(499);
+    expect(JSON.parse(answer.body).reason).toBe("cancelled");
+  });
+
   it("times out a stuck upstream with 499 timeout", async () => {
     const broker = makeBroker({
       requestTimeoutMs: 10,
