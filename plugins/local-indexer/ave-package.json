@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "kind": "plugin",
   "name": "local-indexer",
-  "version": "0.8.5",
+  "version": "0.8.6",
   "minAppVersion": "0.15.0",
   "hostProtocol": "5",
   "displayName": "Ave Local Indexer",
@@ -73,9 +73,9 @@
     "artifact": {
       "release": {
         "repo": "ken-jo/agent-marketplace",
-        "tag": "local-indexer-v0.8.5",
-        "asset": "local-indexer-0.8.5.zip",
-        "sha256": "d85c812038bdbfeb36460c3e2c8fcc8941c3ea59013a8f69c829ce67055e0500"
+        "tag": "local-indexer-v0.8.6",
+        "asset": "local-indexer-0.8.6.zip",
+        "sha256": "7da68260fc1f484b53601d2a1a7b178bf277a4da059fbc443dd13acd6bc43aad"
       }
     }
   }
