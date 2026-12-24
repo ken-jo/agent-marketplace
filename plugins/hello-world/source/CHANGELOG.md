@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.4.2] - Unreleased
+
+Declare that the page calls the extension's own tool. Since Ave 0.16.0 a page gets only what it declares, so the call failed with "Method not found". Require Ave 0.16.0, the first release that reads this declaration; an older Ave rejects the manifest.
+
 ## [0.4.1] - Unreleased
 
 Require Ave 0.15.0, the first released app with host protocol 5. The existing published descriptor remains pinned until this version has a release asset.

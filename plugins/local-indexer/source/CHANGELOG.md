@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.8.7] - Unreleased
+
+- Declare what the page asks Ave for: calls to the extension's own tools and posting a question to the chat. Since Ave 0.16.0 a page gets only what it declares, so every action failed with "Method not found".
+- Require Ave 0.16.0, the first release that reads this declaration; an older Ave rejects the manifest.
+
 ## [0.8.6] - Unreleased
 
 - Switching off or updating the extension, or quitting Ave, ends a running scan, reconcile pass or index rebuild instead of waiting for the remaining files. The file being indexed at that moment is not reported as failed and is indexed again when needed.

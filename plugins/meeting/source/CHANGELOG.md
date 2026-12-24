@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.11.1] - Unreleased
+
+- Declare that the meeting page and the recorder card call the extension's own tools. Since Ave 0.16.0 a page gets only what it declares, so the meeting page did not load and the recorder card's actions failed with "Method not found".
+
 ## [0.11.0] - Unreleased
 
 - Require Ave 0.17.0 and protocol 5. Use sealed FFmpeg and FFprobe by default on Windows, Linux and macOS. Explicit host tools remain optional.

@@ -1,4 +1,4 @@
-# Ave Meeting 0.11.0
+# Ave Meeting 0.11.1
 
 Requires Ave 0.17.0 / host protocol 5. Views use the MCP Apps SDK and standard host-context theme variables.
 Snapshot tools and the app-only, cursor-based `meeting_wait_changes` refresh views without a private channel.
