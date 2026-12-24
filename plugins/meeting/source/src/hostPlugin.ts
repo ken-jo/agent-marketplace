@@ -2923,7 +2923,7 @@ export default async function createPlugin(context: HostPluginContext) {
       participants?: string[];
       lengthTier?: import("./types.js").SummaryLengthTier;
     };
-    const final = { title, summary, highlights, actionItems, createdAt: new Date().toISOString(), lengthTier };
+    const final = { title, summary, highlights, actionItems, createdAt: new Date().toISOString(), lengthTier, edited: false };
     finalBySession.set(sessionId, final);
 
     // Enriched payload lets calendar plugin correlate summary with
@@ -4519,9 +4519,22 @@ export default async function createPlugin(context: HostPluginContext) {
         }
         // A staged upload still receiving chunks has no upload controller yet.
         // A recording may share its session ID, so continue with the cleanup below.
+        let uploadCancelled = false;
         for (const state of stagedUploads.values()) {
           if (state.sessionId !== body.sessionId) continue;
           cleanupStagedUpload(state.uploadId, { abort: true, reason: "session-cancel" });
+          uploadCancelled = true;
+        }
+        // Finished minutes are not a session in progress: never delete them here.
+        const stored = sessionStore.load(body.sessionId);
+        if (finalBySession.has(body.sessionId) || stored?.finalized || stored?.finalSummary) {
+          diagnostic("info", "meeting_cancel.finished_kept", { sessionId: body.sessionId });
+          const panelOpen = recorderPanel?.sessionId === body.sessionId;
+          if (panelOpen) detachRecorderPanel(body.sessionId);
+          if (uploadCancelled || panelOpen) return { ok: true };
+          throw new Error(
+            `session is already finished, its minutes were kept: ${body.sessionId}. meeting_cancel only discards a recording in progress`,
+          );
         }
         // Drop the session WITHOUT calling summaryProvider — saves LLM cost
         // when the user cancels mid-recording. Also removes the persisted
@@ -4570,8 +4583,9 @@ export default async function createPlugin(context: HostPluginContext) {
         if (!persisted.finalSummary) {
           throw new Error("session has no finalSummary yet — call meeting_stop first");
         }
+        const previous = persisted.finalSummary;
         const next = {
-          ...persisted.finalSummary,
+          ...previous,
           ...(typeof body.title === "string" ? { title: body.title.slice(0, 200) } : {}),
           ...(typeof body.summary === "string" ? { summary: body.summary.slice(0, 8000) } : {}),
           ...(Array.isArray(body.highlights)
@@ -4587,6 +4601,9 @@ export default async function createPlugin(context: HostPluginContext) {
                 .slice(0, 50) }
             : {}),
         };
+        // Saving the form unchanged is not an edit.
+        const content = (s: typeof previous) => JSON.stringify([s.title, s.summary, s.highlights, s.actionItems]);
+        if (content(next) !== content(previous)) next.edited = true;
         const updatedPersisted = {
           ...persisted,
           finalSummary: next,
@@ -4686,7 +4703,7 @@ export default async function createPlugin(context: HostPluginContext) {
           pickLengthTier(body.lengthTier)
           ?? persisted.finalSummary?.lengthTier
           ?? summaryLengthTier;
-        const newSummary = await summaryProvider.summarizeFinal(
+        const generated = await summaryProvider.summarizeFinal(
           {
             sessionId: body.sessionId,
             transcript: persisted.transcript,
@@ -4694,6 +4711,7 @@ export default async function createPlugin(context: HostPluginContext) {
           },
           { lengthTier: tier },
         );
+        const newSummary = { ...generated, edited: false };
         const updatedPersisted = {
           ...persisted,
           finalSummary: newSummary,
@@ -4705,7 +4723,7 @@ export default async function createPlugin(context: HostPluginContext) {
         // correlate the re-emit with the original meeting.
         emitSummary({
           ...deriveSummaryEventBase(updatedPersisted, body.sessionId),
-          ...newSummary,
+          ...generated,
           regenerated: true,
         });
         diagnostic("info", "meeting_regenerate_summary", {

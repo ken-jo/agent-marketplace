@@ -47,6 +47,9 @@ export interface FinalSummary {
   createdAt: string;
   /** Generated with this length tier (recorded for UI display + audit). */
   lengthTier?: SummaryLengthTier;
+  /** Changed by hand since it was generated. Absent on summaries stored
+   * before 0.11.2, where it is not known. */
+  edited?: boolean;
 }
 
 /**

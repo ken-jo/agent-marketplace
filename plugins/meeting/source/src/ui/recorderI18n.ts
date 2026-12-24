@@ -12,6 +12,10 @@ const messages = {
     startRefused: "녹음을 시작할 수 없습니다.", restartRefused: "녹음을 다시 시작할 수 없습니다.",
     sessionMissing: "sessionId 없음", noSession: "표시할 세션이 없습니다", requestFailed: "요청이 거부되었거나 실패했습니다.",
     cancel: "취소", pause: "일시 정지", resume: "재개", done: "완료", mix: "혼합", micOnly: "마이크만",
+    discardTitle: "녹음을 버릴까요?", discardKeep: "녹음 유지", discardConfirm: "녹음 버리기",
+    discardLength: "지금까지 녹음한 {length} 분량과 녹취록이 사라지며 되돌릴 수 없습니다.",
+    discardUnknownLength: "지금까지 녹음한 내용과 녹취록이 사라지며 되돌릴 수 없습니다.",
+    discardRunning: "답할 때까지 녹음은 계속됩니다.",
   },
   en: {
     microphonesUnavailable: "Microphone list unavailable", microphonesEmpty: "No microphones found",
@@ -26,6 +30,10 @@ const messages = {
     startRefused: "Unable to start recording.", restartRefused: "Unable to restart recording.",
     sessionMissing: "Missing sessionId", noSession: "No session to display", requestFailed: "The request was denied or failed.",
     cancel: "Cancel", pause: "Pause", resume: "Resume", done: "Done", mix: "Mix", micOnly: "Mic only",
+    discardTitle: "Discard this recording?", discardKeep: "Keep recording", discardConfirm: "Discard recording",
+    discardLength: "The {length} recorded so far and its transcript are lost and cannot be restored.",
+    discardUnknownLength: "Everything recorded so far and its transcript are lost and cannot be restored.",
+    discardRunning: "Recording goes on until you answer.",
   },
 };
 export function recorderText(locale: string, key: keyof typeof messages.en): string {

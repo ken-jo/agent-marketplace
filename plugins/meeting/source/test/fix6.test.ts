@@ -33,6 +33,7 @@ describe("recorder locale repaint", () => {
       const globals = {...controls, micSelect, isPaused: false, finalizing: false, lastSttError: "429 quota",
         badgeMode: "mic" as string | null, badgeHint: undefined, badgeHintKey: "changingDevice" as string | undefined,
         t: (key: Parameters<typeof recorderText>[1]) => recorderText(context.locale, key),
+        discardQuestion: {setText: vi.fn()}, discardText: () => recorderText(context.locale, "discardTitle"),
       };
       const source = section(recorder, "function classifySttError(", "function showSttError(")
         + section(recorder, "function setCaptureBadge(", "function fmtTime(")
@@ -48,6 +49,7 @@ describe("recorder locale repaint", () => {
       app.onhostcontextchanged();
       expect(controls.tabs.attributes["aria-label"]).toBe("녹음 보기");
       expect(controls.noteTab.textContent).toBe("노트");
+      expect(globals.discardQuestion.setText).toHaveBeenLastCalledWith("녹음을 버릴까요?");
       expect(controls.meetingTab.textContent).toBe("녹음");
       expect(controls.modeToggle.attributes["aria-label"]).toBe("캡처 모드");
       expect(controls.mixOpt.textContent).toBe("혼합");
