@@ -1502,6 +1502,8 @@ export default async function createPlugin(context: PluginRuntimeContext) {
   // Up to 0.8.6 this folder was indexed whenever no folder list was saved.
   const formerDefaultFolder = resolve(context.hostRoot, "fixtures");
   const formerDefaultClearedPath = (): string => join(workspaceSelection.path, "former-default-folder-cleared");
+  // This start has taken the folder off the saved list; from here on only the user adds it.
+  let formerDefaultOffList = false;
   const indexStateStores = [
     new IndexState(join(workspaceSelection.path, "index-state.json")),
     new IndexState(scopedStatePath),
@@ -2098,7 +2100,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
             // folder the user added; anywhere else in the list the user chose it.
             if (
               input === parsed.folders[0] && absPath === formerDefaultFolder
-              && !scanFolders.includes(absPath) && !existsSync(formerDefaultClearedPath())
+              && !scanFolders.includes(absPath) && !formerDefaultOffList && !existsSync(formerDefaultClearedPath())
             ) {
               needsRewrite = true;
               continue;
@@ -2135,9 +2137,11 @@ export default async function createPlugin(context: PluginRuntimeContext) {
   }
 
   /** Once per workspace: drop what earlier versions indexed from the former default folder. */
-  async function clearFormerDefaultFolder(folders: string[]): Promise<void> {
-    if (existsSync(formerDefaultClearedPath())) return;
+  async function clearFormerDefaultFolder(): Promise<void> {
+    const clearedPath = formerDefaultClearedPath();
+    if (teardownPromise || existsSync(clearedPath)) return;
     try {
+      const folders = await loadPersistedFolders();
       const docs = (await plugin.listDocuments()) as LocalIndexerDocumentMeta[];
       for (const doc of docs) {
         if (doc.path && isFormerDefaultDocument(doc.path, folders)) await plugin.removeDocument(doc.doc_id);
@@ -2148,7 +2152,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
           entries.map((entry) => entry.filePath).filter((path) => isFormerDefaultDocument(path, folders)),
         );
       }
-      await writeFile(formerDefaultClearedPath(), "", "utf-8");
+      await writeFile(clearedPath, "", "utf-8");
     } catch (err) {
       // Without the marker the next start tries again.
       console.error("warn", "local_indexer.former_default_folder.clear_failed", { error: errorLogFields(err) });
@@ -3532,14 +3536,15 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       const imgSettings = await loadImageSettings();
       autoIndexer.setImageEmbeddingEnabled?.(imgSettings.imageEmbeddingEnabled);
       // 영속화된 폴더 로드
+      formerDefaultOffList = false;
       const folders = await loadPersistedFolders();
+      formerDefaultOffList = true;
       await rebuildIndexer(folders);
       await plugin.start({
         workspace: selection.configured ? selection.path : undefined,
         allowedRoots,
         restrictedRoots: approvedSourceRoots !== null,
       });
-      await clearFormerDefaultFolder(folders);
       // Push the saved settings to the worker so a restart never reverts
       // the toggle. Failure is logged but does not abort startup —
       // captioning is opt-in and BM25/text indexing still works without it.
@@ -3625,6 +3630,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
               error: errorLogFields(err),
             });
           })
+          .then(clearFormerDefaultFolder)
           .finally(() => {
             startupWarmupPromise = null;
           });

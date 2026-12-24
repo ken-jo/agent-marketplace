@@ -6,7 +6,7 @@
  */
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import createPlugin from "../src/hostPlugin.js";
@@ -91,6 +91,24 @@ it("ends a running scan, and counts the file it cut off as no failure", async ()
   expect(JSON.stringify(await scan)).toMatch(/\\?"failed\\?":0.*\\?"canceled\\?":true/);
   expect(worker.callsOf("indexer_reindex")).toHaveLength(1);
   expect(worker.stopCalls).toBe(1);
+});
+
+it("starts and searches while the former default folder is being cleared, and a stop leaves that for the next start", async () => {
+  const row = { doc_id: "old", type: "md", path: join(root, "fixtures", "old.md"), doc_name: "old", status: "indexed" };
+  const worker = busyWorker({
+    documents_list: () => ({ documents: [row], next_after: null }),
+    documents_delete: never,
+    search_bm25: () => [],
+  });
+  const plugin = await publish(worker);
+  await vi.waitFor(() => expect(worker.callsOf("documents_delete")).toHaveLength(1));
+  expect(await plugin.handlers.index_search({ query: "harvest", mode: "bm25" })).toMatchObject({ results: [] });
+
+  expect(await stopTime(plugin)).toBeLessThan(STOP_LIMIT_MS);
+
+  expect(worker.stopCalls).toBe(1);
+  const written = await readdir(root, { recursive: true });
+  expect(written.filter((path) => path.endsWith("former-default-folder-cleared"))).toEqual([]);
 });
 
 it("ends a running reconcile pass", async () => {

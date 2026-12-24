@@ -3128,14 +3128,16 @@ describe("hostPlugin createPlugin", () => {
   describe("the folder earlier versions indexed by themselves", () => {
     const doc = (id: string, path: string) => ({ id, doc_id: id, doc_name: id, doc_type: "md", type: "md", path });
     const workspace = () => join(hostRoot, "plugin-data", ".local-indexer-workspace");
-    const start = async (documents: any[], saved?: string[], config = {}) => {
+    const cleared = () => vi.waitFor(() => expect(existsSync(join(workspace(), "former-default-folder-cleared"))).toBe(true));
+    const start = async (documents: any[], saved?: string[], config = {}, settled: () => Promise<unknown> = cleared) => {
       mockDocuments = documents;
       if (saved) {
         await mkdir(workspace(), { recursive: true });
         await writeFile(join(workspace(), "folders.json"), JSON.stringify({ folders: saved }), "utf-8");
       }
-      const plugin = await createPlugin(makeContext(hostRoot, config).ctx);
+      const plugin = await createPlugin(makeContext(hostRoot, config, { userHome: join(hostRoot, "people", "me") }).ctx);
       await plugin.onPublished();
+      await settled();
       return plugin;
     };
     const removed = () => removeDocumentMock.mock.calls.map(([id]) => id);
@@ -3186,9 +3188,26 @@ describe("hostPlugin createPlugin", () => {
     it("tries again at the next start when a removal failed", async () => {
       const documents = [doc("d-former", join(hostRoot, "fixtures", "a.md"))];
       removeDocumentMock.mockRejectedValueOnce(new Error("busy"));
-      await (await start(documents)).stop();
+      const tried = () => vi.waitFor(() => expect(removed()).toEqual(["d-former"]));
+      await (await start(documents, undefined, {}, tried)).stop();
       await start(documents);
       expect(removed()).toEqual(["d-former", "d-former"]);
+    });
+
+    it("stays when the user adds it while its old documents are still being removed", async () => {
+      const former = join(hostRoot, "fixtures");
+      await mkdir(former);
+      let release = () => {};
+      removeDocumentMock.mockImplementationOnce(() => new Promise<void>((done) => { release = done; }));
+      const removing = () => vi.waitFor(() => expect(removed()).toEqual(["d-former"]));
+      const plugin = await start([doc("d-former", join(former, "a.md"))], [former], {}, removing);
+      try {
+        await plugin.handlers.index_folders({ action: "add", folder: former });
+        expect((await plugin.handlers.index_folders()).folders).toEqual([former]);
+      } finally {
+        release();
+      }
+      await cleared();
     });
   });
 
