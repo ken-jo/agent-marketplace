@@ -4547,8 +4547,22 @@ export default async function createPlugin(context: HostPluginContext) {
         if (isFinishedSession(body.sessionId)) {
           diagnostic("info", "meeting_cancel.finished_kept", { sessionId: body.sessionId });
           const panelOpen = recorderPanel?.sessionId === body.sessionId;
+          // A stop that is still running ends its own recording.
+          const running = !stopInflight.has(body.sessionId)
+            && (sessionCaptures.has(body.sessionId) || activeSessions.has(body.sessionId));
+          await endSessionCapture(body.sessionId, { flush: false });
           if (panelOpen) detachRecorderPanel(body.sessionId);
-          if (uploadCancelled || panelOpen) return { ok: true };
+          if (running) pipeline.resetSession(body.sessionId);
+          await releaseSessionStt(body.sessionId);
+          if (running) {
+            activeSessions.delete(body.sessionId);
+            floatingPeakRings.delete(body.sessionId);
+            lastIngestError.delete(body.sessionId);
+            sessionLengthTier.delete(body.sessionId);
+            pushChunkLimiter.forget(body.sessionId);
+            invalidate("meeting.ended", { sessionId: body.sessionId, cancelled: true });
+          }
+          if (uploadCancelled || panelOpen || running) return { ok: true };
           throw new Error(
             `session is already finished, its minutes were kept: ${body.sessionId}. meeting_cancel only discards a recording in progress`,
           );
@@ -4728,9 +4742,25 @@ export default async function createPlugin(context: HostPluginContext) {
           },
           { lengthTier: tier },
         );
+        // The model call takes a while: build on what is stored now, and keep
+        // an edit that was made in the meantime.
+        const latest = sessionStore.load(body.sessionId);
+        if (!latest) throw new Error(`session not found: ${body.sessionId}`);
+        if (
+          latest.finalSummary && latest.finalSummary.edited !== false
+          && JSON.stringify(latest.finalSummary) !== JSON.stringify(persisted.finalSummary)
+        ) {
+          diagnostic("info", "meeting_regenerate_summary.edit_kept", { sessionId: body.sessionId });
+          return {
+            ok: false,
+            code: "summary-edited",
+            message: "The minutes were edited while new ones were generated. The edited minutes were kept and the new ones were dropped.",
+            finalSummary: latest.finalSummary,
+          };
+        }
         const newSummary = { ...generated, edited: false };
         const updatedPersisted = {
-          ...persisted,
+          ...latest,
           finalSummary: newSummary,
           updatedAt: new Date().toISOString(),
         };

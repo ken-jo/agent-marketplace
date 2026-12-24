@@ -1055,7 +1055,7 @@ const STYLES = `
   background: var(--color-background-danger);
   border: 1px solid color-mix(in srgb, var(--color-background-danger) 25%, transparent);
   border-radius: var(--border-radius-sm, 6px);
-  color: var(--color-background-danger);
+  color: var(--color-text-inverse);
   font-size: var(--font-text-sm-size, 12px);
   margin: 10px;
 }
@@ -1063,7 +1063,7 @@ const STYLES = `
   position: fixed; right: 16px; z-index: 9999;
   padding: 8px 14px; border-radius: var(--border-radius-md, 8px);
   background: var(--color-background-danger);
-  color: var(--color-background-danger);
+  color: var(--color-text-inverse);
   border: 1px solid var(--color-background-danger);
   font-size: var(--font-text-sm-size, 12px); animation: pm-fade-out 3s forwards;
 }
@@ -1071,7 +1071,7 @@ const STYLES = `
   position: fixed; right: 16px; z-index: 9999;
   padding: 8px 14px; border-radius: var(--border-radius-md, 8px);
   background: var(--color-background-success);
-  color: var(--color-background-success);
+  color: var(--color-text-inverse);
   border: 1px solid var(--color-background-success);
   font-size: var(--font-text-sm-size, 12px); animation: pm-fade-out 3s forwards;
 }
@@ -3361,11 +3361,30 @@ function buildSummaryCard(finalSummary, fallbackTitle, opts) {
     card.appendChild(wrap);
   }
 
-  function requestRegenerate(tier) {
-    confirmText = regenerateQuestion(bridge.app?.getHostContext()?.locale ?? "ko", snapshot);
-    if (!confirmText) { void doRegenerate(tier); return; }
+  function askRegenerate(tier, changedMeanwhile) {
+    confirmText = regenerateQuestion(bridge.app?.getHostContext()?.locale ?? "ko", snapshot, changedMeanwhile);
+    if (!confirmText) return false;
     confirmTier = tier;
     mode = "confirm"; render();
+    return true;
+  }
+
+  async function requestRegenerate(tier) {
+    busyText = "회의록 확인 중…";
+    mode = "busy"; render();
+    try {
+      // This card's copy misses an edit made on another page or by the assistant.
+      const latest = (await bridge.callTool("meeting_session_detail", { sessionId }))?.finalSummary;
+      if (latest) {
+        snapshot = latest;
+        if (typeof onChanged === "function") onChanged(latest);
+      }
+    } catch (err) {
+      showErrorToast(`재생성 실패: ${(err?.message ?? err).toString().slice(0, 200)}`);
+      mode = "read"; render();
+      return;
+    }
+    if (!askRegenerate(tier, false)) await doRegenerate(tier);
   }
 
   function renderRegenQuestion() {
@@ -3394,8 +3413,10 @@ function buildSummaryCard(finalSummary, fallbackTitle, opts) {
       const updated = await bridge.callTool("meeting_regenerate_summary", {
         sessionId, ...tierArgs,
       });
-      snapshot = updated;
-      if (typeof onChanged === "function") onChanged(updated);
+      const editKept = updated?.code === "summary-edited";
+      snapshot = editKept ? updated.finalSummary : updated;
+      if (typeof onChanged === "function") onChanged(snapshot);
+      if (editKept && askRegenerate(tier, true)) return;
       mode = "read"; render();
     } catch (err) {
       showErrorToast(`재생성 실패: ${(err?.message ?? err).toString().slice(0, 200)}`);
@@ -5177,7 +5198,7 @@ async function mount() {
               const created = await bridge.callTool("meeting_regenerate_summary", {
                 sessionId, ...(pickedLengthTier ? { lengthTier: pickedLengthTier } : {}),
               });
-              snapshot.finalSummary = created;
+              snapshot.finalSummary = created?.code === "summary-edited" ? created.finalSummary : created;
               renderSubTab();
             } catch (err) {
               showErrorToast(`생성 실패: ${(err?.message ?? err).toString().slice(0, 200)}`);
