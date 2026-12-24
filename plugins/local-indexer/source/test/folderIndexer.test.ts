@@ -1096,3 +1096,21 @@ it("scanOnce can be canceled between files and keeps partial results", async () 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+it("endScans ends a scan during the folder walk and lets no later scan run", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "folder-indexer-end-"));
+  try {
+    await writeFile(join(dir, "a.md"), "# A");
+    const client = makeClient();
+    const indexer = new FolderAutoIndexer({ client, folders: [dir], extensions: [".md"] });
+
+    const running = indexer.scanOnce();
+    indexer.endScans();
+
+    expect(await running).toMatchObject({ canceled: true, indexed: 0, failed: 0 });
+    expect(await indexer.scanOnce()).toMatchObject({ canceled: true, indexed: 0, failed: 0 });
+    expect(client.indexDocument).not.toHaveBeenCalled();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

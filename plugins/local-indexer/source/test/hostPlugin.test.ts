@@ -187,6 +187,7 @@ vi.mock("../src/folderIndexer.js", () => {
     onFileIndexed;
     onScanProgress;
     started = false;
+    scansEnded = false;
     scanState = { status: "idle", total: 0, processed: 0, indexed: 0, failed: 0, message: "Ready" };
 
     constructor(opts) {
@@ -211,6 +212,10 @@ vi.mock("../src/folderIndexer.js", () => {
     async ensureWatching() {
       await folderAutoIndexerEnsureWatchingMock(this.folders);
       this.started = true;
+    }
+
+    endScans() {
+      this.scansEnded = true;
     }
 
     async stop() {
@@ -1253,7 +1258,7 @@ describe("hostPlugin createPlugin", () => {
     expect(localIndexerStopMock).toHaveBeenCalledTimes(1);
   });
 
-  it("waits for successful background warmup settlement before teardown", async () => {
+  it("stops the worker at once, and the indexer after a successful background warmup has settled", async () => {
     let releaseReconcile!: () => void;
     const reconcileGate = new Promise<void>((resolve) => {
       releaseReconcile = resolve;
@@ -1288,12 +1293,12 @@ describe("hostPlugin createPlugin", () => {
 
     expect(stoppedBeforeWarmupSettled).toBe(false);
     expect(folderStopsBeforeWarmupSettled).toBe(folderStopsBeforeTeardown);
-    expect(workerStopsBeforeWarmupSettled).toBe(0);
+    expect(workerStopsBeforeWarmupSettled).toBe(1);
     expect(folderAutoIndexerStopMock).toHaveBeenCalledTimes(folderStopsBeforeTeardown + 1);
     expect(localIndexerStopMock).toHaveBeenCalledTimes(1);
   });
 
-  it("waits for rejected background warmup settlement before teardown", async () => {
+  it("stops the worker at once, and the indexer after a rejected background warmup has settled", async () => {
     const warmupError = new Error("watcher warmup failed");
     let rejectWatching!: (error: Error) => void;
     const watchingGate = new Promise<void>((_resolve, reject) => {
@@ -1323,7 +1328,7 @@ describe("hostPlugin createPlugin", () => {
 
     expect(stoppedBeforeWarmupSettled).toBe(false);
     expect(folderStopsBeforeWarmupSettled).toBe(folderStopsBeforeTeardown);
-    expect(workerStopsBeforeWarmupSettled).toBe(0);
+    expect(workerStopsBeforeWarmupSettled).toBe(1);
     expect(folderAutoIndexerStopMock).toHaveBeenCalledTimes(folderStopsBeforeTeardown + 1);
     expect(localIndexerStopMock).toHaveBeenCalledTimes(1);
     expect(logs).toContainEqual([

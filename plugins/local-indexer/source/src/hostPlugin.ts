@@ -2548,6 +2548,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       resolveScanPath,
       readRefusal: asFolderIoRefusal,
     });
+    if (teardownPromise) autoIndexer.endScans();
     bindIndexerCallbacks(autoIndexer);
     // IndexState 먼저(정확한 Node.js mtimes) → DB로 누락 경로 보충
     if (stateForCache && stateForCache.size > 0) {
@@ -2869,6 +2870,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         // 직렬화: 같은 IndexState 파일에 동시 쓰기하면 in-memory Map race 발생.
         // 각 doc를 순차 처리하고, store 간 병렬 쓰기(다른 파일)는 유지.
         for (const doc of syncDocs) {
+          if (teardownPromise) return;
           await Promise.all(
             indexStateStores.map((store) =>
               store.addEntry(resolve(doc.path!), doc.doc_id, doc.mtime_ms!, "db-sync").catch(() => {}),
@@ -2880,6 +2882,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
     } catch {
       // worker 미응답 시 무시
     }
+    if (teardownPromise) return;
     if (realtimeWatchEnabled) {
       await autoIndexer.ensureWatching();
     } else {
@@ -2958,10 +2961,14 @@ export default async function createPlugin(context: PluginRuntimeContext) {
                 });
               }
             } catch (err) {
-              console.error("warn", "local_indexer.reconcile_heal_failed", {
-                error: errorLogFields(err),
-              });
+              if (!teardownPromise) {
+                console.error("warn", "local_indexer.reconcile_heal_failed", {
+                  error: errorLogFields(err),
+                });
+              }
             }
+            // Cut off by stopping: not a failure of this document.
+            if (teardownPromise && !ok) break;
             const key = resolve(path);
             if (ok) {
               healed += 1;
@@ -2989,6 +2996,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         }
       }
     } catch (err) {
+      if (teardownPromise) return;
       console.error("warn", "local_indexer.reconcile_failed", {
         error: errorLogFields(err),
       });
@@ -3164,6 +3172,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
     if (files.length === 0) return results;
     await syncAllowedRootsToWorker(folders, roots);
     for (const filePath of files) {
+      if (teardownPromise) throw new Error("Local Indexer runtime is stopping or stopped");
       try {
         const docId = await workerClient.indexDocument(
           filePath,
@@ -3359,6 +3368,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
     indexMigrationPromise = (async () => {
       // The warmup syncs the worker's allowed roots; the scan needs them.
       if (warmup) await warmup;
+      if (teardownPromise) return;
       await migrateLegacyIndex({
         location,
         workspace: workspaceSelection.path,
@@ -3603,18 +3613,20 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         }
       }
       if (!started && !plugin.isRunning) return;
+      // End the work before waiting for it: a scan, the reconcile pass and a
+      // rebuild run for as long as there are files, and each of them waits for
+      // the worker. A rebuild cut off here keeps its old index in place.
+      autoIndexer.endScans();
+      const workerStop = plugin.stop();
+      workerStop.catch(() => undefined); // Reported with the results below.
       // ensureStarted deliberately backgrounds watcher/cache warmup. Let that
       // work settle before stopping the indexer, otherwise a late
       // ensureWatching() could recreate a watcher after teardown returned.
       const warmup = startupWarmupPromise;
       if (warmup) await warmup;
-      // A rebuild still running is cancelled; its old index stays in place.
       const migration = indexMigrationPromise;
-      if (migration) {
-        autoIndexer.cancelScan();
-        await migration;
-      }
-      const results = await Promise.allSettled([autoIndexer.stop(), plugin.stop()]);
+      if (migration) await migration;
+      const results = await Promise.allSettled([autoIndexer.stop(), workerStop]);
       started = false;
       const failures = results
         .filter((result): result is PromiseRejectedResult => result.status === "rejected")
@@ -4192,6 +4204,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         let indexed = 0;
         let failed = 0;
         for (const filePath of files) {
+          if (teardownPromise) throw new Error("Local Indexer runtime is stopping or stopped");
           let docId: string | undefined;
           try {
             docId = await workerClient.indexDocument(
@@ -4202,6 +4215,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
           } catch (err) {
             const refusal = asFolderIoRefusal(err);
             if (refusal) throw refusal;
+            if (teardownPromise) throw new Error("Local Indexer runtime is stopping or stopped");
             failed += 1;
             console.error("warn", "document_index_scan.index_failed", { error: errorLogFields(err) });
             emitIndexWarning({
@@ -4465,6 +4479,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         let indexed = 0;
         let failed = 0;
         for (const target of refreshTargets) {
+          if (teardownPromise) throw new Error("Local Indexer runtime is stopping or stopped");
           try {
             const docId = await plugin.indexDocument(
               target.filePath,

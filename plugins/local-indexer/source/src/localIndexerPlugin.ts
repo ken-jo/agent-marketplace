@@ -17,7 +17,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 30_000;
-const DEFAULT_SHUTDOWN_GRACE_MS = 2_000;
+// Ave gives the whole plugin stop 2 seconds; the scan and the watcher end in the rest.
+const DEFAULT_SHUTDOWN_GRACE_MS = 1_000;
 
 /** The worker's id: names its host-made state directory, `<plugin root>/workers/<id>/`. */
 export const LOCAL_INDEXER_WORKER_ID = "local-indexer-worker";
@@ -88,6 +89,8 @@ export class LocalIndexerPlugin {
   private workerHandle: StdioControlPluginWorker | null = null;
   private startingPromise: Promise<void> | null = null;
   private readonly workerClient: WorkerClient;
+  // Ends the provider requests of the running incarnation when it is stopped.
+  private egressStop = new AbortController();
   private stderrRemainder = "";
   private indexLocation: IndexLocation | null = null;
   private lastExit: PluginWorkerExitInfo | null = null;
@@ -165,6 +168,9 @@ export class LocalIndexerPlugin {
     // lance flush) while it is still attached, then let the host stop it
     // ($/ai.agent-connector.ave/shutdown, stdin EOF, then SIGTERM→SIGKILL grace).
     this.workerHandle = null;
+    // The worker closes its stores after the write in progress, which may be
+    // waiting for the provider.
+    this.egressStop.abort();
     try {
       await this.workerClient.shutdown({
         signal: AbortSignal.timeout(this.options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS),
@@ -462,9 +468,13 @@ export class LocalIndexerPlugin {
       );
     }
     const handle = spawned;
+    const egressStop = new AbortController();
+    this.egressStop = egressStop;
 
     handle.onRequest((method, params, signal) => {
-      if (EgressBroker.handles(method)) return broker.handleWorkerRequest(method, params, signal);
+      if (EgressBroker.handles(method)) {
+        return broker.handleWorkerRequest(method, params, AbortSignal.any([signal, egressStop.signal]));
+      }
       throw new Error(`local-indexer plugin answers no worker request named ${method}`);
     });
     this.stderrRemainder = "";

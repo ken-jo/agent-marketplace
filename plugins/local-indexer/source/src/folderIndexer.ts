@@ -117,6 +117,7 @@ export class FolderAutoIndexer {
   private scanPromise: Promise<FolderAutoIndexerResult> | null = null;
   private scanProgress: ScanProgressSnapshot = createIdleProgress();
   private scanCancelRequested = false;
+  private scansEnded = false;
   onFileIndexed?: (filePath: string, docId: string) => void | Promise<void>;
   onFileRemoved?: (filePath: string, docId: string) => void | Promise<void>;
   onFileFailed?: (filePath: string, docId?: string, error?: string) => void | Promise<void>;
@@ -268,6 +269,15 @@ export class FolderAutoIndexer {
     return true;
   }
 
+  /**
+   * The plugin is stopping: a running scan ends at its next step and no scan
+   * runs afterwards. A file cut off here is not a failed file; the next start
+   * indexes it.
+   */
+  endScans(): void {
+    this.scansEnded = true;
+  }
+
   async stop(): Promise<void> {
     for (const timer of this.debounceTimers.values()) clearTimeout(timer);
     this.debounceTimers.clear();
@@ -347,6 +357,7 @@ export class FolderAutoIndexer {
         // Pre-filter: 이미 캐시에 있고 mtime이 동일한(up-to-date) 파일은 제외.
         // total이 실제로 처리해야 할 파일 수만 반영되도록 한다.
         for (const filePath of allFiles) {
+          if (this.scansEnded) break;
           const knownMtime = this.mtimeByPath.get(filePath);
           if (knownMtime === undefined) {
             files.push(filePath); // 새 파일
@@ -389,8 +400,10 @@ export class FolderAutoIndexer {
           byFolder,
         });
 
+        // Ended during the walk, which is then incomplete.
+        if (this.scansEnded) canceled = true;
         for (const filePath of files) {
-          if (this.scanCancelRequested) {
+          if (this.scanCancelRequested || this.scansEnded) {
             canceled = true;
             break;
           }
@@ -425,6 +438,10 @@ export class FolderAutoIndexer {
               }
             }
           } catch (err) {
+            if (this.scansEnded) {
+              canceled = true;
+              break;
+            }
             const refusal = this.readRefusal?.(err);
             if (refusal) throw refusal;
             failed += 1;
@@ -465,7 +482,7 @@ export class FolderAutoIndexer {
             });
           }
 
-          if (this.scanCancelRequested) {
+          if (this.scanCancelRequested || this.scansEnded) {
             canceled = true;
             break;
           }
@@ -473,9 +490,11 @@ export class FolderAutoIndexer {
 
         const stalePaths: string[] = [];
         for (const filePath of this.docIdByPath.keys()) {
+          if (this.scansEnded) break;
           if (await this.isStalePath(filePath)) stalePaths.push(filePath);
         }
         for (const filePath of stalePaths) {
+          if (this.scansEnded) break;
           const docId = this.docIdByPath.get(filePath);
           if (docId && this.client.removeDocument) {
             try {
@@ -780,6 +799,7 @@ export class FolderAutoIndexer {
     readdir: typeof import("node:fs/promises").readdir,
     unreadable: string[],
   ): Promise<string[]> {
+    if (this.scansEnded) return [];
     try {
       const probePath = this.resolveScanPath ? await this.resolveScanPath(dirPath) : dirPath;
       if (probePath === undefined) return [];

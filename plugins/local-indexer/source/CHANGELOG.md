@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.8.6] - Unreleased
+
+- Switching off or updating the extension, or quitting Ave, ends a running scan, reconcile pass or index rebuild instead of waiting for the remaining files. The file being indexed at that moment is not reported as failed and is indexed again when needed.
+
 ## [0.8.5] - Unreleased
 
 - Honor Ave's Windows folder read approvals for indexing, previews, and watchers. On older Windows hosts, update Ave and approve folders in Extension settings. macOS and Linux retain existing behavior when the host method is unavailable.
