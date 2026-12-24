@@ -1,7 +1,7 @@
 /** Every extension page's requests against its hostCapabilities (tools/page-capabilities.mjs). */
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { after, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
@@ -64,6 +64,54 @@ describe("page capability check", () => {
     });
     assert.deepEqual(pageCapabilityProblems(dir, manifest(["openLinks"])), []);
     assert.match(pageCapabilityProblems(dir, manifest()).join("\n"), /uses openLink; add "openLinks"/u);
+  });
+
+  const link = "app.openLink({ url });";
+  for (const [how, files] of Object.entries({
+    "a folder's index file": { "panel.ts": 'import "./parts";', "parts/index.ts": link },
+    "an .mts file without its extension": { "panel.ts": 'import "./link";', "link.mts": link },
+    "an .mjs file without its extension": { "panel.js": 'export * from "./link";', "link.mjs": link },
+    "a .jsx file without its extension": { "panel.jsx": 'const part = import("./link");', "link.jsx": link },
+    "an .mjs name for an .mts source": { "panel.mts": 'import "./link.mjs";', "link.mts": link },
+    "a script named without ./": { "panel.html": '<script type="module" src="main.js"></script>', "main.js": link },
+    "an unquoted script name": { "panel.html": "<script src=main.js></script>", "main.ts": link },
+  })) {
+    it(`follows ${how}`, () => {
+      assert.deepEqual(pageCapabilityProblems(source(files), manifest()), ['ui://alpha/panel: the page uses openLink; add "openLinks" to its hostCapabilities']);
+    });
+  }
+
+  it("reports a relative import that names no file", () => {
+    for (const [files, from, specifier] of [
+      [{ "panel.ts": 'import { open } from "./gone.js";' }, "panel.ts", "./gone.js"],
+      [{ "panel.html": '<script src="gone.js"></script>' }, "panel.html", "gone.js"],
+    ]) {
+      assert.deepEqual(pageCapabilityProblems(source(files), manifest()), [`ui://alpha/panel: src/ui/${from} loads "${specifier}", which names no file, so its requests cannot be checked`]);
+    }
+  });
+
+  it("leaves styles, packages and remote scripts alone", () => {
+    const dir = source({
+      "panel.html": '<script src="https://example.com/x.js"></script><script src="main.js"></script>',
+      "main.js": 'import "./main.css"; import { App } from "@modelcontextprotocol/ext-apps";',
+      "main.css": "",
+    });
+    assert.deepEqual(pageCapabilityProblems(dir, manifest()), []);
+  });
+
+  it("sees a request taken out of the app by destructuring", () => {
+    for (const [text, capability] of [
+      ["const { callServerTool } = app;", "serverTools"],
+      ["function run({ callServerTool }) { return callServerTool({ name }); }", "serverTools"],
+      ["const { openLink: open } = app;", "openLinks"],
+    ]) {
+      assert.match(pageCapabilityProblems(source({ "panel.js": text }), manifest()).join("\n"), new RegExp(`add "${capability}"`, "u"));
+    }
+  });
+
+  it("takes a relative source path", () => {
+    const dir = source({ "panel.html": '<script src="./panel-main.js"></script>', "panel-main.js": link });
+    assert.deepEqual(pageCapabilityProblems(relative(process.cwd(), dir), manifest(["openLinks"])), []);
   });
 
   it("sees a request sent by its protocol method", () => {
