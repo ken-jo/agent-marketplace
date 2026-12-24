@@ -142,6 +142,7 @@ from stdio_control import (  # type: ignore  # noqa: E402
     SERVER_ERROR,
     RequestError,
     StdioPeer,
+    claim_stdin_for_frames,
     claim_stdout_for_frames,
 )
 
@@ -1275,12 +1276,13 @@ async def serve(
 
 
 def main(argv: Optional[List[str]] = None) -> None:
-    # First: take stdout away from everything but the frame writer.
-    frames_fd = claim_stdout_for_frames()
+    # First: take stdin and stdout away from everything but the frames.
+    read_fd = claim_stdin_for_frames()
+    write_fd = claim_stdout_for_frames()
     args = build_arg_parser().parse_args(argv)
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
-    peer = StdioPeer(read_fd=0, write_fd=frames_fd)
+    peer = StdioPeer(read_fd=read_fd, write_fd=write_fd)
     try:
         code = loop.run_until_complete(serve(peer, args))
     except SystemExit as exc:

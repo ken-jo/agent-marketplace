@@ -6,6 +6,7 @@
 - Require Ave 0.16.0, the first release that reads this declaration; an older Ave rejects the manifest.
 - Declare `index_get_settings` as a read, so the page reads its settings without an approval card.
 - Index nothing until a folder is chosen. Earlier versions added a `fixtures` folder inside Ave's own folder by themselves; the first start of this version takes it off the folder list and removes its documents from the index. Folders you added stay.
+- Windows: the worker no longer waits for a next message before it can load the vector index. That stopped the first start after an update, and an index or vector search that was the first to need it.
 
 ## [0.8.6] - Unreleased
 

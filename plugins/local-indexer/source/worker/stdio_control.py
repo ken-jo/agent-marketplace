@@ -495,9 +495,26 @@ def claim_stdout_for_frames() -> int:
     if os.name == "nt":  # pragma: no cover - Windows only
         import msvcrt
 
-        # Frames are binary: no CRLF translation on either stream.
+        # Frames are binary: no CRLF translation.
         msvcrt.setmode(frames_fd, os.O_BINARY)
-        msvcrt.setmode(0, os.O_BINARY)
+    return frames_fd
+
+
+def claim_stdin_for_frames() -> int:
+    """Keep the real stdin for the frame reader only.
+
+    Returns a private duplicate of descriptor 0, and points descriptor 0 at
+    the null device. On Windows a pending read on descriptor 0 blocks other
+    uses of it, and the load of some native modules is one of them.
+    """
+    frames_fd = os.dup(0)
+    null_fd = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(null_fd, 0)
+    os.close(null_fd)
+    if os.name == "nt":  # pragma: no cover - Windows only
+        import msvcrt
+
+        msvcrt.setmode(frames_fd, os.O_BINARY)
     return frames_fd
 
 
@@ -521,6 +538,7 @@ __all__ = [
     "SHUTDOWN_METHOD",
     "StdioPeer",
     "VERSION",
+    "claim_stdin_for_frames",
     "claim_stdout_for_frames",
     "encode_frame",
 ]
