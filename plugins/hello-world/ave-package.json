@@ -2,8 +2,8 @@
   "schemaVersion": 2,
   "kind": "plugin",
   "name": "hello-world",
-  "version": "0.4.1",
-  "minAppVersion": "0.15.0",
+  "version": "0.4.2",
+  "minAppVersion": "0.16.0",
   "hostProtocol": "5",
   "displayName": "Hello World",
   "description": "Hello World demo extension for checking marketplace install and dynamic UI load.",
@@ -12,15 +12,15 @@
       "capabilities": [],
       "requires": {
         "hostProtocol": "5",
-        "minAppVersion": "0.15.0"
+        "minAppVersion": "0.16.0"
       }
     },
     "artifact": {
       "release": {
         "repo": "ken-jo/agent-marketplace",
-        "tag": "hello-world-v0.4.1",
-        "asset": "hello-world-0.4.1.zip",
-        "sha256": "2d43a41cad473df338a9c54a4736e83a33f06946d5e8553deb86e045c50bc47d"
+        "tag": "hello-world-v0.4.2",
+        "asset": "hello-world-0.4.2.zip",
+        "sha256": "5286781205fe6fce808a5d4879b76f5ef7daf247b91b3c1f067cdd37645b9d52"
       }
     }
   }
