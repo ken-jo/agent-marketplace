@@ -83,8 +83,16 @@ function stop(child) {
   } catch { /* already gone */ }
 }
 
+/**
+ * PATH as servers get it. The WindowsApps folder stays out: its python command
+ * installs Python into the developer's profile when a launcher tries it.
+ */
+export function searchPath(path = "", separator = delimiter) {
+  return [dirname(process.execPath), ...path.split(separator).filter((dir) => !/[\\/]WindowsApps[\\/]?$/i.test(dir))].join(separator);
+}
+
 /** Starts one server, lists its tools and makes its call, if it has one. */
-async function start(name, server) {
+export async function start(name, server, startMs = START_MS) {
   const work = mkdtempSync(join(tmpdir(), "ave-launcher-"));
   const home = join(work, "home");
   const data = join(work, "data");
@@ -93,20 +101,20 @@ async function start(name, server) {
   writeFileSync(join(data, "sample.txt"), "sample\n");
   const env = {
     // What the app passes on; no token of the runner or the developer.
-    PATH: [dirname(process.execPath), process.env.PATH].join(delimiter),
+    PATH: searchPath(process.env.PATH),
     HOME: home, USERPROFILE: home, APPDATA: join(home, "AppData", "Roaming"), LANG: "en_US.UTF-8",
-    // uv finds its Windows folders without these variables and would use the developer's.
+    // Without these uv uses the developer's own folders and Python.
     UV_CACHE_DIR: join(work, "uv-cache"), UV_TOOL_DIR: join(work, "uv-tools"), UV_PYTHON_INSTALL_DIR: join(work, "uv-python"),
-    UV_PYTHON_INSTALL_BIN: "0", UV_PYTHON_INSTALL_REGISTRY: "0", UV_NO_CONFIG: "1",
+    UV_PYTHON_PREFERENCE: "only-managed", UV_PYTHON_INSTALL_BIN: "0", UV_PYTHON_INSTALL_REGISTRY: "0", UV_NO_CONFIG: "1",
     // This server ends other running copies when it starts; a developer may be using them.
     CONTEXT_MODE_STARTUP_SWEEP: "0",
   };
   const fill = (value) => value.replaceAll("$DATA_DIR", data);
   for (const [key, value] of Object.entries(server.env ?? {})) env[key] = fill(value);
   // On Windows npx is a batch file, which Node does not start directly.
-  let launcher = ["npx"];
+  let launcher = [server.command];
   if (server.command === "uvx") launcher = ["uv", "tool", "run"];
-  else if (WINDOWS) launcher = [process.execPath, join(dirname(process.execPath), "node_modules/npm/bin/npx-cli.js")];
+  else if (server.command === "npx" && WINDOWS) launcher = [process.execPath, join(dirname(process.execPath), "node_modules/npm/bin/npx-cli.js")];
   const child = spawn(launcher[0], [...launcher.slice(1), ...server.args.map(fill)], { cwd: home, env, detached: !WINDOWS, windowsHide: true });
 
   let log = "";
@@ -154,7 +162,7 @@ async function start(name, server) {
 
   const result = {};
   try {
-    await request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "launcher-smoke", version: "1" } }, START_MS);
+    await request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "launcher-smoke", version: "1" } }, startMs);
     send({ method: "notifications/initialized" });
     const tools = [];
     let cursor;
