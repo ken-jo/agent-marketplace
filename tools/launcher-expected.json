@@ -1,0 +1,252 @@
+{
+  "aws-kb-retrieval-mcp": {
+    "package": "@modelcontextprotocol/server-aws-kb-retrieval@0.6.2",
+    "stops": "Region is missing"
+  },
+  "brave-search-mcp": {
+    "package": "@modelcontextprotocol/server-brave-search@0.6.2",
+    "stops": "BRAVE_API_KEY environment variable is required"
+  },
+  "browserbase-mcp": {
+    "package": "@browserbasehq/mcp-server-browserbase@2.4.3",
+    "tools": {
+      "browserbase_screenshot": "name? |",
+      "browserbase_session_close": "|",
+      "browserbase_session_create": "sessionId? |",
+      "browserbase_stagehand_act": "action, variables? |",
+      "browserbase_stagehand_agent": "prompt |",
+      "browserbase_stagehand_extract": "instruction |",
+      "browserbase_stagehand_get_url": "|",
+      "browserbase_stagehand_navigate": "url |",
+      "browserbase_stagehand_observe": "instruction |"
+    }
+  },
+  "context-mode-mcp": {
+    "package": "context-mode@1.0.136",
+    "tools": {
+      "ctx_batch_execute": "commands, concurrency?, queries, timeout? |",
+      "ctx_doctor": "|",
+      "ctx_execute": "background?, code, intent?, language, timeout? |",
+      "ctx_execute_file": "code, intent?, language, path, timeout? |",
+      "ctx_fetch_and_index": "concurrency?, force?, requests?, source?, url? |",
+      "ctx_index": "content?, path?, source? |",
+      "ctx_insight": "contentDir?, insightContentDir?, insightSessionDir?, port?, sessionDir? |",
+      "ctx_purge": "confirm, scope?, sessionId? |",
+      "ctx_search": "contentType?, limit?, queries?, sort?, source? |",
+      "ctx_stats": "|",
+      "ctx_upgrade": "|"
+    }
+  },
+  "context7-mcp": {
+    "package": "@upstash/context7-mcp@2.2.5",
+    "tools": {
+      "query-docs": "libraryId, query | readOnlyHint=true, destructiveHint=false",
+      "resolve-library-id": "libraryName, query | readOnlyHint=true, destructiveHint=false"
+    }
+  },
+  "fetch-mcp": {
+    "package": "mcp-server-fetch==2026.12.18",
+    "tools": {
+      "fetch": "max_length?, raw?, start_index?, timeout_ms?, url | readOnlyHint=true, destructiveHint=false"
+    }
+  },
+  "filesystem-mcp": {
+    "package": "@modelcontextprotocol/server-filesystem@2026.1.14",
+    "tools": {
+      "create_directory": "path | readOnlyHint=false, destructiveHint=false",
+      "directory_tree": "excludePatterns?, path | readOnlyHint=true",
+      "edit_file": "dryRun?, edits, path | readOnlyHint=false, destructiveHint=true",
+      "get_file_info": "path | readOnlyHint=true",
+      "list_allowed_directories": "| readOnlyHint=true",
+      "list_directory": "path | readOnlyHint=true",
+      "list_directory_with_sizes": "path, sortBy? | readOnlyHint=true",
+      "move_file": "destination, source | readOnlyHint=false, destructiveHint=false",
+      "read_file": "head?, path, tail? | readOnlyHint=true",
+      "read_media_file": "path | readOnlyHint=true",
+      "read_multiple_files": "paths | readOnlyHint=true",
+      "read_text_file": "head?, path, tail? | readOnlyHint=true",
+      "search_files": "excludePatterns?, path, pattern | readOnlyHint=true",
+      "write_file": "content, path | readOnlyHint=false, destructiveHint=true"
+    }
+  },
+  "git-mcp": {
+    "package": "mcp-server-git==2026.12.18",
+    "tools": {
+      "git_add": "files, repo_path | readOnlyHint=false, destructiveHint=false",
+      "git_branch": "branch_type, contains?, not_contains?, repo_path | readOnlyHint=true, destructiveHint=false",
+      "git_checkout": "branch_name, repo_path | readOnlyHint=false, destructiveHint=true",
+      "git_commit": "message, repo_path | readOnlyHint=false, destructiveHint=false",
+      "git_create_branch": "base_branch?, branch_name, repo_path | readOnlyHint=false, destructiveHint=false",
+      "git_diff": "context_lines?, repo_path, target | readOnlyHint=true, destructiveHint=false",
+      "git_diff_staged": "context_lines?, repo_path | readOnlyHint=true, destructiveHint=false",
+      "git_diff_summary": "repo_path, scope, target? | readOnlyHint=true, destructiveHint=false",
+      "git_diff_unstaged": "context_lines?, repo_path | readOnlyHint=true, destructiveHint=false",
+      "git_log": "end_timestamp?, max_count?, repo_path, start_timestamp? | readOnlyHint=true, destructiveHint=false",
+      "git_merge": "fast_forward_only?, repo_path, source_branch | readOnlyHint=false, destructiveHint=true",
+      "git_remote": "repo_path | readOnlyHint=true, destructiveHint=false",
+      "git_reset": "repo_path | readOnlyHint=false, destructiveHint=true",
+      "git_show": "repo_path, revision | readOnlyHint=true, destructiveHint=false",
+      "git_status": "repo_path | readOnlyHint=true, destructiveHint=false"
+    }
+  },
+  "gitlab-mcp": {
+    "package": "@zereight/mcp-gitlab@2.3.10",
+    "stops": "GITLAB_PERSONAL_ACCESS_TOKEN environment variable is not set"
+  },
+  "google-maps-mcp": {
+    "package": "@modelcontextprotocol/server-google-maps@0.6.2",
+    "stops": "GOOGLE_MAPS_API_KEY environment variable is not set"
+  },
+  "memory-mcp": {
+    "package": "@modelcontextprotocol/server-memory@2026.1.26",
+    "tools": {
+      "add_observations": "observations |",
+      "create_entities": "entities |",
+      "create_relations": "relations |",
+      "delete_entities": "entityNames |",
+      "delete_observations": "deletions |",
+      "delete_relations": "relations |",
+      "open_nodes": "names |",
+      "read_graph": "|",
+      "search_nodes": "query |"
+    }
+  },
+  "mongodb-atlas-mcp": {
+    "package": "@mongodb-js/mongodb-mcp-server@0.0.3",
+    "tools": {
+      "aggregate": "collection, database, limit?, pipeline |",
+      "atlas-create-access-list": "cidrBlocks?, comment?, currentIpAddress?, ipAddresses?, projectId |",
+      "atlas-create-db-user": "clusters?, password, projectId, roles, username |",
+      "atlas-create-free-cluster": "name, projectId, region? |",
+      "atlas-inspect-access-list": "projectId |",
+      "atlas-inspect-cluster": "clusterName, projectId |",
+      "atlas-list-clusters": "projectId? |",
+      "atlas-list-db-users": "projectId |",
+      "atlas-list-projects": "|",
+      "collection-indexes": "collection, database |",
+      "collection-schema": "collection, database |",
+      "collection-storage-size": "collection, database |",
+      "connect": "connectionStringOrClusterName? |",
+      "count": "collection, database, query? |",
+      "create-index": "collection, database, keys |",
+      "db-stats": "database |",
+      "delete-many": "collection, database, filter? |",
+      "delete-one": "collection, database, filter? |",
+      "drop-collection": "collection, database |",
+      "drop-database": "database |",
+      "explain": "collection, database, method |",
+      "find": "collection, database, filter?, limit?, projection?, sort? |",
+      "insert-many": "collection, database, documents |",
+      "insert-one": "collection, database, document |",
+      "list-collections": "database |",
+      "list-databases": "|",
+      "rename-collection": "collection, database, dropTarget?, newName |",
+      "update-many": "collection, database, filter?, update?, upsert? |",
+      "update-one": "collection, database, filter?, update?, upsert? |"
+    }
+  },
+  "notion-mcp": {
+    "package": "@notionhq/notion-mcp-server@2.5.2",
+    "tools": {
+      "API-create-a-comment": "parent, rich_text | destructiveHint=true",
+      "API-create-a-data-source": "parent, properties, title? | destructiveHint=true",
+      "API-delete-a-block": "block_id | destructiveHint=true",
+      "API-get-block-children": "block_id, page_size?, start_cursor? | readOnlyHint=true",
+      "API-get-self": "| readOnlyHint=true",
+      "API-get-user": "user_id | readOnlyHint=true",
+      "API-get-users": "page_size?, start_cursor? | readOnlyHint=true",
+      "API-list-data-source-templates": "data_source_id, page_size?, start_cursor? | readOnlyHint=true",
+      "API-move-page": "page_id, parent | destructiveHint=true",
+      "API-patch-block-children": "after?, block_id, children | destructiveHint=true",
+      "API-patch-page": "archived?, cover?, icon?, in_trash?, page_id, properties? | destructiveHint=true",
+      "API-post-page": "children?, cover?, icon?, parent, properties | destructiveHint=true",
+      "API-post-search": "filter?, page_size?, query?, sort?, start_cursor? | destructiveHint=true",
+      "API-query-data-source": "archived?, data_source_id, filter?, filter_properties?, in_trash?, page_size?, sorts?, start_cursor? | destructiveHint=true",
+      "API-retrieve-a-block": "block_id | readOnlyHint=true",
+      "API-retrieve-a-comment": "block_id, page_size?, start_cursor? | readOnlyHint=true",
+      "API-retrieve-a-data-source": "data_source_id | readOnlyHint=true",
+      "API-retrieve-a-database": "database_id | readOnlyHint=true",
+      "API-retrieve-a-page": "filter_properties?, page_id | readOnlyHint=true",
+      "API-retrieve-a-page-property": "page_id, page_size?, property_id, start_cursor? | readOnlyHint=true",
+      "API-retrieve-page-markdown": "include_transcript?, page_id | readOnlyHint=true",
+      "API-update-a-block": "archived?, block_id, type? | destructiveHint=true",
+      "API-update-a-data-source": "data_source_id, description?, properties?, title? | destructiveHint=true",
+      "API-update-page-markdown": "insert_content?, page_id, replace_content?, replace_content_range?, type, update_content? | destructiveHint=true"
+    }
+  },
+  "playwright-mcp": {
+    "package": "@playwright/mcp@0.0.83",
+    "tools": {
+      "browser_click": "button?, doubleClick?, element?, modifiers?, target | readOnlyHint=false, destructiveHint=true",
+      "browser_close": "| readOnlyHint=false, destructiveHint=true",
+      "browser_console_messages": "all?, filename?, level | readOnlyHint=true, destructiveHint=false",
+      "browser_drag": "endElement?, endTarget, startElement?, startTarget | readOnlyHint=false, destructiveHint=true",
+      "browser_drop": "data?, element?, paths?, target | readOnlyHint=false, destructiveHint=true",
+      "browser_emulate_media": "colorScheme?, contrast?, forcedColors?, media?, reducedMotion? | readOnlyHint=false, destructiveHint=true",
+      "browser_evaluate": "element?, filename?, function, target? | readOnlyHint=false, destructiveHint=true",
+      "browser_file_upload": "paths? | readOnlyHint=false, destructiveHint=true",
+      "browser_fill_form": "fields | readOnlyHint=false, destructiveHint=true",
+      "browser_find": "filename?, regex?, text? | readOnlyHint=true, destructiveHint=false",
+      "browser_handle_dialog": "accept, promptText? | readOnlyHint=false, destructiveHint=true",
+      "browser_hover": "element?, target | readOnlyHint=false, destructiveHint=true",
+      "browser_navigate": "url | readOnlyHint=false, destructiveHint=true",
+      "browser_navigate_back": "| readOnlyHint=false, destructiveHint=true",
+      "browser_network_request": "filename?, index, part? | readOnlyHint=true, destructiveHint=false",
+      "browser_network_requests": "filename?, filter?, static | readOnlyHint=true, destructiveHint=false",
+      "browser_press_key": "key | readOnlyHint=false, destructiveHint=true",
+      "browser_resize": "height, width | readOnlyHint=false, destructiveHint=true",
+      "browser_run_code_unsafe": "code?, filename? | readOnlyHint=false, destructiveHint=true",
+      "browser_select_option": "element?, target, values | readOnlyHint=false, destructiveHint=true",
+      "browser_snapshot": "boxes?, depth?, filename?, target? | readOnlyHint=true, destructiveHint=false",
+      "browser_tabs": "action, index?, url? | readOnlyHint=false, destructiveHint=true",
+      "browser_take_screenshot": "element?, filename?, fullPage?, scale, target?, type? | readOnlyHint=true, destructiveHint=false",
+      "browser_type": "element?, slowly?, submit?, target, text | readOnlyHint=false, destructiveHint=true",
+      "browser_wait_for": "text?, textGone?, time? | readOnlyHint=true, destructiveHint=false"
+    }
+  },
+  "postgres-mcp": {
+    "package": "@toolbox-sdk/server@1.15.0",
+    "stops": "POSTGRES_PASSWORD"
+  },
+  "puppeteer-mcp": {
+    "package": "@modelcontextprotocol/server-puppeteer@2025.5.12",
+    "tools": {
+      "puppeteer_click": "selector |",
+      "puppeteer_evaluate": "script |",
+      "puppeteer_fill": "selector, value |",
+      "puppeteer_hover": "selector |",
+      "puppeteer_navigate": "allowDangerous?, launchOptions?, url |",
+      "puppeteer_screenshot": "encoded?, height?, name, selector?, width? |",
+      "puppeteer_select": "selector, value |"
+    }
+  },
+  "redis-mcp": {
+    "package": "@modelcontextprotocol/server-redis@2025.4.25",
+    "stops": "[Redis Error] Connection: redis://localhost:6379"
+  },
+  "sequential-thinking-mcp": {
+    "package": "@modelcontextprotocol/server-sequential-thinking@2025.12.18",
+    "tools": {
+      "sequentialthinking": "branchFromThought?, branchId?, isRevision?, needsMoreThoughts?, nextThoughtNeeded, revisesThought?, thought, thoughtNumber, totalThoughts |"
+    }
+  },
+  "slack-mcp": {
+    "package": "slack-mcp-server@1.3.0",
+    "stops": "SLACK_MCP_XOXP_TOKEN"
+  },
+  "sqlite-mcp": {
+    "package": "@toolbox-sdk/server@1.15.0",
+    "tools": {
+      "execute_sql": "sql | readOnlyHint=false, destructiveHint=true",
+      "list_tables": "output_format?, table_names? | readOnlyHint=false, destructiveHint=true"
+    }
+  },
+  "stripe-mcp": {
+    "package": "@stripe/mcp@0.3.3",
+    "stops": "Stripe API key not provided"
+  },
+  "supabase-mcp": {
+    "package": "@supabase/mcp-server-supabase@0.8.1",
+    "stops": "SUPABASE_ACCESS_TOKEN"
+  }
+}

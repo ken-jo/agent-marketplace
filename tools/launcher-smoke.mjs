@@ -1,0 +1,217 @@
+#!/usr/bin/env node
+/**
+ * Starts every npx and uvx package the way the app does, with an empty home
+ * and no secrets, and compares its tools with launcher-expected.json. Pins do
+ * not freeze a server's own dependencies, so a published version can stop
+ * working without a change here.
+ *
+ *   node tools/launcher-smoke.mjs [--write] [package...]
+ *
+ * --write records the current tools instead of comparing them: review the diff.
+ */
+import { execFileSync, spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { DESCRIPTOR, ROOT } from "./repo.mjs";
+
+export const EXPECTED_PATH = "tools/launcher-expected.json";
+const WINDOWS = process.platform === "win32";
+/** Every start downloads into an empty cache. */
+const START_MS = 240_000;
+const REQUEST_MS = 60_000;
+
+/** One read-only call per server, and the text its answer must contain. */
+const CALLS = {
+  "filesystem-mcp": (data) => ({ name: "list_directory", arguments: { path: data }, contains: "[FILE] sample.txt" }),
+  "git-mcp": () => ({ name: "git_status", arguments: { repo_path: ROOT }, contains: "Repository status" }),
+  "memory-mcp": () => ({ name: "read_graph", arguments: {}, contains: "\"entities\"" }),
+};
+
+/** `{ name: server }` for every package started through npx or uvx. */
+export function launcherServers(root = ROOT) {
+  const servers = {};
+  for (const name of readdirSync(join(root, "mcp")).sort()) {
+    const { server } = JSON.parse(readFileSync(join(root, "mcp", name, DESCRIPTOR), "utf8")).payload;
+    if (["npx", "uvx"].includes(server.command)) servers[name] = server;
+  }
+  return servers;
+}
+
+/** The pinned package a launcher starts. */
+export const pinned = (server) => server.args.find((arg) => !arg.startsWith("-"));
+
+/** `{ tool: "required, optional? | marks" }`: what a person's rules and the app's approvals depend on. */
+export function describeTools(tools) {
+  const lines = tools.map(({ name, inputSchema = {}, annotations = {} }) => {
+    const required = inputSchema.required ?? [];
+    const args = Object.keys(inputSchema.properties ?? {}).sort().map((arg) => required.includes(arg) ? arg : `${arg}?`).join(", ");
+    const marks = ["readOnlyHint", "destructiveHint"].filter((key) => annotations?.[key] !== undefined)
+      .map((key) => `${key}=${annotations[key]}`).join(", ");
+    return [name, `${args} | ${marks}`.trim()];
+  });
+  return Object.fromEntries(lines.sort(([a], [b]) => (a < b ? -1 : 1)));
+}
+
+const tail = (log) => log.trim().split("\n").slice(-12).join("\n").slice(-1500);
+
+/** The differences between an expected entry and what the server did; empty when they agree. */
+export function compare(expected, actual) {
+  if (!expected) return ["no entry in the expected file"];
+  if (expected.stops !== undefined) {
+    if (actual.tools) return [`expected to stop at "${expected.stops}", but it lists ${Object.keys(actual.tools).length} tools`];
+    return actual.log.includes(expected.stops) ? [] : [`stopped without "${expected.stops}": ${actual.failure}\n${tail(actual.log)}`];
+  }
+  if (!actual.tools) return [`${actual.failure}\n${tail(actual.log)}`];
+  const problems = actual.failure ? [actual.failure] : [];
+  for (const name of new Set([...Object.keys(expected.tools), ...Object.keys(actual.tools)])) {
+    const was = expected.tools[name];
+    const is = actual.tools[name];
+    if (was === undefined) problems.push(`new tool ${name}: ${is}`);
+    else if (is === undefined) problems.push(`missing tool ${name}`);
+    else if (was !== is) problems.push(`changed tool ${name}: "${was}" is now "${is}"`);
+  }
+  return problems;
+}
+
+function stop(child) {
+  if (child.pid === undefined) return;
+  try {
+    if (WINDOWS) execFileSync("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore" });
+    else process.kill(-child.pid, "SIGKILL");
+  } catch { /* already gone */ }
+}
+
+/** Starts one server, lists its tools and makes its call, if it has one. */
+async function start(name, server) {
+  const work = mkdtempSync(join(tmpdir(), "ave-launcher-"));
+  const home = join(work, "home");
+  const data = join(work, "data");
+  mkdirSync(join(home, "AppData", "Roaming"), { recursive: true });
+  mkdirSync(data);
+  writeFileSync(join(data, "sample.txt"), "sample\n");
+  const env = {
+    // What the app passes on; no token of the runner or the developer.
+    PATH: [dirname(process.execPath), process.env.PATH].join(delimiter),
+    HOME: home, USERPROFILE: home, APPDATA: join(home, "AppData", "Roaming"), LANG: "en_US.UTF-8",
+    // uv finds its Windows folders without these variables and would use the developer's.
+    UV_CACHE_DIR: join(work, "uv-cache"), UV_TOOL_DIR: join(work, "uv-tools"), UV_PYTHON_INSTALL_DIR: join(work, "uv-python"),
+    UV_PYTHON_INSTALL_BIN: "0", UV_PYTHON_INSTALL_REGISTRY: "0", UV_NO_CONFIG: "1",
+    // This server ends other running copies when it starts; a developer may be using them.
+    CONTEXT_MODE_STARTUP_SWEEP: "0",
+  };
+  const fill = (value) => value.replaceAll("$DATA_DIR", data);
+  for (const [key, value] of Object.entries(server.env ?? {})) env[key] = fill(value);
+  // On Windows npx is a batch file, which Node does not start directly.
+  let launcher = ["npx"];
+  if (server.command === "uvx") launcher = ["uv", "tool", "run"];
+  else if (WINDOWS) launcher = [process.execPath, join(dirname(process.execPath), "node_modules/npm/bin/npx-cli.js")];
+  const child = spawn(launcher[0], [...launcher.slice(1), ...server.args.map(fill)], { cwd: home, env, detached: !WINDOWS, windowsHide: true });
+
+  let log = "";
+  let buffer = "";
+  let ended;
+  let nextId = 0;
+  const waiting = new Map();
+  const end = (reason) => {
+    ended ??= reason;
+    for (const { reject } of waiting.values()) reject(new Error(ended));
+    waiting.clear();
+  };
+  child.on("error", (error) => end(`did not start: ${error.message}`));
+  child.on("close", (code) => end(`exited with code ${code}`));
+  child.stdin.on("error", () => {});
+  child.stderr.setEncoding("utf8").on("data", (chunk) => { log += chunk; });
+  child.stdout.setEncoding("utf8").on("data", (chunk) => {
+    buffer += chunk;
+    const lines = buffer.split("\n");
+    buffer = lines.pop();
+    for (const line of lines) {
+      let message;
+      try { message = JSON.parse(line); } catch { log += `${line}\n`; continue; }
+      const pending = message?.method === undefined ? waiting.get(message?.id) : undefined;
+      if (!pending) continue;
+      waiting.delete(message.id);
+      if (message.error) pending.reject(new Error(message.error.message));
+      else pending.resolve(message.result);
+    }
+  });
+  const send = (message) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+  const request = async (method, params, ms = REQUEST_MS) => {
+    let timer;
+    try {
+      return await new Promise((resolveAnswer, reject) => {
+        if (ended) { reject(new Error(ended)); return; }
+        const id = ++nextId;
+        waiting.set(id, { resolve: resolveAnswer, reject });
+        timer = setTimeout(() => { waiting.delete(id); reject(new Error(`no answer in ${ms / 1000} s`)); }, ms);
+        send({ id, method, params });
+      });
+    } catch (error) { throw new Error(`${method}: ${error.message}`); }
+    finally { clearTimeout(timer); }
+  };
+
+  const result = {};
+  try {
+    await request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "launcher-smoke", version: "1" } }, START_MS);
+    send({ method: "notifications/initialized" });
+    const tools = [];
+    let cursor;
+    do {
+      const page = await request("tools/list", cursor ? { cursor } : {});
+      tools.push(...page.tools);
+      cursor = page.nextCursor;
+    } while (cursor);
+    result.tools = describeTools(tools);
+    const call = CALLS[name]?.(data);
+    if (call) {
+      const answer = await request("tools/call", { name: call.name, arguments: call.arguments });
+      const text = (answer.content ?? []).map((part) => part.text ?? "").join("\n");
+      if (answer.isError || !text.includes(call.contains)) result.failure = `${call.name} answered: ${text.slice(0, 500)}`;
+    }
+  } catch (error) { result.failure = error.message; }
+  stop(child);
+  try { rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }); }
+  catch (error) { console.warn(`${name}: could not remove ${work}: ${error.message}`); }
+  return { ...result, log };
+}
+
+async function main(argv) {
+  const write = argv.includes("--write");
+  const chosen = argv.filter((arg) => arg !== "--write");
+  const servers = launcherServers();
+  const unknown = chosen.filter((name) => !servers[name]);
+  if (unknown.length > 0) throw new Error(`Not an npx or uvx package: ${unknown.join(", ")}`);
+  const file = join(ROOT, EXPECTED_PATH);
+  const expected = JSON.parse(readFileSync(file, "utf8"));
+  let failed = 0;
+  for (const name of chosen.length > 0 ? chosen : Object.keys(servers)) {
+    const began = Date.now();
+    let actual = await start(name, servers[name]);
+    if (write && actual.tools && !actual.failure) expected[name] = { package: pinned(servers[name]), tools: actual.tools };
+    let problems = compare(expected[name], actual);
+    if (problems.length > 0) { // one hiccup of a registry is not a finding
+      actual = await start(name, servers[name]);
+      problems = compare(expected[name], actual);
+    }
+    const seconds = Math.round((Date.now() - began) / 1000);
+    if (problems.length > 0) {
+      failed += 1;
+      console.error(`${name}: FAILED (${seconds} s)\n  ${problems.join("\n").replaceAll("\n", "\n  ")}`);
+      continue;
+    }
+    if (write) expected[name].package = pinned(servers[name]);
+    console.log(`${name}: ${actual.tools ? `${Object.keys(actual.tools).length} tools` : `stops at "${expected[name].stops}"`} (${seconds} s)`);
+  }
+  if (write) {
+    const names = Object.keys(servers).filter((name) => expected[name]);
+    writeFileSync(file, `${JSON.stringify(Object.fromEntries(names.map((name) => [name, expected[name]])), null, 2)}\n`);
+  }
+  if (failed > 0) {
+    console.error(`${failed} package(s) differ from ${EXPECTED_PATH}`);
+    process.exitCode = 1;
+  }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await main(process.argv.slice(2));
