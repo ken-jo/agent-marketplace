@@ -12,7 +12,7 @@
  */
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -128,7 +128,8 @@ function environment(work, home) {
 
 /** Starts one server, lists its tools and makes its call, if it has one. */
 export async function start(name, server, startMs = START_MS) {
-  const work = mkdtempSync(join(tmpdir(), "ave-launcher-"));
+  // A server may compare paths as text: no short Windows name and no link in them.
+  const work = realpathSync.native(mkdtempSync(join(tmpdir(), "ave-launcher-")));
   const home = join(work, "home");
   const data = join(work, "data");
   mkdirSync(data);
