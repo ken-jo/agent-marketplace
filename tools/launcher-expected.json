@@ -113,6 +113,10 @@
   },
   "mongodb-atlas-mcp": {
     "package": "@mongodb-js/mongodb-mcp-server@0.0.3",
+    "skipOnWindows": {
+      "reason": "hosted Windows runner: no answer in 240 s, twice; starts in 41 to 62 s on a Windows PC; cause not known",
+      "until": "the change to the renamed package, mongodb-mcp-server"
+    },
     "tools": {
       "aggregate": "collection, database, limit?, pipeline |",
       "atlas-create-access-list": "cidrBlocks?, comment?, currentIpAddress?, ipAddresses?, projectId |",

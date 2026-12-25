@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
-import { EXPECTED_PATH, compare, describeTools, launcherServers, pinned, quote, searchPath, start } from "../launcher-smoke.mjs";
+import { EXPECTED_PATH, compare, describeTools, launcherServers, main, pinned, quote, searchPath, start, windowsSkip } from "../launcher-smoke.mjs";
 import { ROOT } from "../repo.mjs";
 
 test("every npx and uvx package has an expected result for its pinned version", () => {
@@ -34,6 +34,54 @@ test("a server that needs a setting has to stop at that setting", () => {
   assert.match(compare(expected, { log: "module not found", failure: "initialize: exited with code 1", exited: true })[0], /module not found/);
   assert.match(compare(expected, { log: "API_KEY is required", failure: "initialize: no answer in 240 s", exited: false })[0], /did not stop by itself/);
   assert.match(compare(expected, { log: "", tools: { a: "|" } })[0], /it lists 1 tools/);
+});
+
+test("a run of all packages leaves out only MongoDB, only on Windows, and says why in log and summary", async (t) => {
+  const base = mkdtempSync(join(tmpdir(), "ave-launcher-test-"));
+  const summary = join(base, "summary.md");
+  const before = process.env.GITHUB_STEP_SUMMARY;
+  t.after(() => {
+    if (before === undefined) delete process.env.GITHUB_STEP_SUMMARY; else process.env.GITHUB_STEP_SUMMARY = before;
+    rmSync(base, { recursive: true, force: true });
+  });
+  process.env.GITHUB_STEP_SUMMARY = summary;
+  const expected = JSON.parse(readFileSync(join(ROOT, EXPECTED_PATH), "utf8"));
+  const lines = [];
+  t.mock.method(console, "log", (line) => lines.push(line));
+  const run = async (argv, windows) => {
+    const started = [];
+    lines.length = 0;
+    writeFileSync(summary, "");
+    await main(argv, { windows, startServer: async (name) => {
+      started.push(name);
+      const { tools, stops } = expected[name];
+      return tools ? { tools, log: "" } : { log: stops, failure: "exited", exited: true };
+    } });
+    return started;
+  };
+  const name = "mongodb-atlas-mcp";
+  const all = Object.keys(launcherServers());
+  const line = `${name}: SKIPPED on Windows: ${expected[name].skipOnWindows.reason}. Until: ${expected[name].skipOnWindows.until}`;
+
+  assert.deepEqual(await run([], true), all.filter((other) => other !== name));
+  assert.ok(lines.includes(line));
+  assert.equal(lines.at(-1), "1 package(s) skipped, not checked");
+  assert.equal(readFileSync(summary, "utf8"), `- ${line}\n`);
+
+  assert.deepEqual(await run([], false), all);
+  assert.equal(readFileSync(summary, "utf8"), "");
+  assert.deepEqual(await run([name], true), [name]);
+});
+
+test("a skip without a reason or an end fails the run before anything starts", async () => {
+  const good = { reason: "slow", until: "the next version" };
+  assert.equal(windowsSkip("a", { skipOnWindows: good }), "slow. Until: the next version");
+  for (const skipOnWindows of [true, null, {}, { ...good, reason: " " }, { ...good, until: undefined }]) {
+    for (const windows of [true, false]) {
+      await assert.rejects(main([], { windows, expected: { "mongodb-atlas-mcp": { skipOnWindows } }, startServer: () => assert.fail("started") }),
+        /mongodb-atlas-mcp: skipOnWindows needs a "reason" and an "until" text/);
+    }
+  }
 });
 
 /** Answers over two pages; the second tool is named after what the server can see. */
