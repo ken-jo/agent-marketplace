@@ -2,10 +2,10 @@
   "schemaVersion": 2,
   "kind": "mcp",
   "name": "fetch-mcp",
-  "version": "2025.4.8",
+  "version": "2026.12.18",
   "minAppVersion": "0.14.0",
   "displayName": "Fetch MCP",
-  "description": "Adds the official Fetch MCP server for retrieving web pages and converting content to markdown for agent context.",
+  "description": "Adds the official Fetch MCP server for retrieving web pages and converting content to markdown for agent context. Links come as text without their targets. Private and local addresses are refused.",
   "author": {
     "name": "Model Context Protocol",
     "url": "https://github.com/modelcontextprotocol/servers/tree/main/src/fetch"
@@ -17,7 +17,8 @@
       "transport": "stdio",
       "command": "uvx",
       "args": [
-        "mcp-server-fetch==2025.4.7"
+        "mcp-server-fetch==2026.12.18",
+        "--no-readability-js"
       ],
       "auth": "none"
     }
