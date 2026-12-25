@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, sep } from "node:path";
+import { tmpdir } from "node:os";
 import { test } from "node:test";
-import { EXPECTED_PATH, compare, describeTools, launcherServers, pinned, searchPath, start } from "../launcher-smoke.mjs";
+import { EXPECTED_PATH, compare, describeTools, launcherServers, pinned, quote, searchPath, start } from "../launcher-smoke.mjs";
 import { ROOT } from "../repo.mjs";
 
 test("every npx and uvx package has an expected result for its pinned version", () => {
@@ -10,7 +11,7 @@ test("every npx and uvx package has an expected result for its pinned version", 
   assert.deepEqual(
     Object.fromEntries(Object.entries(expected).map(([name, entry]) => [name, entry.package])),
     Object.fromEntries(Object.entries(launcherServers()).map(([name, server]) => [name, pinned(server)])),
-    "run node tools/launcher-smoke.mjs --write <package> and review the diff",
+    "run node tools/launcher-smoke.mjs --write <package> and review the diff; write \"stops\" by hand for a server that needs a setting",
   );
 });
 
@@ -29,8 +30,9 @@ test("a changed name, argument or mark is reported", () => {
 
 test("a server that needs a setting has to stop at that setting", () => {
   const expected = { stops: "API_KEY is required" };
-  assert.deepEqual(compare(expected, { log: "Error: API_KEY is required", failure: "initialize: exited with code 1" }), []);
-  assert.match(compare(expected, { log: "module not found", failure: "initialize: exited with code 1" })[0], /module not found/);
+  assert.deepEqual(compare(expected, { log: "Error: API_KEY is required", failure: "initialize: exited with code 1", exited: true }), []);
+  assert.match(compare(expected, { log: "module not found", failure: "initialize: exited with code 1", exited: true })[0], /module not found/);
+  assert.match(compare(expected, { log: "API_KEY is required", failure: "initialize: no answer in 240 s", exited: false })[0], /did not stop by itself/);
   assert.match(compare(expected, { log: "", tools: { a: "|" } })[0], /it lists 1 tools/);
 });
 
@@ -48,15 +50,29 @@ test("a server gets its data folder but none of the caller's variables, and ever
   process.env.LAUNCHER_TEST_TOKEN = "secret";
   try {
     const result = await start("made-up", { command: process.execPath, args: ["-e", SERVER, "$DATA_DIR"], env: { DATA: "$DATA_DIR" } });
-    assert.deepEqual(result, { tools: { first: "|", true_true_: "|" }, log: "" });
+    assert.deepEqual(result, { tools: { first: "|", true_true_: "|" }, log: "", exited: false, timedOut: false });
   } finally { delete process.env.LAUNCHER_TEST_TOKEN; }
 });
 
 test("a server that ends or hangs fails with its output", async () => {
   const ended = await start("made-up", { command: process.execPath, args: ["-e", "console.error('no module'); process.exitCode = 3"] });
-  assert.deepEqual(ended, { failure: "initialize: exited with code 3", log: "no module\n" });
+  assert.deepEqual(ended, { failure: "initialize: exited with code 3", log: "no module\n", exited: true, timedOut: false });
   const hung = await start("made-up", { command: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"] }, 500);
-  assert.equal(hung.failure, "initialize: no answer in 0.5 s");
+  assert.deepEqual(hung, { failure: "initialize: no answer in 0.5 s", log: "", exited: false, timedOut: true });
+});
+
+test("every folder a server is told about lies in its own work folder", async () => {
+  const script = "const e = process.env; console.error(JSON.stringify({ cwd: process.cwd(), tmpdir: require('node:os').tmpdir(), home: require('node:os').homedir(),"
+    + " drive: process.platform === 'win32' ? e.HOMEDRIVE + e.HOMEPATH : e.HOME, ...Object.fromEntries(['TEMP', 'TMP', 'TMPDIR', 'APPDATA', 'LOCALAPPDATA', 'USERPROFILE',"
+    + " 'UV_CACHE_DIR', 'UV_TOOL_DIR', 'UV_PYTHON_INSTALL_DIR'].map((key) => [key, e[key]])) }))";
+  const folders = JSON.parse((await start("made-up", { command: process.execPath, args: ["-e", script] })).log);
+  const work = dirname(folders.TEMP);
+  assert.equal(dirname(work), tmpdir());
+  for (const [key, folder] of Object.entries(folders)) assert.ok(folder?.startsWith(work + sep), `${key} is ${folder}`);
+});
+
+test("text of a package cannot give the workflow a command", () => {
+  assert.equal(quote("a\u001b[31m\r::error::x\nb", "T"), "::stop-commands::T\na[31m::error::x\nb\n::T::");
 });
 
 test("the Windows app alias folder is not searched", () => {
