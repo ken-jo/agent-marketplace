@@ -1,0 +1,40 @@
+name: launchers
+
+# Starts every npx and uvx package from an empty cache and compares its tools
+# with tools/launcher-expected.json. A pinned version can break without a
+# change here, because its own dependencies are not pinned.
+#
+# Never on pull requests: a new release elsewhere must not block an unrelated change.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "41 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: launchers-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  start:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24"
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: "0.11.28"
+          enable-cache: false
+      - name: Start every npx and uvx package
+        run: node tools/launcher-smoke.mjs

@@ -65,6 +65,8 @@ The plugin check runner installs frozen dependencies, then runs typecheck, build
 
 `node tools/release.mjs verify --base origin/main` downloads plugin releases, checks their asset hashes and tagged manifests, then runs repository validation. Without a base it checks all pinned releases. `validate` needs each required released manifest supplied as `--released <plugin>@<version>=<path>`; when one is missing it prints a command to obtain it. Plugin release asset hashes remain part of the catalog's artifact pins.
 
+The weekly [launchers workflow](.github/workflows/launchers.yml) starts every npx and uvx package and compares its tools with `tools/launcher-expected.json`. After changing such a package or its pinned version, run `node tools/launcher-smoke.mjs --write <package>` (needs Node and uv) and review the diff. For a server that stops because a setting is missing, write its message by hand as `"stops"` first.
+
 See [Connector wave 1](docs/connectors-wave1.md) for connector setup and checks.
 
 ## Publishing
