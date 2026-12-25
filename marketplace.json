@@ -1337,9 +1337,15 @@
       "name": "fetch-mcp",
       "path": "mcp/fetch-mcp",
       "displayName": "Fetch MCP",
-      "description": "Adds the official Fetch MCP server for retrieving web pages and converting content to markdown for agent context.",
-      "latest": "2025.4.8",
+      "description": "Adds the official Fetch MCP server for retrieving web pages and converting content to markdown for agent context. Links come as text without their targets. Private and local addresses are refused.",
+      "latest": "2026.12.18",
       "versions": [
+        {
+          "version": "2026.12.18",
+          "commit": "0a16b3e5a328f91ddbcc52d32563ce992ea948c7",
+          "minAppVersion": "0.14.0",
+          "publishedAt": "2026-12-25T07:59:24Z"
+        },
         {
           "version": "2025.4.8",
           "commit": "5071dd04c2c46e6e7c10dc4ef9bb811a7126faac",
@@ -1400,8 +1406,14 @@
       "path": "mcp/git-mcp",
       "displayName": "Git MCP",
       "description": "Adds the official Git MCP server for repository inspection and Git workflow automation.",
-      "latest": "2026.1.15",
+      "latest": "2026.12.18",
       "versions": [
+        {
+          "version": "2026.12.18",
+          "commit": "0a16b3e5a328f91ddbcc52d32563ce992ea948c7",
+          "minAppVersion": "0.14.0",
+          "publishedAt": "2026-12-25T07:59:24Z"
+        },
         {
           "version": "2026.1.15",
           "commit": "5071dd04c2c46e6e7c10dc4ef9bb811a7126faac",
