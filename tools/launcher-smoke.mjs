@@ -123,8 +123,6 @@ function environment(work, home) {
     UV_PYTHON_PREFERENCE: "only-managed", UV_PYTHON_INSTALL_BIN: "0", UV_PYTHON_INSTALL_REGISTRY: "0", UV_NO_CONFIG: "1",
     // This server ends other running copies when it starts; a developer may be using them.
     CONTEXT_MODE_STARTUP_SWEEP: "0",
-    // It also leaves a file in /tmp on Linux and macOS, whatever TMPDIR says.
-    CONTEXT_MODE_MCP_SENTINEL_DIR: temp,
   };
 }
 
