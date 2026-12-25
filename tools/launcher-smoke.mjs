@@ -9,10 +9,13 @@
  *
  * --write records the current tools instead of comparing them: review the diff.
  * The "stops" message of a server that needs a setting is written by hand.
+ * So is "skipOnWindows": a run of all packages on Windows leaves that one out and
+ * says why. Naming the package starts it anyway; --write for another package or
+ * version removes the entry's skip.
  */
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -83,6 +86,16 @@ export function compare(expected, actual) {
 export function quote(text, token = randomUUID()) {
   const clean = text.replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, "");
   return `::stop-commands::${token}\n${clean}\n::${token}::`;
+}
+
+/** Why a run of all packages leaves this one out on Windows, and until when; undefined when it does not. */
+export function windowsSkip(name, entry) {
+  if (entry?.skipOnWindows === undefined) return undefined;
+  const { reason, until } = entry.skipOnWindows ?? {};
+  for (const text of [reason, until]) {
+    if (typeof text !== "string" || !text.trim()) throw new Error(`${name}: skipOnWindows needs a "reason" and an "until" text`);
+  }
+  return `${reason}. Until: ${until}`;
 }
 
 let running;
@@ -218,7 +231,7 @@ export async function start(name, server, startMs = START_MS) {
   return { ...result, log };
 }
 
-async function main(argv) {
+export async function main(argv, { startServer = start, windows = WINDOWS, expected = JSON.parse(readFileSync(join(ROOT, EXPECTED_PATH), "utf8")) } = {}) {
   const write = argv.includes("--write");
   const chosen = argv.filter((arg) => arg !== "--write");
   for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143]]) {
@@ -228,14 +241,21 @@ async function main(argv) {
   const unknown = chosen.filter((name) => !servers[name]);
   if (unknown.length > 0) throw new Error(`Not an npx or uvx package: ${unknown.join(", ")}`);
   const file = join(ROOT, EXPECTED_PATH);
-  const expected = JSON.parse(readFileSync(file, "utf8"));
+  const skips = new Map(Object.keys(servers).map((name) => [name, windowsSkip(name, expected[name])]));
+  const skipped = [];
   let failed = 0;
   for (const name of chosen.length > 0 ? chosen : Object.keys(servers)) {
+    if (windows && chosen.length === 0 && skips.get(name)) {
+      skipped.push(`${name}: SKIPPED on Windows: ${skips.get(name)}`);
+      console.log(skipped.at(-1));
+      continue;
+    }
+    const before = expected[name];
     const began = Date.now();
     let actual;
     let problems;
     for (let attempt = 1; attempt <= 2; attempt += 1) { // one hiccup of a registry is not a finding
-      actual = await start(name, servers[name]);
+      actual = await startServer(name, servers[name]);
       if (write && actual.tools && !actual.failure) expected[name] = { package: pinned(servers[name]), tools: actual.tools };
       problems = compare(expected[name], actual);
       if (problems.length === 0 || actual.timedOut) break;
@@ -246,12 +266,20 @@ async function main(argv) {
       console.log(`${name}: FAILED (${seconds} s)\n${quote(problems.join("\n"))}`);
       continue;
     }
-    if (write) expected[name].package = pinned(servers[name]);
+    if (write) {
+      const { package: _, skipOnWindows: __, ...result } = expected[name];
+      const same = before?.skipOnWindows && before.package === pinned(servers[name]);
+      expected[name] = { package: pinned(servers[name]), ...(same ? { skipOnWindows: before.skipOnWindows } : {}), ...result };
+    }
     console.log(`${name}: ${actual.tools ? `${Object.keys(actual.tools).length} tools` : `stops at "${expected[name].stops}"`} (${seconds} s)`);
   }
   if (write) {
     const names = Object.keys(servers).filter((name) => expected[name]);
     writeFileSync(file, `${JSON.stringify(Object.fromEntries(names.map((name) => [name, expected[name]])), null, 2)}\n`);
+  }
+  if (skipped.length > 0) {
+    console.log(`${skipped.length} package(s) skipped, not checked`);
+    if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${skipped.map((line) => `- ${line}`).join("\n")}\n`);
   }
   if (failed > 0) {
     console.log(`${failed} package(s) differ from ${EXPECTED_PATH}`);
