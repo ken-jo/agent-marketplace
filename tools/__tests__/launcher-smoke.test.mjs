@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { dirname, join, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
@@ -61,13 +61,23 @@ test("a server that ends or hangs fails with its output", async () => {
   assert.deepEqual(hung, { failure: "initialize: no answer in 0.5 s", log: "", exited: false, timedOut: true });
 });
 
-test("every folder a server is told about lies in its own work folder", async () => {
+test("every folder a server is told about lies in its own work folder, by its real path", async (t) => {
+  const base = realpathSync.native(mkdtempSync(join(tmpdir(), "ave-launcher-test-")));
+  const variables = ["TEMP", "TMP", "TMPDIR"];
+  const before = variables.map((key) => process.env[key]);
+  t.after(() => {
+    variables.forEach((key, i) => { if (before[i] === undefined) delete process.env[key]; else process.env[key] = before[i]; });
+    rmSync(base, { recursive: true, force: true });
+  });
+  mkdirSync(join(base, "real"));
+  symlinkSync(join(base, "real"), join(base, "alias"), "junction");
+  for (const key of variables) process.env[key] = join(base, "alias");
   const script = "const e = process.env; console.error(JSON.stringify({ cwd: process.cwd(), tmpdir: require('node:os').tmpdir(), home: require('node:os').homedir(),"
     + " drive: process.platform === 'win32' ? e.HOMEDRIVE + e.HOMEPATH : e.HOME, ...Object.fromEntries(['TEMP', 'TMP', 'TMPDIR', 'APPDATA', 'LOCALAPPDATA', 'USERPROFILE',"
     + " 'UV_CACHE_DIR', 'UV_TOOL_DIR', 'UV_PYTHON_INSTALL_DIR'].map((key) => [key, e[key]])) }))";
   const folders = JSON.parse((await start("made-up", { command: process.execPath, args: ["-e", script] })).log);
   const work = dirname(folders.TEMP);
-  assert.equal(dirname(work), tmpdir());
+  assert.equal(dirname(work), join(base, "real"));
   for (const [key, folder] of Object.entries(folders)) assert.ok(folder?.startsWith(work + sep), `${key} is ${folder}`);
 });
 
