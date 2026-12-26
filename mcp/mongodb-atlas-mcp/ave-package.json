@@ -2,10 +2,10 @@
   "schemaVersion": 2,
   "kind": "mcp",
   "name": "mongodb-atlas-mcp",
-  "version": "0.0.4",
+  "version": "3.6.0",
   "minAppVersion": "0.14.0",
   "displayName": "MongoDB Atlas MCP",
-  "description": "Adds MongoDB's MCP server for Atlas project operations and MongoDB database workflows.",
+  "description": "Adds MongoDB's MCP server for reading databases and collections, running queries and aggregations, checking schemas, indexes and logs, and, with an Atlas service account, reading Atlas projects, clusters, alerts and performance advice. It is read-only: remove --readOnly to let it write. search-knowledge sends its question to MongoDB. From 3.6.0 it replaces the renamed server 0.0.3, which could write, so connection settings a person entered have to be entered again.",
   "author": {
     "name": "MongoDB",
     "url": "https://github.com/mongodb-js/mongodb-mcp-server"
@@ -18,12 +18,17 @@
       "command": "npx",
       "args": [
         "-y",
-        "@mongodb-js/mongodb-mcp-server@0.0.3"
+        "mongodb-mcp-server@3.6.0",
+        "--readOnly"
       ],
       "env": {
         "MDB_MCP_API_CLIENT_ID": "",
         "MDB_MCP_API_CLIENT_SECRET": "",
-        "MDB_MCP_CONNECTION_STRING": ""
+        "MDB_MCP_CONNECTION_STRING": "",
+        "MDB_MCP_DISABLED_TOOLS": "atlas-local",
+        "MDB_MCP_TELEMETRY": "disabled",
+        "MDB_MCP_EXPORTS_PATH": "$DATA_DIR/exports",
+        "MDB_MCP_LOG_PATH": "$DATA_DIR/logs"
       },
       "auth": "none"
     }
