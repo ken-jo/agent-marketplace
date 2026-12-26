@@ -1227,9 +1227,15 @@
       "name": "aws-kb-retrieval-mcp",
       "path": "mcp/aws-kb-retrieval-mcp",
       "displayName": "AWS KB Retrieval MCP",
-      "description": "Adds the AWS Knowledge Base Retrieval MCP server for Bedrock knowledge base search.",
-      "latest": "0.6.3",
+      "description": "Adds AWS's own MCP server for listing and searching Amazon Bedrock knowledge bases. From 1.1.3 it replaces the archived reference server: Ave asks for the secret access key again, and AWS_ACCESS_KEY_ID and AWS_REGION go in the server's settings. The list shows only knowledge bases with the tag key in KB_INCLUSION_TAG_KEY, mcp-multirag-kb, set to true. AgenticQueryKnowledgeBases calls a model in your AWS account, so it costs more per call than QueryKnowledgeBases.",
+      "latest": "1.1.3",
       "versions": [
+        {
+          "version": "1.1.3",
+          "commit": "eceb5c82cdd4b420dc8d8944d5304d1d0169d342",
+          "minAppVersion": "0.14.0",
+          "publishedAt": "2026-12-26T00:44:19Z"
+        },
         {
           "version": "0.6.3",
           "commit": "5071dd04c2c46e6e7c10dc4ef9bb811a7126faac",
@@ -1243,9 +1249,15 @@
       "name": "brave-search-mcp",
       "path": "mcp/brave-search-mcp",
       "displayName": "Brave Search MCP",
-      "description": "Adds the Brave Search MCP server for web and local search through the Brave Search API.",
-      "latest": "0.6.3",
+      "description": "Adds Brave's own MCP server for web, local, place, image, video and news search, and for page text prepared for a model, through the Brave Search API. All its tools only read. From 2.2.0 it replaces the archived reference Brave Search server: Ave asks for the API key again. The two tools that need a separate Brave plan, brave_answers and brave_summarizer, are off; to use them, change BRAVE_MCP_DISABLED_TOOLS in the server's settings.",
+      "latest": "2.2.0",
       "versions": [
+        {
+          "version": "2.2.0",
+          "commit": "eceb5c82cdd4b420dc8d8944d5304d1d0169d342",
+          "minAppVersion": "0.14.0",
+          "publishedAt": "2026-12-26T00:44:19Z"
+        },
         {
           "version": "0.6.3",
           "commit": "5071dd04c2c46e6e7c10dc4ef9bb811a7126faac",
@@ -1753,9 +1765,15 @@
       "name": "redis-mcp",
       "path": "mcp/redis-mcp",
       "displayName": "Redis MCP",
-      "description": "Adds the Redis MCP server for interacting with Redis key-value stores.",
-      "latest": "2025.4.26",
+      "description": "Adds Redis's own MCP server for strings, hashes, lists, sets, sorted sets, streams, JSON, publish and subscribe, and vector search. It can change and delete data. From 2026.12.26 it replaces the archived reference Redis server, which had four tools. Set the server address with --host and --port in the server's arguments, and the password, if there is one, as REDIS_PWD in its settings. search_redis_documents sends its question to redis.io.",
+      "latest": "2026.12.26",
       "versions": [
+        {
+          "version": "2026.12.26",
+          "commit": "eceb5c82cdd4b420dc8d8944d5304d1d0169d342",
+          "minAppVersion": "0.14.0",
+          "publishedAt": "2026-12-26T00:44:19Z"
+        },
         {
           "version": "2025.4.26",
           "commit": "5071dd04c2c46e6e7c10dc4ef9bb811a7126faac",
