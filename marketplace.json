@@ -1322,8 +1322,14 @@
       "path": "mcp/context7-mcp",
       "displayName": "Context7 MCP",
       "description": "Adds Context7 documentation lookup as an MCP server for current, version-specific library guidance.",
-      "latest": "2.2.6",
+      "latest": "4.9.15",
       "versions": [
+        {
+          "version": "4.9.15",
+          "commit": "f0af777f7b18f0172047b7761a1b862afe9dfe17",
+          "minAppVersion": "0.14.0",
+          "publishedAt": "2026-12-26T02:28:59Z"
+        },
         {
           "version": "2.2.6",
           "commit": "5071dd04c2c46e6e7c10dc4ef9bb811a7126faac",
@@ -1390,8 +1396,14 @@
       "path": "mcp/filesystem-mcp",
       "displayName": "Filesystem MCP",
       "description": "Adds the official filesystem MCP server for controlled file and directory access.",
-      "latest": "2026.1.15",
+      "latest": "2026.12.26",
       "versions": [
+        {
+          "version": "2026.12.26",
+          "commit": "f0af777f7b18f0172047b7761a1b862afe9dfe17",
+          "minAppVersion": "0.14.0",
+          "publishedAt": "2026-12-26T02:28:59Z"
+        },
         {
           "version": "2026.1.15",
           "commit": "5071dd04c2c46e6e7c10dc4ef9bb811a7126faac",
@@ -1466,8 +1478,14 @@
       "path": "mcp/gitlab-mcp",
       "displayName": "GitLab MCP",
       "description": "Adds zereight/gitlab-mcp for GitLab projects, repositories, issues, merge requests, and pipelines on gitlab.com or a self-managed instance, in read-only permission mode. Needs a GitLab personal access token. From 2026.10.25 it replaces the archived reference GitLab server, which could also create issues, merge requests and commits; Ave asks for the token again and passes it as GITLAB_PERSONAL_ACCESS_TOKEN.",
-      "latest": "2026.10.25",
+      "latest": "2026.12.26",
       "versions": [
+        {
+          "version": "2026.12.26",
+          "commit": "f0af777f7b18f0172047b7761a1b862afe9dfe17",
+          "minAppVersion": "0.14.0",
+          "publishedAt": "2026-12-26T02:28:59Z"
+        },
         {
           "version": "2026.10.25",
           "commit": "e358f0c24926d1a43d23f2f797d573b13bf77045",
@@ -1642,8 +1660,14 @@
       "path": "mcp/notion-mcp",
       "displayName": "Notion MCP",
       "description": "Adds Notion's self-hosted MCP server for searching, reading, and updating Notion workspace content with an integration token. Notion no longer actively maintains this server and recommends its hosted, OAuth-based Notion MCP.",
-      "latest": "2.5.2",
+      "latest": "2.7.0",
       "versions": [
+        {
+          "version": "2.7.0",
+          "commit": "f0af777f7b18f0172047b7761a1b862afe9dfe17",
+          "minAppVersion": "0.14.0",
+          "publishedAt": "2026-12-26T02:28:59Z"
+        },
         {
           "version": "2.5.2",
           "commit": "d5c7a872535a872a3483b2c132521b61ec835ea5",
@@ -1694,8 +1718,14 @@
       "path": "mcp/playwright-mcp",
       "displayName": "Playwright MCP",
       "description": "Adds Microsoft Playwright MCP for local browser automation through a stdio subprocess. No LLM API key is required.",
-      "latest": "0.0.83",
+      "latest": "0.0.88",
       "versions": [
+        {
+          "version": "0.0.88",
+          "commit": "f0af777f7b18f0172047b7761a1b862afe9dfe17",
+          "minAppVersion": "0.14.0",
+          "publishedAt": "2026-12-26T02:28:59Z"
+        },
         {
           "version": "0.0.83",
           "commit": "d5c7a872535a872a3483b2c132521b61ec835ea5",
@@ -1716,8 +1746,14 @@
       "path": "mcp/postgres-mcp",
       "displayName": "PostgreSQL MCP",
       "description": "Adds Google's MCP Toolbox for Databases with its prebuilt PostgreSQL tools for schema inspection, SQL queries, and health and performance views. Sessions start with default_transaction_read_only on, so writes fail by default; this is a session default that SQL can turn off, not a permission boundary, so connect with a read-only database role. Ave asks for the database password as a secret: passwordless trust or peer logins are not supported, and a password with YAML-special characters ({, *, a colon followed by a space, or a space followed by #) can break or truncate Toolbox's config. From 1.15.0 it replaces the archived reference server: set POSTGRES_HOST, POSTGRES_PORT, POSTGRES_DATABASE and POSTGRES_USER instead of a connection URL. Toolbox ships no Linux arm64 build.",
-      "latest": "1.15.0",
+      "latest": "1.21.0",
       "versions": [
+        {
+          "version": "1.21.0",
+          "commit": "f0af777f7b18f0172047b7761a1b862afe9dfe17",
+          "minAppVersion": "0.14.0",
+          "publishedAt": "2026-12-26T02:28:59Z"
+        },
         {
           "version": "1.15.0",
           "commit": "e358f0c24926d1a43d23f2f797d573b13bf77045",
@@ -1770,8 +1806,14 @@
       "path": "mcp/sequential-thinking-mcp",
       "displayName": "Sequential Thinking MCP",
       "description": "Adds the Sequential Thinking MCP server for structured, reflective multi-step problem solving.",
-      "latest": "2025.12.19",
+      "latest": "2026.12.26",
       "versions": [
+        {
+          "version": "2026.12.26",
+          "commit": "f0af777f7b18f0172047b7761a1b862afe9dfe17",
+          "minAppVersion": "0.14.0",
+          "publishedAt": "2026-12-26T02:28:59Z"
+        },
         {
           "version": "2025.12.19",
           "commit": "5071dd04c2c46e6e7c10dc4ef9bb811a7126faac",
@@ -1808,8 +1850,14 @@
       "path": "mcp/sqlite-mcp",
       "displayName": "SQLite MCP",
       "description": "Adds Google's MCP Toolbox for Databases with its prebuilt SQLite tools (execute_sql, list_tables) for local database querying and analysis. The database is ave.sqlite in the package's data folder. From 2026.10.25 it replaces the archived reference SQLite server and keeps the same file, so existing data stays. Toolbox ships no Linux arm64 build.",
-      "latest": "2026.10.25",
+      "latest": "2026.12.26",
       "versions": [
+        {
+          "version": "2026.12.26",
+          "commit": "f0af777f7b18f0172047b7761a1b862afe9dfe17",
+          "minAppVersion": "0.14.0",
+          "publishedAt": "2026-12-26T02:28:59Z"
+        },
         {
           "version": "2026.10.25",
           "commit": "d5c7a872535a872a3483b2c132521b61ec835ea5",
@@ -1846,8 +1894,14 @@
       "path": "mcp/supabase-mcp",
       "displayName": "Supabase MCP",
       "description": "Adds the Supabase MCP server for project, database, migration, branch, and log workflows.",
-      "latest": "0.8.2",
+      "latest": "0.22.0",
       "versions": [
+        {
+          "version": "0.22.0",
+          "commit": "f0af777f7b18f0172047b7761a1b862afe9dfe17",
+          "minAppVersion": "0.14.0",
+          "publishedAt": "2026-12-26T02:28:59Z"
+        },
         {
           "version": "0.8.2",
           "commit": "5071dd04c2c46e6e7c10dc4ef9bb811a7126faac",
