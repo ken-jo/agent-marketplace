@@ -1579,9 +1579,15 @@
       "name": "mongodb-atlas-mcp",
       "path": "mcp/mongodb-atlas-mcp",
       "displayName": "MongoDB Atlas MCP",
-      "description": "Adds MongoDB's MCP server for Atlas project operations and MongoDB database workflows.",
-      "latest": "0.0.4",
+      "description": "Adds MongoDB's MCP server for reading databases and collections, running queries and aggregations, checking schemas, indexes and logs, and, with an Atlas service account, reading Atlas projects, clusters, alerts and performance advice. It is read-only: remove --readOnly to let it write. search-knowledge sends its question to MongoDB. From 3.6.0 it replaces the renamed server 0.0.3, which could write, so connection settings a person entered have to be entered again.",
+      "latest": "3.6.0",
       "versions": [
+        {
+          "version": "3.6.0",
+          "commit": "34fe3e2b026a3192d0944d531f936f8c1616f73c",
+          "minAppVersion": "0.14.0",
+          "publishedAt": "2026-12-26T12:25:05Z"
+        },
         {
           "version": "0.0.4",
           "commit": "5071dd04c2c46e6e7c10dc4ef9bb811a7126faac",
