@@ -2,28 +2,20 @@
   "schemaVersion": 2,
   "kind": "mcp",
   "name": "stripe-mcp",
-  "version": "0.3.4",
-  "minAppVersion": "0.14.0",
+  "version": "1.0.0",
+  "minAppVersion": "0.14.1",
   "displayName": "Stripe MCP",
-  "description": "Adds Stripe's MCP server for interacting with Stripe APIs through a restricted API key.",
+  "description": "Connects to Stripe's own MCP server at mcp.stripe.com. You sign in with Stripe in the browser and choose which accounts and sandboxes it may use and what it may do there. Within that, it can read and change your Stripe data; Stripe asks you to confirm refunds and transfers in its Dashboard. The sign-in ends after 14 days. From 1.0.0 it replaces Stripe's retired local server: STRIPE_SECRET_KEY is no longer read.",
   "author": {
     "name": "Stripe",
-    "url": "https://github.com/stripe/ai/tree/main/tools/modelcontextprotocol"
+    "url": "https://docs.stripe.com/mcp"
   },
-  "license": "MIT",
-  "homepage": "https://github.com/stripe/ai/tree/main/tools/modelcontextprotocol",
+  "homepage": "https://docs.stripe.com/mcp",
   "payload": {
     "server": {
-      "transport": "stdio",
-      "command": "npx",
-      "args": [
-        "-y",
-        "@stripe/mcp@0.3.3"
-      ],
-      "env": {
-        "STRIPE_SECRET_KEY": ""
-      },
-      "auth": "none"
+      "transport": "http",
+      "url": "https://mcp.stripe.com",
+      "auth": "oauth"
     }
   }
 }

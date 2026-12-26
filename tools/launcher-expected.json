@@ -245,10 +245,6 @@
       "list_tables": "output_format?, table_names? | readOnlyHint=false, destructiveHint=true"
     }
   },
-  "stripe-mcp": {
-    "package": "@stripe/mcp@0.3.3",
-    "stops": "Stripe API key not provided"
-  },
   "supabase-mcp": {
     "package": "@supabase/mcp-server-supabase@0.8.1",
     "stops": "SUPABASE_ACCESS_TOKEN"
