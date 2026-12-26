@@ -2,24 +2,30 @@
   "schemaVersion": 2,
   "kind": "mcp",
   "name": "redis-mcp",
-  "version": "2025.4.26",
+  "version": "2026.12.26",
   "minAppVersion": "0.14.0",
   "displayName": "Redis MCP",
-  "description": "Adds the Redis MCP server for interacting with Redis key-value stores.",
+  "description": "Adds Redis's own MCP server for strings, hashes, lists, sets, sorted sets, streams, JSON, publish and subscribe, and vector search. It can change and delete data. From 2026.12.26 it replaces the archived reference Redis server, which had four tools. Set the server address with --host and --port in the server's arguments, and the password, if there is one, as REDIS_PWD in its settings. search_redis_documents sends its question to redis.io.",
   "author": {
-    "name": "Model Context Protocol",
-    "url": "https://github.com/modelcontextprotocol/servers/tree/main/src/redis"
+    "name": "Redis",
+    "url": "https://github.com/redis/mcp-redis"
   },
   "license": "MIT",
-  "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/redis",
+  "homepage": "https://github.com/redis/mcp-redis",
   "payload": {
     "server": {
       "transport": "stdio",
-      "command": "npx",
+      "command": "uvx",
       "args": [
-        "-y",
-        "@modelcontextprotocol/server-redis@2025.4.25"
+        "redis-mcp-server==0.5.1",
+        "--host",
+        "localhost",
+        "--port",
+        "6379"
       ],
+      "env": {
+        "REDIS_PWD": ""
+      },
       "auth": "none"
     }
   }

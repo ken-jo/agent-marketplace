@@ -1,11 +1,15 @@
 {
   "aws-kb-retrieval-mcp": {
-    "package": "@modelcontextprotocol/server-aws-kb-retrieval@0.6.2",
-    "stops": "Region is missing"
+    "package": "awslabs.bedrock-kb-retrieval-mcp-server==1.1.3",
+    "tools": {
+      "AgenticQueryKnowledgeBases": "data_source_ids?, generate_response?, include_trace?, knowledge_base_ids, max_agent_iterations?, next_token?, number_of_results?, query, user_id? |",
+      "ListKnowledgeBases": "|",
+      "QueryKnowledgeBases": "data_source_ids?, knowledge_base_id, number_of_results?, query, reranking?, reranking_model_name?, user_id? |"
+    }
   },
   "brave-search-mcp": {
-    "package": "@modelcontextprotocol/server-brave-search@0.6.2",
-    "stops": "BRAVE_API_KEY environment variable is required"
+    "package": "@brave/brave-search-mcp-server@2.2.0",
+    "stops": "A Brave API key is required"
   },
   "browserbase-mcp": {
     "package": "@browserbasehq/mcp-server-browserbase@2.4.3",
@@ -225,8 +229,62 @@
     }
   },
   "redis-mcp": {
-    "package": "@modelcontextprotocol/server-redis@2025.4.25",
-    "stops": "[Redis Error] Connection: redis://localhost:6379"
+    "package": "redis-mcp-server==0.5.1",
+    "tools": {
+      "client_list": "|",
+      "create_vector_index_hash": "dim?, distance_metric?, index_name?, prefix?, vector_field? |",
+      "dbsize": "|",
+      "delete": "key |",
+      "expire": "expire_seconds, name |",
+      "get": "key |",
+      "get_index_info": "index_name |",
+      "get_indexed_keys_number": "index_name |",
+      "get_indexes": "|",
+      "get_vector_from_hash": "name, vector_field? |",
+      "hdel": "key, name |",
+      "hexists": "key, name |",
+      "hget": "key, name |",
+      "hgetall": "name |",
+      "hset": "expire_seconds?, key, name, value |",
+      "hybrid_search": "filter_expression?, index_name?, k?, query_vector, return_fields?, vector_field? |",
+      "info": "section? |",
+      "json_del": "name, path? |",
+      "json_get": "name, path? |",
+      "json_set": "expire_seconds?, name, path, value |",
+      "llen": "name |",
+      "lpop": "name |",
+      "lpush": "expire?, name, value |",
+      "lrange": "name, start, stop |",
+      "lrem": "count, element, name |",
+      "psubscribe": "pattern |",
+      "publish": "channel, message |",
+      "read_messages": "max_messages?, subscription_id, timeout_ms? |",
+      "rename": "new_key, old_key |",
+      "rpop": "name |",
+      "rpush": "expire?, name, value |",
+      "sadd": "expire_seconds?, name, value |",
+      "scan_all_keys": "batch_size?, pattern? |",
+      "scan_keys": "count?, cursor?, pattern? |",
+      "search_redis_documents": "question |",
+      "set": "expiration?, key, value |",
+      "set_vector_in_hash": "name, vector, vector_field? |",
+      "smembers": "name |",
+      "srem": "name, value |",
+      "subscribe": "channel |",
+      "type": "key |",
+      "unsubscribe": "subscription_id |",
+      "vector_search_hash": "index_name?, k?, query_vector, return_fields?, vector_field? |",
+      "xack": "entry_ids, group_name, key |",
+      "xadd": "expiration?, fields, key |",
+      "xdel": "entry_id, key |",
+      "xgroup_create": "group_name, key, mkstream?, start_id? |",
+      "xgroup_destroy": "group_name, key |",
+      "xrange": "count?, key |",
+      "xreadgroup": "block_ms?, consumer_name, count?, group_name, key, stream_id? |",
+      "zadd": "expiration?, key, member, score |",
+      "zrange": "end, key, start, with_scores? |",
+      "zrem": "key, member |"
+    }
   },
   "sequential-thinking-mcp": {
     "package": "@modelcontextprotocol/server-sequential-thinking@2025.12.18",

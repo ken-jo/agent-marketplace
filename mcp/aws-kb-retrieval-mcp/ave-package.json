@@ -2,30 +2,30 @@
   "schemaVersion": 2,
   "kind": "mcp",
   "name": "aws-kb-retrieval-mcp",
-  "version": "0.6.3",
+  "version": "1.1.3",
   "minAppVersion": "0.14.0",
   "displayName": "AWS KB Retrieval MCP",
-  "description": "Adds the AWS Knowledge Base Retrieval MCP server for Bedrock knowledge base search.",
+  "description": "Adds AWS's own MCP server for listing and searching Amazon Bedrock knowledge bases. From 1.1.3 it replaces the archived reference server: Ave asks for the secret access key again, and AWS_ACCESS_KEY_ID and AWS_REGION go in the server's settings. The list shows only knowledge bases with the tag key in KB_INCLUSION_TAG_KEY, mcp-multirag-kb, set to true. AgenticQueryKnowledgeBases calls a model in your AWS account, so it costs more per call than QueryKnowledgeBases.",
   "author": {
-    "name": "Model Context Protocol",
-    "url": "https://github.com/modelcontextprotocol/servers/tree/main/src/aws-kb-retrieval-server"
+    "name": "AWS",
+    "url": "https://github.com/awslabs/mcp/tree/main/src/bedrock-kb-retrieval-mcp-server"
   },
-  "license": "MIT",
-  "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/aws-kb-retrieval-server",
+  "license": "Apache-2.0",
+  "homepage": "https://awslabs.github.io/mcp/servers/bedrock-kb-retrieval-mcp-server/",
   "payload": {
     "server": {
       "transport": "stdio",
-      "command": "npx",
+      "command": "uvx",
       "args": [
-        "-y",
-        "@modelcontextprotocol/server-aws-kb-retrieval@0.6.2"
+        "awslabs.bedrock-kb-retrieval-mcp-server==1.1.3"
       ],
       "env": {
         "AWS_ACCESS_KEY_ID": "",
-        "AWS_SECRET_ACCESS_KEY": "",
-        "AWS_REGION": ""
+        "AWS_REGION": "",
+        "KB_INCLUSION_TAG_KEY": "mcp-multirag-kb"
       },
-      "auth": "none"
+      "auth": "api-key",
+      "apiKeyEnv": "AWS_SECRET_ACCESS_KEY"
     }
   }
 }
