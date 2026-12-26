@@ -4,6 +4,16 @@
       "kind": "language",
       "name": "korean",
       "reason": "built into Ave"
+    },
+    {
+      "kind": "mcp",
+      "name": "browserbase-mcp",
+      "reason": "Browserbase no longer maintains the local server; its hosted server takes the API key in the URL"
+    },
+    {
+      "kind": "mcp",
+      "name": "puppeteer-mcp",
+      "reason": "archived and unmaintained; playwright-mcp does the same work"
     }
   ]
 }
