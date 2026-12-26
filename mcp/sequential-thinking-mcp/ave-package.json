@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "kind": "mcp",
   "name": "sequential-thinking-mcp",
-  "version": "2025.12.19",
+  "version": "2026.12.26",
   "minAppVersion": "0.14.0",
   "displayName": "Sequential Thinking MCP",
   "description": "Adds the Sequential Thinking MCP server for structured, reflective multi-step problem solving.",
@@ -10,7 +10,7 @@
     "name": "Model Context Protocol",
     "url": "https://www.npmjs.com/package/@modelcontextprotocol/server-sequential-thinking"
   },
-  "license": "MIT",
+  "license": "Apache-2.0 AND MIT",
   "homepage": "https://www.npmjs.com/package/@modelcontextprotocol/server-sequential-thinking",
   "payload": {
     "server": {
@@ -18,7 +18,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "@modelcontextprotocol/server-sequential-thinking@2025.12.18"
+        "@modelcontextprotocol/server-sequential-thinking@1.0.0"
       ],
       "auth": "none"
     }

@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "kind": "mcp",
   "name": "filesystem-mcp",
-  "version": "2026.1.15",
+  "version": "2026.12.26",
   "minAppVersion": "0.14.0",
   "displayName": "Filesystem MCP",
   "description": "Adds the official filesystem MCP server for controlled file and directory access.",
@@ -10,7 +10,7 @@
     "name": "Model Context Protocol",
     "url": "https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem"
   },
-  "license": "MIT",
+  "license": "Apache-2.0 AND MIT",
   "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem",
   "payload": {
     "server": {
@@ -18,7 +18,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "@modelcontextprotocol/server-filesystem@2026.1.14",
+        "@modelcontextprotocol/server-filesystem@1.0.0",
         "$DATA_DIR"
       ],
       "auth": "none"

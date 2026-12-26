@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "kind": "mcp",
   "name": "gitlab-mcp",
-  "version": "2026.10.25",
+  "version": "2026.12.26",
   "minAppVersion": "0.14.0",
   "displayName": "GitLab MCP",
   "description": "Adds zereight/gitlab-mcp for GitLab projects, repositories, issues, merge requests, and pipelines on gitlab.com or a self-managed instance, in read-only permission mode. Needs a GitLab personal access token. From 2026.10.25 it replaces the archived reference GitLab server, which could also create issues, merge requests and commits; Ave asks for the token again and passes it as GITLAB_PERSONAL_ACCESS_TOKEN.",
@@ -18,7 +18,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "@zereight/mcp-gitlab@2.3.10"
+        "@zereight/mcp-gitlab@3.4.1"
       ],
       "env": {
         "GITLAB_API_URL": "https://gitlab.com/api/v4",

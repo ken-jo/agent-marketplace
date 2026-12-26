@@ -38,9 +38,9 @@
     }
   },
   "context7-mcp": {
-    "package": "@upstash/context7-mcp@2.2.5",
+    "package": "@upstash/context7-mcp@4.9.15",
     "tools": {
-      "query-docs": "libraryId, query | readOnlyHint=true, destructiveHint=false",
+      "query-docs": "language?, libraryId, query, version? | readOnlyHint=true, destructiveHint=false",
       "resolve-library-id": "libraryName, query | readOnlyHint=true, destructiveHint=false"
     }
   },
@@ -51,7 +51,7 @@
     }
   },
   "filesystem-mcp": {
-    "package": "@modelcontextprotocol/server-filesystem@2026.1.14",
+    "package": "@modelcontextprotocol/server-filesystem@1.0.0",
     "tools": {
       "create_directory": "path | readOnlyHint=false, destructiveHint=false",
       "directory_tree": "excludePatterns?, path | readOnlyHint=true",
@@ -60,7 +60,7 @@
       "list_allowed_directories": "| readOnlyHint=true",
       "list_directory": "path | readOnlyHint=true",
       "list_directory_with_sizes": "path, sortBy? | readOnlyHint=true",
-      "move_file": "destination, source | readOnlyHint=false, destructiveHint=false",
+      "move_file": "destination, source | readOnlyHint=false, destructiveHint=true",
       "read_file": "head?, path, tail? | readOnlyHint=true",
       "read_media_file": "path | readOnlyHint=true",
       "read_multiple_files": "paths | readOnlyHint=true",
@@ -90,7 +90,7 @@
     }
   },
   "gitlab-mcp": {
-    "package": "@zereight/mcp-gitlab@2.3.10",
+    "package": "@zereight/mcp-gitlab@3.4.1",
     "stops": "GITLAB_PERSONAL_ACCESS_TOKEN environment variable is not set"
   },
   "google-maps-mcp": {
@@ -150,7 +150,7 @@
     }
   },
   "notion-mcp": {
-    "package": "@notionhq/notion-mcp-server@2.5.2",
+    "package": "@notionhq/notion-mcp-server@2.7.0",
     "tools": {
       "API-create-a-comment": "parent, rich_text | destructiveHint=true",
       "API-create-a-data-source": "parent, properties, title? | destructiveHint=true",
@@ -179,7 +179,7 @@
     }
   },
   "playwright-mcp": {
-    "package": "@playwright/mcp@0.0.83",
+    "package": "@playwright/mcp@0.0.88",
     "tools": {
       "browser_click": "button?, doubleClick?, element?, modifiers?, target | readOnlyHint=false, destructiveHint=true",
       "browser_close": "| readOnlyHint=false, destructiveHint=true",
@@ -202,14 +202,14 @@
       "browser_run_code_unsafe": "code?, filename? | readOnlyHint=false, destructiveHint=true",
       "browser_select_option": "element?, target, values | readOnlyHint=false, destructiveHint=true",
       "browser_snapshot": "boxes?, depth?, filename?, target? | readOnlyHint=true, destructiveHint=false",
-      "browser_tabs": "action, index?, url? | readOnlyHint=false, destructiveHint=true",
+      "browser_tabs": "action, index?, isolatedContext?, url? | readOnlyHint=false, destructiveHint=true",
       "browser_take_screenshot": "element?, filename?, fullPage?, scale, target?, type? | readOnlyHint=true, destructiveHint=false",
       "browser_type": "element?, slowly?, submit?, target, text | readOnlyHint=false, destructiveHint=true",
       "browser_wait_for": "text?, textGone?, time? | readOnlyHint=true, destructiveHint=false"
     }
   },
   "postgres-mcp": {
-    "package": "@toolbox-sdk/server@1.15.0",
+    "package": "@toolbox-sdk/server@1.21.0",
     "stops": "POSTGRES_PASSWORD"
   },
   "puppeteer-mcp": {
@@ -229,9 +229,9 @@
     "stops": "[Redis Error] Connection: redis://localhost:6379"
   },
   "sequential-thinking-mcp": {
-    "package": "@modelcontextprotocol/server-sequential-thinking@2025.12.18",
+    "package": "@modelcontextprotocol/server-sequential-thinking@1.0.0",
     "tools": {
-      "sequentialthinking": "branchFromThought?, branchId?, isRevision?, needsMoreThoughts?, nextThoughtNeeded, revisesThought?, thought, thoughtNumber, totalThoughts |"
+      "sequentialthinking": "branchFromThought?, branchId?, isRevision?, needsMoreThoughts?, nextThoughtNeeded, revisesThought?, thought, thoughtNumber, totalThoughts | readOnlyHint=false, destructiveHint=false"
     }
   },
   "slack-mcp": {
@@ -239,7 +239,7 @@
     "stops": "SLACK_MCP_XOXP_TOKEN"
   },
   "sqlite-mcp": {
-    "package": "@toolbox-sdk/server@1.15.0",
+    "package": "@toolbox-sdk/server@1.21.0",
     "tools": {
       "execute_sql": "sql | readOnlyHint=false, destructiveHint=true",
       "list_tables": "output_format?, table_names? | readOnlyHint=false, destructiveHint=true"
@@ -250,7 +250,7 @@
     "stops": "Stripe API key not provided"
   },
   "supabase-mcp": {
-    "package": "@supabase/mcp-server-supabase@0.8.1",
+    "package": "@supabase/mcp-server-supabase@0.22.0",
     "stops": "SUPABASE_ACCESS_TOKEN"
   }
 }
