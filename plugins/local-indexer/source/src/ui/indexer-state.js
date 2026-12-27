@@ -94,6 +94,29 @@ export function isScanLocked(progress) {
   return normalizeScanProgress(progress).status === "running";
 }
 
+// A scan counts only changed files. Once it ends, even a successful 1/1
+// says nothing about how many files in the folder have been indexed.
+export function folderDisplay(summary, progress) {
+  const counter = progress.status === "running" && progress.byFolder?.[summary.folder];
+  if (counter && counter.total > 0) {
+    const done = counter.processed >= counter.total;
+    return {
+      indexed: counter.indexed,
+      total: counter.total,
+      failed: counter.failed,
+      status: done ? summary.status : "scanning",
+      done: done && counter.failed === 0,
+    };
+  }
+  return {
+    indexed: summary.indexedFiles,
+    total: summary.totalFiles,
+    failed: 0,
+    status: summary.status,
+    done: summary.status === "indexed",
+  };
+}
+
 export function getProgressPercent(progress) {
   const normalized = normalizeScanProgress(progress);
   if (normalized.status === "idle") return 0;
@@ -131,5 +154,5 @@ export function getDocumentEmptyMessage({ hasFolders = false, scanStatus, error 
   if (hasFolders) {
     return "인덱싱된 문서가 없습니다.\nScan을 실행하거나 Refresh를 눌러 주세요.";
   }
-  return "No indexed documents yet.\nAdd a folder and run Scan.";
+  return "No indexed documents yet.\nAdd a folder to start indexing.";
 }

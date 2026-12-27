@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.8.8] - Unreleased
+
+- Confirming the folder preview starts a scan of the newly added folders. Duplicate and refused folders are skipped.
+- After a scan the folder cards show the whole folder again, even when the scan processed only one new file.
+- A normal worker stop during quit or update no longer triggers a warning. A refused update can restart the kept version through Ave's publication hook.
+
 ## [0.8.7] - Unreleased
 
 - Declare what the page asks Ave for: calls to the extension's own tools and posting a question to the chat. Since Ave 0.16.0 a page gets only what it declares, so every action failed with "Method not found".

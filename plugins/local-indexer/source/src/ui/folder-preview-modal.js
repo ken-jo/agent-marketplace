@@ -115,7 +115,7 @@ export function showFolderPreviewModal({ scope, previews, icons }) {
     confirmBtn.dataset.action = "confirm";
     confirmBtn.innerHTML = icons.plus; // trusted constant SVG (no user data)
     const confirmLabel = document.createElement("span");
-    confirmLabel.textContent = "선택 폴더 추가";
+    confirmLabel.textContent = "선택 폴더 추가 및 스캔";
     confirmBtn.appendChild(confirmLabel);
     foot.appendChild(summarySpan);
     foot.appendChild(cancelBtn);

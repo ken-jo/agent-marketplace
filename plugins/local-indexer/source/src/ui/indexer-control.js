@@ -1,7 +1,8 @@
-import { runIndexerSync, syncHostContext } from "./indexer-sync.js";
+import { addAndScanFolders, runIndexerSync, syncHostContext } from "./indexer-sync.js";
 import { STYLES } from "./indexer-control.styles.js";
 import {
   FILE_ICONS,
+  folderDisplay,
   getDocMetricLabel,
   getDocName,
   getDocPath,
@@ -242,6 +243,7 @@ export async function mount(context) {
   let registeredFolders = [];
   let folderSummaries = [];
   let scanProgress = normalizeScanProgress();
+  let activeScan;
   // Image-embedding 설정 스냅샷. mount 시 index_get_settings 로 채우고,
   // 토글/라디오 변경 시 index_set_image_embedding 으로 호스트 config store
   // 에 영구화. provider="openai" + hasApiKey=false 면 API 키 안내 표시.
@@ -480,7 +482,7 @@ export async function mount(context) {
   };
 
   const syncControls = () => {
-    const locked = isScanLocked(scanProgress);
+    const locked = !!activeScan || isScanLocked(scanProgress);
     if (scanBtn) scanBtn.disabled = locked;
     if (stopScanBtn) stopScanBtn.disabled = !locked;
     if (refreshBtn) refreshBtn.disabled = locked;
@@ -572,20 +574,9 @@ export async function mount(context) {
       const item = document.createElement("div");
       item.className = "folder-item";
       const ts = formatFolderTimestamp(summary.lastIndexedAt);
-      // Prefer the live per-folder counter from the current scan when it
-      // has work this cycle; otherwise fall back to the pre-scan summary
-      // metrics so the card stays meaningful between scans.
-      const liveCounter = scanProgress?.byFolder?.[summary.folder];
-      const liveActive = !!liveCounter && liveCounter.total > 0;
-      const isInProgress = liveActive
-        && liveCounter.processed < liveCounter.total
-        && scanProgress.status === "running";
-      const displayStatus = isInProgress ? "scanning" : summary.status;
-      const displayIndexed = liveActive ? liveCounter.indexed : summary.indexedFiles;
-      const displayTotal = liveActive ? liveCounter.total : summary.totalFiles;
-      const failedNote = liveActive && liveCounter.failed > 0
-        ? ` · 실패 ${liveCounter.failed}`
-        : "";
+      const display = folderDisplay(summary, scanProgress);
+      const displayStatus = display.status;
+      const failedNote = display.failed > 0 ? ` · 실패 ${display.failed}` : "";
       // Status enum is host-controlled but we still defense-in-depth filter
       // the class-name fragment so unexpected values can't inject classes.
       const statusClass = /^[a-z0-9_-]+$/i.test(String(displayStatus)) ? displayStatus : "unknown";
@@ -610,7 +601,7 @@ export async function mount(context) {
       const meta = document.createElement("div");
       meta.className = "folder-meta";
       const countSpan = document.createElement("span");
-      countSpan.textContent = summary.error ?? `${displayIndexed} / ${displayTotal} 색인됨${failedNote}`;
+      countSpan.textContent = summary.error ?? `${display.indexed} / ${display.total} 색인됨${failedNote}`;
       meta.appendChild(countSpan);
       if (ts) {
         const dot = document.createElement("span");
@@ -687,15 +678,7 @@ export async function mount(context) {
   const renderFolders = (folders, summaries) => {
     registeredFolders = Array.isArray(folders) ? folders : [];
     folderSummaries = Array.isArray(summaries) ? summaries : [];
-    // A folder belongs in the "indexed" group when this scan cycle's per-
-    // folder counter shows it finished (`processed >= total`). Without a
-    // live counter, fall back to the pre-scan summary status so freshly
-    // mounted UI still groups things correctly.
-    const isFolderDone = (summary) => {
-      const counter = scanProgress?.byFolder?.[summary.folder];
-      if (counter && counter.total > 0) return counter.processed >= counter.total;
-      return summary.status === "indexed";
-    };
+    const isFolderDone = (summary) => folderDisplay(summary, scanProgress).done;
     const pending = folderSummaries.filter((summary) => !isFolderDone(summary));
     const indexed = folderSummaries.filter(isFolderDone);
     if (pendingCountEl) pendingCountEl.textContent = String(pending.length);
@@ -998,7 +981,7 @@ export async function mount(context) {
     let skipped = 0;
     const failures = [];
     try {
-      const res = await callTool("index_folders", { action: "add", folders: confirmed });
+      const res = await addAndScanFolders(confirmed, callTool, startScan);
       added = Array.isArray(res?.added) ? res.added.length : 0;
       skipped = Array.isArray(res?.skipped) ? res.skipped.length : 0;
       if (Array.isArray(res?.failures)) {
@@ -1012,15 +995,12 @@ export async function mount(context) {
         failures.push(`${folder}: ${formatErrorMessage(error)}`);
       }
     }
-    await loadFolders();
-    void refreshDocuments({ quiet: true });
     const parts = [`추가 ${added}개`];
     if (skipped > 0) parts.push(`이미 등록 ${skipped}개`);
     if (failures.length > 0) parts.push(`실패 ${failures.length}개`);
-    setStatus(parts.join(", ") + (failures.length > 0 ? ` — ${failures[0]}` : ""));
-    // Note: do NOT auto-trigger index_scan here. Per user preference
-    // scanning stays manual — folder add only registers the path; the
-    // user presses "인덱싱 시작" to actually scan.
+    const result = parts.join(", ") + (failures.length > 0 ? ` — ${failures[0]}` : "");
+    await loadFolders();
+    setStatus(added && ["failed", "canceled"].includes(scanProgress.status) ? `${result} — ${getScanStatusText(scanProgress)}` : result);
   });
 
   on(searchInput, "input", () => {
@@ -1054,13 +1034,14 @@ export async function mount(context) {
   const isTransientError = (err) =>
     TRANSIENT_ERROR_PATTERNS.some((re) => re.test(formatErrorMessage(err)));
 
-  const callWithRetry = async (toolName, payload, _label) => {
+  const callWithRetry = async (payload, run) => {
     const maxAttempts = 4;
     const delaysMs = [400, 900, 1600];
     let lastError;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
-        return requireFolderOperationSuccess(await callTool(toolName, payload));
+        if (disposed || run.canceled) return { canceled: true };
+        return requireFolderOperationSuccess(await callTool("index_scan", payload));
       } catch (error) {
         lastError = error;
         if (attempt === maxAttempts || !isTransientError(error)) {
@@ -1076,9 +1057,7 @@ export async function mount(context) {
     throw lastError;
   };
 
-  on(scanBtn, "click", async () => {
-    if (isScanLocked(scanProgress)) return;
-
+  const runScan = async (payload, run) => {
     // index_scan must visibly start the moment the button is clicked.
     // Paint the optimistic running state first, then commit staged settings
     // before scan dispatch so the host walker and worker captioning state
@@ -1109,8 +1088,18 @@ export async function mount(context) {
     }
 
     try {
-      await callWithRetry("index_scan", undefined, "인덱싱");
-      await pollScanStatusOnce();
+      const result = await callWithRetry(payload, run);
+      if (disposed) return false;
+      await pollScanStatusOnce({ rethrowErrors: true });
+      if (run.canceled || result?.canceled || scanProgress.status === "canceled") {
+        applyScanProgress({ ...scanProgress, status: "canceled" });
+        return false;
+      }
+      if (result?.failed || scanProgress.failed || scanProgress.status === "failed") {
+        applyScanProgress({ ...scanProgress, status: "failed" });
+        return false;
+      }
+      return scanProgress.status === "done";
     } catch (error) {
       applyScanProgress({
         status: "failed",
@@ -1121,10 +1110,24 @@ export async function mount(context) {
         message: `실패: ${formatErrorMessage(error)}`,
       });
     }
-  });
+  };
+
+  const startScan = async (payload) => {
+    if (disposed || activeScan || isScanLocked(scanProgress)) return false;
+    activeScan = { canceled: false };
+    try {
+      return await runScan(payload, activeScan);
+    } finally {
+      activeScan = undefined;
+      syncControls();
+    }
+  };
+
+  on(scanBtn, "click", () => startScan());
 
   on(stopScanBtn, "click", async () => {
-    if (!isScanLocked(scanProgress)) return;
+    if (!activeScan && !isScanLocked(scanProgress)) return;
+    if (activeScan) activeScan.canceled = true;
     try {
       const res = await callTool("index_scan_cancel");
       setStatus(res?.message || "스캔 중단 요청 중...");

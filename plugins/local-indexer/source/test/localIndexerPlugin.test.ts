@@ -111,6 +111,32 @@ describe("LocalIndexerPlugin — lifecycle", () => {
     });
   });
 
+  it("stays quiet when Ave ends the worker while shutdown waits for its reply", async () => {
+    await withTempDir("ave-li-quit-", async (dir) => {
+      const worker = readyWorker({ worker_shutdown: () => new Promise(() => {}) });
+      const onDiagnostic = vi.fn();
+      const plugin = makePlugin(async () => worker, { pluginDataDir: dir, onDiagnostic });
+      await plugin.start();
+      onDiagnostic.mockClear();
+      const stopping = plugin.stop();
+      worker.end("stopped", null);
+      await stopping;
+      expect(onDiagnostic).not.toHaveBeenCalled();
+      expect(plugin.getWorkerClient().attached).toBe(false);
+    });
+  });
+
+  it("still warns on an unexpected shutdown failure", async () => {
+    await withTempDir("ave-li-quit-", async (dir) => {
+      const worker = readyWorker({ worker_shutdown: () => { throw new Error("store close failed"); } });
+      const onDiagnostic = vi.fn();
+      const plugin = makePlugin(async () => worker, { pluginDataDir: dir, onDiagnostic });
+      await plugin.start();
+      await plugin.stop();
+      expect(onDiagnostic).toHaveBeenCalledWith("warn", "local_indexer.worker.shutdown_failed", expect.any(Object));
+    });
+  });
+
   it("delegates document calls to the worker methods", async () => {
     await withTempDir("ave-li-deleg-", async (dir) => {
       const worker = readyWorker({

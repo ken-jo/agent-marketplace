@@ -1,8 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { addAndScanFolders } from "../src/ui/indexer-sync.js";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  folderDisplay,
   getDocumentEmptyMessage,
   getDocMetricLabel,
   getDocName,
@@ -81,6 +83,40 @@ describe("indexer-control metadata helpers", () => {
 });
 
 describe("indexer-control scan progress helpers", () => {
+  it("refreshes only newly added roots in order and skips duplicates and refusals", async () => {
+    const folders = ["/old", "/first", "/second", "/blocked"];
+    const startScan = vi.fn().mockResolvedValue(true);
+    const result = { added: ["/first", "/second"], skipped: ["/old"], failures: [{ folder: "/blocked" }] };
+    const callTool = vi.fn().mockResolvedValueOnce(result).mockResolvedValueOnce({ added: [] });
+    await expect(addAndScanFolders(folders, callTool, startScan)).resolves.toBe(result);
+    expect(callTool).toHaveBeenCalledExactlyOnceWith("index_folders", { action: "add", folders });
+    await addAndScanFolders(folders, callTool, startScan);
+    expect(startScan.mock.calls).toEqual([[{ folder: "/first" }], [{ folder: "/second" }]]);
+  });
+
+  it("waits for each refresh and stops on cancellation or failure", async () => {
+    const added = ["/first", "/second"];
+    let finish!: (ok: boolean) => void;
+    const startScan = vi.fn(() => new Promise<boolean>((resolve) => { finish = resolve; }));
+    const pending = addAndScanFolders(added, async () => ({ added }), startScan);
+    await Promise.resolve();
+    expect(startScan).toHaveBeenCalledExactlyOnceWith({ folder: "/first" });
+    finish(false);
+    await pending;
+    expect(startScan).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["done", "failed", "canceled"])("restores whole-folder counts when an incremental scan is %s", (status) => {
+    const summary = { folder: "/docs", indexedFiles: 45, totalFiles: 46, status: "needs_scan" };
+    const byFolder = { "/docs": { processed: 1, indexed: 1, total: 1, failed: 0 } };
+    expect(folderDisplay(summary, { status: "running", byFolder })).toMatchObject({ indexed: 1, total: 1 });
+    expect(folderDisplay(summary, { status, byFolder })).toMatchObject({
+      indexed: 45, total: 46, done: false, status: "needs_scan",
+    });
+    expect(folderDisplay({ ...summary, indexedFiles: 46, status: "indexed" }, { status, byFolder }))
+      .toMatchObject({ indexed: 46, total: 46, done: true });
+  });
+
   it("normalizes missing values into an idle snapshot", () => {
     expect(normalizeScanProgress(null)).toEqual({
       status: "idle",
@@ -129,7 +165,7 @@ describe("indexer-control scan progress helpers", () => {
   });
 
   it("formats document empty state messages for default, error, and post-scan empty cases", () => {
-    expect(getDocumentEmptyMessage()).toContain("No indexed documents yet.\nAdd a folder and run Scan.");
+    expect(getDocumentEmptyMessage()).toContain("No indexed documents yet.\nAdd a folder to start indexing.");
     expect(
       getDocumentEmptyMessage({ hasFolders: true, scanStatus: "done" }),
     ).toContain("인덱싱된 문서가 없습니다");

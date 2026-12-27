@@ -656,6 +656,27 @@ describe("FolderAutoIndexer", () => {
     }
   });
 
+  it.each([false, true])("keeps pruning ordered and overlaps only plain reads (restricted=%s)", async (restricted) => {
+    const client = makeClient();
+    const paths = Array.from({ length: 19 }, (_, i) => resolve(tmpdir(), `cached-${i}.md`));
+    const indexer = new FolderAutoIndexer({
+      client, folders: [],
+      resolveScanPath: restricted ? async (path) => path : undefined,
+    });
+    indexer.prePopulateCacheFromState(new Map(paths.map((path) => [path, { docId: path, mtimeMs: 1 }])));
+    let active = 0;
+    let peak = 0;
+    await vi.mocked(access).withImplementation(async (path) => {
+      peak = Math.max(peak, ++active);
+      await Promise.resolve();
+      if (path === paths[0]) await Promise.resolve();
+      active--;
+      throw Object.assign(new Error("missing"), { code: "ENOENT" });
+    }, async () => { await indexer.scanOnce(); });
+    expect(peak).toBe(restricted ? 1 : 8);
+    expect(client.removeDocument.mock.calls.flat()).toEqual(paths);
+  });
+
   it("keeps baseline stale pruning on unrestricted scans when access returns EPERM", async () => {
     const path = resolve(tmpdir(), "cached.md");
     const client = makeClient();

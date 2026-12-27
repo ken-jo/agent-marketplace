@@ -14,7 +14,7 @@ Logs go to stderr. The host's stdio lifecycle invokes runtime `stop` on stdin EO
 
 ## Tools and live state
 
-`index_search` supports BM25, vector and hybrid search. `index_scan` scans all configured folders, one `folder`, or explicit `paths`. `index_folders` lists, adds or removes folders; `index_documents` pages through indexed metadata; `index_get_document` returns document metadata and requested content.
+`index_search` supports BM25, vector and hybrid search. `index_scan` scans all configured folders, one `folder`, or explicit `paths`. `index_folders` lists, adds or removes folders. Confirming the sidebar preview scans newly registered folders one at a time. A cancellation or failed scan stops the sequence. A direct `index_folders` call still only registers them. `index_documents` pages through indexed metadata and `index_get_document` returns document metadata and requested content.
 
 The app-visible controls also expose scan status/cancellation, warning clearing, folder picking/preview, orphan cleanup and settings. Their signed visibility and input schemas are in [plugin.json](plugin.json).
 

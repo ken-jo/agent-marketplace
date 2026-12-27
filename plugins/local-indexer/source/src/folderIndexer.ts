@@ -26,6 +26,7 @@ import { errorLogFields, isTransientIndexFailure, WorkerIndexFailure } from "./w
 const NESTED_QUANTIFIER_RE = /\([^)]*[+*][^)]*\)[+*]/;
 const MAX_PATTERN_SOURCE_LEN = 200;
 const DEFAULT_DEBOUNCE_MS = 300;
+const ACCESS_BATCH_SIZE = 8;
 const DEFAULT_IGNORED: Array<string | RegExp> = [/(^|[\/])\../];
 
 function sanitizeIgnoredPatterns(
@@ -489,10 +490,24 @@ export class FolderAutoIndexer {
         }
 
         const stalePaths: string[] = [];
+        // Only overlap plain access() calls. Held-root checks can involve the
+        // worker, and removals and notifications must stay in original order.
+        const batch: string[] = [];
+        const checkBatch = async () => {
+          const stale = await Promise.all(batch.map((path) => this.isStalePath(path)));
+          stalePaths.push(...batch.filter((_, index) => stale[index]));
+          batch.length = 0;
+        };
         for (const filePath of this.docIdByPath.keys()) {
           if (this.scansEnded) break;
-          if (await this.isStalePath(filePath)) stalePaths.push(filePath);
+          if (this.resolveScanPath) {
+            if (await this.isStalePath(filePath)) stalePaths.push(filePath);
+          } else {
+            batch.push(filePath);
+            if (batch.length === ACCESS_BATCH_SIZE) await checkBatch();
+          }
         }
+        if (batch.length && !this.scansEnded) await checkBatch();
         for (const filePath of stalePaths) {
           if (this.scansEnded) break;
           const docId = this.docIdByPath.get(filePath);

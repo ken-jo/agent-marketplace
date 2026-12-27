@@ -1,3 +1,15 @@
+/** Only a confirmed, newly registered folder belongs in this scan. */
+export async function addAndScanFolders(folders, callTool, startScan) {
+  const result = await callTool("index_folders", { action: "add", folders });
+  if (Array.isArray(result?.added)) {
+    for (const folder of new Set(result.added)) {
+      if (typeof folder !== "string" || !folder) break;
+      if (!(await startScan({ folder }))) break;
+    }
+  }
+  return result;
+}
+
 /** Apply the SDK's merged context, since change notifications contain deltas. */
 export function syncHostContext(app, scope, documentRoot) {
   const apply = () => {
