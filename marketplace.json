@@ -1561,9 +1561,15 @@
       "name": "memory-mcp",
       "path": "mcp/memory-mcp",
       "displayName": "Memory MCP",
-      "description": "Adds the official Memory MCP server for local knowledge-graph memory across conversations.",
-      "latest": "2026.1.27",
+      "description": "Keeps a local knowledge graph in Ave’s data folder. Before updating, stop Memory and copy your verified graph to mcp-data/memory-mcp/memory.jsonl under your Ave home. Keep the original. If unsure or the destination exists, defer the update. The server starts empty without this file and does not import the old cache.",
+      "latest": "2026.1.28",
       "versions": [
+        {
+          "version": "2026.1.28",
+          "commit": "237f5ad8c0eaf7dd2836a3ecf8a25ae2bcd1ad24",
+          "minAppVersion": "0.17.4",
+          "publishedAt": "2026-12-27T08:59:06Z"
+        },
         {
           "version": "2026.1.27",
           "commit": "5071dd04c2c46e6e7c10dc4ef9bb811a7126faac",
