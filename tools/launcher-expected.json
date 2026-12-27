@@ -113,6 +113,10 @@
   },
   "mongodb-atlas-mcp": {
     "package": "mongodb-mcp-server@3.6.0",
+    "skipOnWindows": {
+      "reason": "hosted Windows runner: no answer in 240 s with 3.6.0 either, only npm install messages by then; Linux lists its 18 tools",
+      "until": "a hosted Windows run of this package alone answers within the time limit"
+    },
     "tools": {
       "aggregate": "collection, connectionId, database, pipeline, responseBytesLimit? | readOnlyHint=true, destructiveHint=false",
       "aggregate-db": "connectionId, database, pipeline, responseBytesLimit? | readOnlyHint=true, destructiveHint=false",
