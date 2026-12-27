@@ -36,7 +36,7 @@ test("a server that needs a setting has to stop at that setting", () => {
   assert.match(compare(expected, { log: "", tools: { a: "|" } })[0], /it lists 1 tools/);
 });
 
-test("a run of all packages leaves out only MongoDB, only on Windows, and says why in log and summary", async (t) => {
+test("a run of all packages leaves out only a package marked for it, only on Windows, and says why in log and summary", async (t) => {
   const base = mkdtempSync(join(tmpdir(), "ave-launcher-test-"));
   const summary = join(base, "summary.md");
   const before = process.env.GITHUB_STEP_SUMMARY;
@@ -45,23 +45,25 @@ test("a run of all packages leaves out only MongoDB, only on Windows, and says w
     rmSync(base, { recursive: true, force: true });
   });
   process.env.GITHUB_STEP_SUMMARY = summary;
-  const expected = JSON.parse(readFileSync(join(ROOT, EXPECTED_PATH), "utf8"));
+  const name = "mongodb-atlas-mcp";
+  const skipOnWindows = { reason: "no answer", until: "the next version" };
+  const recorded = JSON.parse(readFileSync(join(ROOT, EXPECTED_PATH), "utf8"));
+  const expected = { ...recorded, [name]: { ...recorded[name], skipOnWindows } };
   const lines = [];
   t.mock.method(console, "log", (line) => lines.push(line));
   const run = async (argv, windows) => {
     const started = [];
     lines.length = 0;
     writeFileSync(summary, "");
-    await main(argv, { windows, startServer: async (name) => {
+    await main(argv, { windows, expected, startServer: async (name) => {
       started.push(name);
       const { tools, stops } = expected[name];
       return tools ? { tools, log: "" } : { log: stops, failure: "exited", exited: true };
     } });
     return started;
   };
-  const name = "mongodb-atlas-mcp";
   const all = Object.keys(launcherServers());
-  const line = `${name}: SKIPPED on Windows: ${expected[name].skipOnWindows.reason}. Until: ${expected[name].skipOnWindows.until}`;
+  const line = `${name}: SKIPPED on Windows: ${skipOnWindows.reason}. Until: ${skipOnWindows.until}`;
 
   assert.deepEqual(await run([], true), all.filter((other) => other !== name));
   assert.ok(lines.includes(line));
