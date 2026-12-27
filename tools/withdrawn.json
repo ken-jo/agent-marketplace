@@ -12,6 +12,11 @@
     },
     {
       "kind": "mcp",
+      "name": "google-maps-mcp",
+      "reason": "archived and unmaintained; npm marks it no longer supported"
+    },
+    {
+      "kind": "mcp",
       "name": "puppeteer-mcp",
       "reason": "archived and unmaintained; playwright-mcp does the same work"
     }

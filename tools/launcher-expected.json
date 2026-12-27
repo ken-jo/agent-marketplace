@@ -83,10 +83,6 @@
     "package": "@zereight/mcp-gitlab@3.4.1",
     "stops": "GITLAB_PERSONAL_ACCESS_TOKEN environment variable is not set"
   },
-  "google-maps-mcp": {
-    "package": "@modelcontextprotocol/server-google-maps@0.6.2",
-    "stops": "GOOGLE_MAPS_API_KEY environment variable is not set"
-  },
   "memory-mcp": {
     "package": "@modelcontextprotocol/server-memory@2026.1.26",
     "tools": {
