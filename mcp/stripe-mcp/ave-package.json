@@ -3,9 +3,9 @@
   "kind": "mcp",
   "name": "stripe-mcp",
   "version": "1.0.0",
-  "minAppVersion": "0.14.1",
+  "minAppVersion": "0.17.4",
   "displayName": "Stripe MCP",
-  "description": "Connects to Stripe's own MCP server at mcp.stripe.com. You sign in with Stripe in the browser and choose which accounts and sandboxes it may use and what it may do there. Within that, it can read and change your Stripe data; Stripe asks you to confirm refunds and transfers in its Dashboard. The sign-in ends after 14 days. From 1.0.0 it replaces Stripe's retired local server: STRIPE_SECRET_KEY is no longer read.",
+  "description": "Version 0.3.4 runs a local program that reads STRIPE_SECRET_KEY. Version 1.0.0 connects directly to mcp.stripe.com without using that key. Sign in with Stripe in the browser to choose accounts, sandboxes and permissions. The server can read and change Stripe data within those permissions. Stripe asks you to confirm refunds and transfers in its Dashboard. The sign-in ends after 14 days.",
   "author": {
     "name": "Stripe",
     "url": "https://docs.stripe.com/mcp"
