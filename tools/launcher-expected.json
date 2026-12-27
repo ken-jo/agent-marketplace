@@ -7,20 +7,6 @@
     "package": "@modelcontextprotocol/server-brave-search@0.6.2",
     "stops": "BRAVE_API_KEY environment variable is required"
   },
-  "browserbase-mcp": {
-    "package": "@browserbasehq/mcp-server-browserbase@2.4.3",
-    "tools": {
-      "browserbase_screenshot": "name? |",
-      "browserbase_session_close": "|",
-      "browserbase_session_create": "sessionId? |",
-      "browserbase_stagehand_act": "action, variables? |",
-      "browserbase_stagehand_agent": "prompt |",
-      "browserbase_stagehand_extract": "instruction |",
-      "browserbase_stagehand_get_url": "|",
-      "browserbase_stagehand_navigate": "url |",
-      "browserbase_stagehand_observe": "instruction |"
-    }
-  },
   "context-mode-mcp": {
     "package": "context-mode@1.0.136",
     "tools": {
@@ -211,18 +197,6 @@
   "postgres-mcp": {
     "package": "@toolbox-sdk/server@1.15.0",
     "stops": "POSTGRES_PASSWORD"
-  },
-  "puppeteer-mcp": {
-    "package": "@modelcontextprotocol/server-puppeteer@2025.5.12",
-    "tools": {
-      "puppeteer_click": "selector |",
-      "puppeteer_evaluate": "script |",
-      "puppeteer_fill": "selector, value |",
-      "puppeteer_hover": "selector |",
-      "puppeteer_navigate": "allowDangerous?, launchOptions?, url |",
-      "puppeteer_screenshot": "encoded?, height?, name, selector?, width? |",
-      "puppeteer_select": "selector, value |"
-    }
   },
   "redis-mcp": {
     "package": "@modelcontextprotocol/server-redis@2025.4.25",

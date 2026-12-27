@@ -1256,22 +1256,6 @@
     },
     {
       "kind": "mcp",
-      "name": "browserbase-mcp",
-      "path": "mcp/browserbase-mcp",
-      "displayName": "Browserbase MCP",
-      "description": "Adds Browserbase's MCP server for cloud browser automation and web extraction through Stagehand.",
-      "latest": "2.4.4",
-      "versions": [
-        {
-          "version": "2.4.4",
-          "commit": "5071dd04c2c46e6e7c10dc4ef9bb811a7126faac",
-          "minAppVersion": "0.14.0",
-          "publishedAt": "2026-10-15T09:49:59Z"
-        }
-      ]
-    },
-    {
-      "kind": "mcp",
       "name": "confluence-mcp",
       "path": "mcp/confluence-mcp",
       "displayName": "Confluence MCP",
@@ -1726,22 +1710,6 @@
         },
         {
           "version": "0.6.3",
-          "commit": "5071dd04c2c46e6e7c10dc4ef9bb811a7126faac",
-          "minAppVersion": "0.14.0",
-          "publishedAt": "2026-10-15T09:49:59Z"
-        }
-      ]
-    },
-    {
-      "kind": "mcp",
-      "name": "puppeteer-mcp",
-      "path": "mcp/puppeteer-mcp",
-      "displayName": "Puppeteer MCP",
-      "description": "Adds the official Puppeteer MCP server for browser automation and page inspection.",
-      "latest": "2025.5.13",
-      "versions": [
-        {
-          "version": "2025.5.13",
           "commit": "5071dd04c2c46e6e7c10dc4ef9bb811a7126faac",
           "minAppVersion": "0.14.0",
           "publishedAt": "2026-10-15T09:49:59Z"
