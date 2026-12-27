@@ -1227,9 +1227,15 @@
       "name": "aws-kb-retrieval-mcp",
       "path": "mcp/aws-kb-retrieval-mcp",
       "displayName": "AWS KB Retrieval MCP",
-      "description": "Adds the AWS Knowledge Base Retrieval MCP server for Bedrock knowledge base search.",
-      "latest": "0.6.3",
+      "description": "Adds AWS's own MCP server for listing and searching Amazon Bedrock knowledge bases. From 1.1.3 it replaces the archived reference server: Ave asks for the secret access key again, and AWS_ACCESS_KEY_ID and AWS_REGION go in the server's settings. The list shows only knowledge bases with the tag key in KB_INCLUSION_TAG_KEY, mcp-multirag-kb, set to true. AgenticQueryKnowledgeBases calls a model in your AWS account, so it costs more per call than QueryKnowledgeBases.",
+      "latest": "1.1.3",
       "versions": [
+        {
+          "version": "1.1.3",
+          "commit": "eceb5c82cdd4b420dc8d8944d5304d1d0169d342",
+          "minAppVersion": "0.14.0",
+          "publishedAt": "2026-12-26T00:44:19Z"
+        },
         {
           "version": "0.6.3",
           "commit": "5071dd04c2c46e6e7c10dc4ef9bb811a7126faac",
@@ -1243,27 +1249,17 @@
       "name": "brave-search-mcp",
       "path": "mcp/brave-search-mcp",
       "displayName": "Brave Search MCP",
-      "description": "Adds the Brave Search MCP server for web and local search through the Brave Search API.",
-      "latest": "0.6.3",
+      "description": "Adds Brave's own MCP server for web, local, place, image, video and news search, and for page text prepared for a model, through the Brave Search API. All its tools only read. From 2.2.0 it replaces the archived reference Brave Search server: Ave asks for the API key again. The two tools that need a separate Brave plan, brave_answers and brave_summarizer, are off; to use them, change BRAVE_MCP_DISABLED_TOOLS in the server's settings.",
+      "latest": "2.2.0",
       "versions": [
+        {
+          "version": "2.2.0",
+          "commit": "eceb5c82cdd4b420dc8d8944d5304d1d0169d342",
+          "minAppVersion": "0.14.0",
+          "publishedAt": "2026-12-26T00:44:19Z"
+        },
         {
           "version": "0.6.3",
-          "commit": "5071dd04c2c46e6e7c10dc4ef9bb811a7126faac",
-          "minAppVersion": "0.14.0",
-          "publishedAt": "2026-10-15T09:49:59Z"
-        }
-      ]
-    },
-    {
-      "kind": "mcp",
-      "name": "browserbase-mcp",
-      "path": "mcp/browserbase-mcp",
-      "displayName": "Browserbase MCP",
-      "description": "Adds Browserbase's MCP server for cloud browser automation and web extraction through Stagehand.",
-      "latest": "2.4.4",
-      "versions": [
-        {
-          "version": "2.4.4",
           "commit": "5071dd04c2c46e6e7c10dc4ef9bb811a7126faac",
           "minAppVersion": "0.14.0",
           "publishedAt": "2026-10-15T09:49:59Z"
@@ -1322,8 +1318,14 @@
       "path": "mcp/context7-mcp",
       "displayName": "Context7 MCP",
       "description": "Adds Context7 documentation lookup as an MCP server for current, version-specific library guidance.",
-      "latest": "2.2.6",
+      "latest": "4.9.15",
       "versions": [
+        {
+          "version": "4.9.15",
+          "commit": "f0af777f7b18f0172047b7761a1b862afe9dfe17",
+          "minAppVersion": "0.14.0",
+          "publishedAt": "2026-12-26T02:28:59Z"
+        },
         {
           "version": "2.2.6",
           "commit": "5071dd04c2c46e6e7c10dc4ef9bb811a7126faac",
@@ -1390,8 +1392,14 @@
       "path": "mcp/filesystem-mcp",
       "displayName": "Filesystem MCP",
       "description": "Adds the official filesystem MCP server for controlled file and directory access.",
-      "latest": "2026.1.15",
+      "latest": "2026.12.26",
       "versions": [
+        {
+          "version": "2026.12.26",
+          "commit": "f0af777f7b18f0172047b7761a1b862afe9dfe17",
+          "minAppVersion": "0.14.0",
+          "publishedAt": "2026-12-26T02:28:59Z"
+        },
         {
           "version": "2026.1.15",
           "commit": "5071dd04c2c46e6e7c10dc4ef9bb811a7126faac",
@@ -1466,8 +1474,14 @@
       "path": "mcp/gitlab-mcp",
       "displayName": "GitLab MCP",
       "description": "Adds zereight/gitlab-mcp for GitLab projects, repositories, issues, merge requests, and pipelines on gitlab.com or a self-managed instance, in read-only permission mode. Needs a GitLab personal access token. From 2026.10.25 it replaces the archived reference GitLab server, which could also create issues, merge requests and commits; Ave asks for the token again and passes it as GITLAB_PERSONAL_ACCESS_TOKEN.",
-      "latest": "2026.10.25",
+      "latest": "2026.12.26",
       "versions": [
+        {
+          "version": "2026.12.26",
+          "commit": "f0af777f7b18f0172047b7761a1b862afe9dfe17",
+          "minAppVersion": "0.14.0",
+          "publishedAt": "2026-12-26T02:28:59Z"
+        },
         {
           "version": "2026.10.25",
           "commit": "e358f0c24926d1a43d23f2f797d573b13bf77045",
@@ -1648,8 +1662,14 @@
       "path": "mcp/notion-mcp",
       "displayName": "Notion MCP",
       "description": "Adds Notion's self-hosted MCP server for searching, reading, and updating Notion workspace content with an integration token. Notion no longer actively maintains this server and recommends its hosted, OAuth-based Notion MCP.",
-      "latest": "2.5.2",
+      "latest": "2.7.0",
       "versions": [
+        {
+          "version": "2.7.0",
+          "commit": "f0af777f7b18f0172047b7761a1b862afe9dfe17",
+          "minAppVersion": "0.14.0",
+          "publishedAt": "2026-12-26T02:28:59Z"
+        },
         {
           "version": "2.5.2",
           "commit": "d5c7a872535a872a3483b2c132521b61ec835ea5",
@@ -1700,8 +1720,14 @@
       "path": "mcp/playwright-mcp",
       "displayName": "Playwright MCP",
       "description": "Adds Microsoft Playwright MCP for local browser automation through a stdio subprocess. No LLM API key is required.",
-      "latest": "0.0.83",
+      "latest": "0.0.88",
       "versions": [
+        {
+          "version": "0.0.88",
+          "commit": "f0af777f7b18f0172047b7761a1b862afe9dfe17",
+          "minAppVersion": "0.14.0",
+          "publishedAt": "2026-12-26T02:28:59Z"
+        },
         {
           "version": "0.0.83",
           "commit": "d5c7a872535a872a3483b2c132521b61ec835ea5",
@@ -1722,8 +1748,14 @@
       "path": "mcp/postgres-mcp",
       "displayName": "PostgreSQL MCP",
       "description": "Adds Google's MCP Toolbox for Databases with its prebuilt PostgreSQL tools for schema inspection, SQL queries, and health and performance views. Sessions start with default_transaction_read_only on, so writes fail by default; this is a session default that SQL can turn off, not a permission boundary, so connect with a read-only database role. Ave asks for the database password as a secret: passwordless trust or peer logins are not supported, and a password with YAML-special characters ({, *, a colon followed by a space, or a space followed by #) can break or truncate Toolbox's config. From 1.15.0 it replaces the archived reference server: set POSTGRES_HOST, POSTGRES_PORT, POSTGRES_DATABASE and POSTGRES_USER instead of a connection URL. Toolbox ships no Linux arm64 build.",
-      "latest": "1.15.0",
+      "latest": "1.21.0",
       "versions": [
+        {
+          "version": "1.21.0",
+          "commit": "f0af777f7b18f0172047b7761a1b862afe9dfe17",
+          "minAppVersion": "0.14.0",
+          "publishedAt": "2026-12-26T02:28:59Z"
+        },
         {
           "version": "1.15.0",
           "commit": "e358f0c24926d1a43d23f2f797d573b13bf77045",
@@ -1740,28 +1772,18 @@
     },
     {
       "kind": "mcp",
-      "name": "puppeteer-mcp",
-      "path": "mcp/puppeteer-mcp",
-      "displayName": "Puppeteer MCP",
-      "description": "Adds the official Puppeteer MCP server for browser automation and page inspection.",
-      "latest": "2025.5.13",
-      "versions": [
-        {
-          "version": "2025.5.13",
-          "commit": "5071dd04c2c46e6e7c10dc4ef9bb811a7126faac",
-          "minAppVersion": "0.14.0",
-          "publishedAt": "2026-10-15T09:49:59Z"
-        }
-      ]
-    },
-    {
-      "kind": "mcp",
       "name": "redis-mcp",
       "path": "mcp/redis-mcp",
       "displayName": "Redis MCP",
-      "description": "Adds the Redis MCP server for interacting with Redis key-value stores.",
-      "latest": "2025.4.26",
+      "description": "Adds Redis's own MCP server for strings, hashes, lists, sets, sorted sets, streams, JSON, publish and subscribe, and vector search. It can change and delete data. From 2026.12.26 it replaces the archived reference Redis server, which had four tools. Set the server address with --host and --port in the server's arguments, and the password, if there is one, as REDIS_PWD in its settings. search_redis_documents sends its question to redis.io.",
+      "latest": "2026.12.26",
       "versions": [
+        {
+          "version": "2026.12.26",
+          "commit": "eceb5c82cdd4b420dc8d8944d5304d1d0169d342",
+          "minAppVersion": "0.14.0",
+          "publishedAt": "2026-12-26T00:44:19Z"
+        },
         {
           "version": "2025.4.26",
           "commit": "5071dd04c2c46e6e7c10dc4ef9bb811a7126faac",
@@ -1776,8 +1798,14 @@
       "path": "mcp/sequential-thinking-mcp",
       "displayName": "Sequential Thinking MCP",
       "description": "Adds the Sequential Thinking MCP server for structured, reflective multi-step problem solving.",
-      "latest": "2025.12.19",
+      "latest": "2026.12.26",
       "versions": [
+        {
+          "version": "2026.12.26",
+          "commit": "f0af777f7b18f0172047b7761a1b862afe9dfe17",
+          "minAppVersion": "0.14.0",
+          "publishedAt": "2026-12-26T02:28:59Z"
+        },
         {
           "version": "2025.12.19",
           "commit": "5071dd04c2c46e6e7c10dc4ef9bb811a7126faac",
@@ -1814,8 +1842,14 @@
       "path": "mcp/sqlite-mcp",
       "displayName": "SQLite MCP",
       "description": "Adds Google's MCP Toolbox for Databases with its prebuilt SQLite tools (execute_sql, list_tables) for local database querying and analysis. The database is ave.sqlite in the package's data folder. From 2026.10.25 it replaces the archived reference SQLite server and keeps the same file, so existing data stays. Toolbox ships no Linux arm64 build.",
-      "latest": "2026.10.25",
+      "latest": "2026.12.26",
       "versions": [
+        {
+          "version": "2026.12.26",
+          "commit": "f0af777f7b18f0172047b7761a1b862afe9dfe17",
+          "minAppVersion": "0.14.0",
+          "publishedAt": "2026-12-26T02:28:59Z"
+        },
         {
           "version": "2026.10.25",
           "commit": "d5c7a872535a872a3483b2c132521b61ec835ea5",
@@ -1852,8 +1886,14 @@
       "path": "mcp/supabase-mcp",
       "displayName": "Supabase MCP",
       "description": "Adds the Supabase MCP server for project, database, migration, branch, and log workflows.",
-      "latest": "0.8.2",
+      "latest": "0.22.0",
       "versions": [
+        {
+          "version": "0.22.0",
+          "commit": "f0af777f7b18f0172047b7761a1b862afe9dfe17",
+          "minAppVersion": "0.14.0",
+          "publishedAt": "2026-12-26T02:28:59Z"
+        },
         {
           "version": "0.8.2",
           "commit": "5071dd04c2c46e6e7c10dc4ef9bb811a7126faac",
