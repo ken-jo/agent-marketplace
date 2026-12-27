@@ -89,9 +89,9 @@ function packageEntry(dir, descriptor, versions) {
  * hand-edited entry (a lower version, another sha256, wider authority) would
  * pass every check while the app refuses the install.
  */
-function keptEntryProblems(dir, kind, subject, version) {
+function keptEntryProblems(dir, kind, subject, version, inHistory) {
   const at = `${subject}@${version.version}`;
-  if (!isAncestor(version.commit)) {
+  if (!inHistory(version.commit)) {
     return [`${at}: ${version.commit} is not in this branch's history; merge pull requests with a merge commit`];
   }
   const paths = contentPaths(dir, kind);
@@ -177,8 +177,20 @@ function repinVersions(previous, repins, base) {
 }
 
 /** The index the descriptors and `previous` imply, and why it could not be made. */
-export function generateIndex(previous, { pinVersions = false, repins = [], base } = {}) {
+export function generateIndex(previous, { pinVersions = false, repins = [], base, check = false } = {}) {
   if (repins.length) previous = repinVersions(previous, repins, base);
+  // A single check often visits hundreds of packages published together. Only
+  // share successful ancestry checks for full commit IDs against this exact tip.
+  const currentHead = () => git(["rev-parse", "--verify", "HEAD^{commit}"]).trim();
+  const head = check && !pinVersions && !repins.length ? currentHead() : undefined;
+  const verified = new Set();
+  const inHistory = (commit) => {
+    if (!head || typeof commit !== "string" || !/^[0-9a-f]{40}$/u.test(commit)) return isAncestor(commit);
+    if (verified.has(commit)) return true;
+    if (!isAncestor(commit, head)) return false;
+    verified.add(commit);
+    return true;
+  };
   const problems = [];
   const before = new Map(previous.packages.map((entry) => [`${entry.kind}/${entry.name}`, entry]));
   const found = new Set();
@@ -210,7 +222,7 @@ export function generateIndex(previous, { pinVersions = false, repins = [], base
       continue;
     }
     const versions = [...(prior?.versions ?? [])];
-    for (const version of versions) problems.push(...keptEntryProblems(dir, descriptor.kind, subject, version));
+    for (const version of versions) problems.push(...keptEntryProblems(dir, descriptor.kind, subject, version, inHistory));
     const listed = versions.find((v) => v.version === descriptor.version);
     if (listed) {
       if (uncommitted(paths) || (!sameAt(listed.commit, "HEAD", paths) && !descriptorOnlyMigration(dir, descriptor.kind, listed.commit))) {
@@ -242,6 +254,7 @@ export function generateIndex(previous, { pinVersions = false, repins = [], base
     }
   }
   packages.sort((a, b) => KIND_ORDER.indexOf(a.kind) - KIND_ORDER.indexOf(b.kind) || a.name.localeCompare(b.name));
+  if (head && currentHead() !== head) problems.push("HEAD changed while checking the index; run the check again");
   const { packages: _previousPackages, ...root } = previous;
   return { index: { ...root, schemaVersion: 2, packages }, problems };
 }
@@ -253,11 +266,12 @@ export function serialize(index) {
 if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   const committed = readFileSync(join(ROOT, INDEX_PATH), "utf8");
   const args = process.argv.slice(2);
+  const check = args.includes("--check");
   const repins = args.flatMap((arg, at) => arg === "--repin" ? [args[at + 1]] : []);
   const base = args[args.indexOf("--base") + 1];
   let generated;
   try {
-    generated = generateIndex(JSON.parse(committed), { pinVersions: args.includes("--pin-versions"), repins, base: args.includes("--base") ? base : undefined });
+    generated = generateIndex(JSON.parse(committed), { pinVersions: args.includes("--pin-versions"), repins, base: args.includes("--base") ? base : undefined, check });
   } catch (error) {
     console.error(error.message);
     process.exit(1);
@@ -266,7 +280,7 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
   for (const problem of problems) console.error(problem);
   if (problems.length > 0) process.exit(1);
   const text = serialize(index);
-  if (process.argv.includes("--check")) {
+  if (check) {
     if (text !== committed) {
       console.error(`${INDEX_PATH} is not what the descriptors generate; run \`bun run index\` and commit the result`);
       process.exit(1);
