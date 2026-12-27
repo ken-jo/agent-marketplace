@@ -1498,22 +1498,6 @@
     },
     {
       "kind": "mcp",
-      "name": "google-maps-mcp",
-      "path": "mcp/google-maps-mcp",
-      "displayName": "Google Maps MCP",
-      "description": "Adds the official Google Maps MCP server for geocoding, places, directions, and distance data.",
-      "latest": "0.6.3",
-      "versions": [
-        {
-          "version": "0.6.3",
-          "commit": "5071dd04c2c46e6e7c10dc4ef9bb811a7126faac",
-          "minAppVersion": "0.14.0",
-          "publishedAt": "2026-10-15T09:49:59Z"
-        }
-      ]
-    },
-    {
-      "kind": "mcp",
       "name": "google-workspace-mcp",
       "path": "mcp/google-workspace-mcp",
       "displayName": "Google Workspace MCP",
