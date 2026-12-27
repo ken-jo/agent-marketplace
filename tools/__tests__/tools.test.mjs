@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { checkMarketplaceRepository } from "../vendor/marketplace-check.js";
 import { requiredHostProtocol, workingTree } from "../repo.mjs";
 
@@ -75,7 +75,7 @@ function repo() {
   };
   /** Run `body` as a module with the tools module `script`'s exports in scope as `m`, against this repository. */
   const evaluate = (script, body) => spawnSync("node", ["--input-type=module", "-e",
-    `const m = await import(${JSON.stringify(installed(script))}); ${body}`,
+    `const m = await import(${JSON.stringify(pathToFileURL(installed(script)).href)}); ${body}`,
   ], { env: { ...process.env, MARKETPLACE_ROOT: root }, encoding: "utf8" });
   const index = () => JSON.parse(readFileSync(join(root, "marketplace.json"), "utf8"));
   /** Evaluate `expression` with the tools module `script`'s exports in scope as `m`, against this repository. */
@@ -103,6 +103,55 @@ function withMeetingNotesKit(r) {
 }
 
 describe("index generation", () => {
+  it("shares ancestry only within one check and still verifies each package at its pin", () => {
+    const r = repo();
+    for (const name of ["review", "write"]) {
+      r.write(`skills/${name}/ave-package.json`, { ...skill("1.0.0"), name });
+    }
+    const pin = r.commit("publish both skills");
+    assert.equal(r.tool("index.mjs").status, 0);
+    const tip = r.commit("index");
+    const trace = join(r.root, "trace.log");
+    const result = r.evaluate("index.mjs", `
+      process.env.GIT_TRACE = ${JSON.stringify(trace)};
+      const previous = ${JSON.stringify(r.index())};
+      const check = () => m.generateIndex(previous, { check: true }).problems;
+      const first = check();
+      m.generateIndex(previous);
+      previous.packages[1].versions[0].minAppVersion = "9.9.9";
+      const second = check();
+      for (const entry of previous.packages) entry.versions[0].commit = "HEAD";
+      check();
+      console.log(JSON.stringify([first, second]));
+    `);
+    assert.equal(result.status, 0, result.stderr);
+    const [first, second] = JSON.parse(result.stdout);
+    assert.deepEqual(first, []);
+    assert.match(second.join("\n"), /skill\/write@1\.0\.0: minAppVersion differs/u);
+    const lines = readFileSync(trace, "utf8").split("\n");
+    const calls = (from, to) => lines.filter((line) => line.includes(`merge-base --is-ancestor ${from} ${to}`)).length;
+    assert.equal(calls(pin, tip), 2, "one per check");
+    assert.equal(calls(pin, "HEAD"), 2, "publishing checks both packages");
+    assert.equal(calls("HEAD", "HEAD"), 2, "mutable references are never shared");
+  });
+
+  it("rejects a check when HEAD moves between reading the index and finishing it", () => {
+    const r = repo();
+    const first = r.commit("first");
+    r.write("README.md", "second");
+    r.commit("second");
+    const result = r.evaluate("index.mjs", `
+      const { execFileSync } = await import("node:child_process");
+      const previous = { get packages() {
+        execFileSync("git", ["-C", process.env.MARKETPLACE_ROOT, "update-ref", "HEAD", "${first}"]);
+        return [];
+      }};
+      console.log(JSON.stringify(m.generateIndex(previous, { check: true }).problems));
+    `);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /HEAD changed/u);
+  });
+
   it("retires only the explicit historical theme kind", () => {
     const r = repo();
     r.write("marketplace.json", { schemaVersion: 2, name: "ave", displayName: "Ave Official", packages: [{ kind: "theme", name: "old", path: "themes/old", versions: [{ version: "1.0.0", commit: "a".repeat(40) }] }] });
