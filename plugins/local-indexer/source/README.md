@@ -1,6 +1,6 @@
 # @ave/plugin-local-indexer
 
-Local document indexing and BM25/vector hybrid search for Ave 0.14.2 or newer, using host protocol 5.
+Local document indexing and BM25/vector hybrid search for Ave 0.17.4 or newer, using host protocol 5. Version 0.8.8 relies on Ave restarting the retained worker if a Windows update stops it and then fails.
 
 The extension runs as an MCP stdio server with a secondary MCP Apps sidebar at `ui://local-indexer/control`. Add folders, preview supported files, start or cancel scans, inspect warnings and documents, and toggle image captioning from that sidebar. Questions stage a composer draft for the user to send.
 

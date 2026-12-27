@@ -2,6 +2,7 @@
 
 ## [0.8.8] - Unreleased
 
+- Requires Ave 0.17.4 or newer for worker recovery after a refused Windows update.
 - Confirming the folder preview starts a scan of the newly added folders. Duplicate and refused folders are skipped.
 - After a scan the folder cards show the whole folder again, even when the scan processed only one new file.
 - A normal worker stop during quit or update no longer triggers a warning. A refused update can restart the kept version through Ave's publication hook.
