@@ -2,28 +2,29 @@
   "schemaVersion": 2,
   "kind": "mcp",
   "name": "brave-search-mcp",
-  "version": "0.6.3",
+  "version": "2.2.0",
   "minAppVersion": "0.14.0",
   "displayName": "Brave Search MCP",
-  "description": "Adds the Brave Search MCP server for web and local search through the Brave Search API.",
+  "description": "Adds Brave's own MCP server for web, local, place, image, video and news search, and for page text prepared for a model, through the Brave Search API. All its tools only read. From 2.2.0 it replaces the archived reference Brave Search server: Ave asks for the API key again. The two tools that need a separate Brave plan, brave_answers and brave_summarizer, are off; to use them, change BRAVE_MCP_DISABLED_TOOLS in the server's settings.",
   "author": {
-    "name": "Model Context Protocol",
-    "url": "https://github.com/modelcontextprotocol/servers/tree/main/src/brave-search"
+    "name": "Brave",
+    "url": "https://github.com/brave/brave-search-mcp-server"
   },
   "license": "MIT",
-  "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/brave-search",
+  "homepage": "https://github.com/brave/brave-search-mcp-server",
   "payload": {
     "server": {
       "transport": "stdio",
       "command": "npx",
       "args": [
         "-y",
-        "@modelcontextprotocol/server-brave-search@0.6.2"
+        "@brave/brave-search-mcp-server@2.2.0"
       ],
       "env": {
-        "BRAVE_API_KEY": ""
+        "BRAVE_MCP_DISABLED_TOOLS": "brave_answers brave_summarizer"
       },
-      "auth": "none"
+      "auth": "api-key",
+      "apiKeyEnv": "BRAVE_API_KEY"
     }
   }
 }

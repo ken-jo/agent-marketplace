@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "kind": "mcp",
   "name": "context7-mcp",
-  "version": "2.2.6",
+  "version": "4.9.15",
   "minAppVersion": "0.14.0",
   "displayName": "Context7 MCP",
   "description": "Adds Context7 documentation lookup as an MCP server for current, version-specific library guidance.",
@@ -18,7 +18,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "@upstash/context7-mcp@2.2.5"
+        "@upstash/context7-mcp@4.9.15"
       ],
       "auth": "none"
     }

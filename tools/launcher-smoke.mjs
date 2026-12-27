@@ -231,16 +231,30 @@ export async function start(name, server, startMs = START_MS) {
   return { ...result, log };
 }
 
-export async function main(argv, { startServer = start, windows = WINDOWS, expected = JSON.parse(readFileSync(join(ROOT, EXPECTED_PATH), "utf8")) } = {}) {
+/** `run`, with a signal ending the server that is running; the listeners go when it is over. */
+async function stoppedBySignals(run) {
+  const listeners = [["SIGINT", 130], ["SIGTERM", 143]].map(([signal, code]) => [signal, () => {
+    if (running) stop(running);
+    process.exit(code);
+  }]);
+  for (const [signal, listener] of listeners) process.once(signal, listener);
+  try { return await run(); }
+  finally { for (const [signal, listener] of listeners) process.removeListener(signal, listener); }
+}
+
+export const main = (argv, options) => stoppedBySignals(() => check(argv, options));
+
+async function check(argv, {
+  startServer = start,
+  windows = WINDOWS,
+  expected = JSON.parse(readFileSync(join(ROOT, EXPECTED_PATH), "utf8")),
+  save = (text) => writeFileSync(join(ROOT, EXPECTED_PATH), text),
+} = {}) {
   const write = argv.includes("--write");
   const chosen = argv.filter((arg) => arg !== "--write");
-  for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143]]) {
-    process.once(signal, () => { if (running) stop(running); process.exit(code); });
-  }
   const servers = launcherServers();
   const unknown = chosen.filter((name) => !servers[name]);
   if (unknown.length > 0) throw new Error(`Not an npx or uvx package: ${unknown.join(", ")}`);
-  const file = join(ROOT, EXPECTED_PATH);
   const skips = new Map(Object.keys(servers).map((name) => [name, windowsSkip(name, expected[name])]));
   const skipped = [];
   let failed = 0;
@@ -275,7 +289,7 @@ export async function main(argv, { startServer = start, windows = WINDOWS, expec
   }
   if (write) {
     const names = Object.keys(servers).filter((name) => expected[name]);
-    writeFileSync(file, `${JSON.stringify(Object.fromEntries(names.map((name) => [name, expected[name]])), null, 2)}\n`);
+    save(`${JSON.stringify(Object.fromEntries(names.map((name) => [name, expected[name]])), null, 2)}\n`);
   }
   if (skipped.length > 0) {
     console.log(`${skipped.length} package(s) skipped, not checked`);
