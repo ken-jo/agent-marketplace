@@ -145,6 +145,23 @@ test("a server gets its data folder but none of the caller's variables, and ever
   } finally { delete process.env.LAUNCHER_TEST_TOKEN; }
 });
 
+test("Memory MCP uses its own data file and tells existing users when to defer the update", async () => {
+  const descriptor = JSON.parse(readFileSync(join(ROOT, "mcp/memory-mcp/ave-package.json"), "utf8"));
+  const { env } = descriptor.payload.server;
+  assert.deepEqual(env, { MEMORY_FILE_PATH: "$DATA_DIR/memory.jsonl" });
+  assert.match(descriptor.description, /before updating/i);
+  assert.match(descriptor.description, /empty/i);
+  const probe = `
+    const path = require("node:path");
+    const file = process.env.MEMORY_FILE_PATH;
+    require("node:assert/strict").equal(path.resolve(file), path.join(process.argv[1], "memory.jsonl"));
+    require("node:fs").writeFileSync(file, "sample", { flag: "wx" });
+    process.env.DATA = path.dirname(file);
+  `;
+  const result = await start("made-up", { command: process.execPath, args: ["-e", probe + SERVER, "$DATA_DIR"], env });
+  assert.deepEqual(result, { tools: { first: "|", true_true_: "|" }, log: "", exited: false, timedOut: false });
+});
+
 test("a server that ends or hangs fails with its output", async () => {
   const ended = await start("made-up", { command: process.execPath, args: ["-e", "console.error('no module'); process.exitCode = 3"] });
   assert.deepEqual(ended, { failure: "initialize: exited with code 3", log: "no module\n", exited: true, timedOut: false });
