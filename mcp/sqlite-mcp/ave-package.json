@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "kind": "mcp",
   "name": "sqlite-mcp",
-  "version": "2026.10.25",
+  "version": "2026.12.26",
   "minAppVersion": "0.14.0",
   "displayName": "SQLite MCP",
   "description": "Adds Google's MCP Toolbox for Databases with its prebuilt SQLite tools (execute_sql, list_tables) for local database querying and analysis. The database is ave.sqlite in the package's data folder. From 2026.10.25 it replaces the archived reference SQLite server and keeps the same file, so existing data stays. Toolbox ships no Linux arm64 build.",
@@ -18,7 +18,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "@toolbox-sdk/server@1.15.0",
+        "@toolbox-sdk/server@1.21.0",
         "--prebuilt=sqlite",
         "--stdio"
       ],
