@@ -5,7 +5,8 @@ import { pluginAuthority, compareVersions } from "../repo.mjs";
 
 // Exercise the real official manifests and descriptors, not synthetic packages.
 // Release bytes are independently checked by release.mjs verify.
-for (const name of ["hello-world", "local-indexer", "meeting"]) {
+const minimumVersions = { "hello-world": "0.16.0", "local-indexer": "0.17.4", meeting: "0.17.0" };
+for (const [name, minimumVersion] of Object.entries(minimumVersions)) {
   test(`${name}: the protocol-5 source is ready for a later release pin`, () => {
     const read = (path) => JSON.parse(readFileSync(new URL(`../../plugins/${name}/${path}`, import.meta.url), "utf8"));
     const descriptor = read("ave-package.json");
@@ -15,7 +16,7 @@ for (const name of ["hello-world", "local-indexer", "meeting"]) {
     assert.equal(problems, undefined);
     assert.equal(pkg.version, source.version);
     assert.equal(hostProtocol, "5");
-    assert.equal(minAppVersion, name === "meeting" ? "0.17.0" : "0.16.0");
+    assert.equal(minAppVersion, minimumVersion);
     if (name === "meeting") {
       const declared = source.extensions["ai.agent-connector.ave"].runtimeDependencies;
       assert.equal(declared[0].id, "ffmpeg");

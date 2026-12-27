@@ -109,6 +109,7 @@ function makeContext(hostRoot: string) {
     log: vi.fn(),
     hostApi: {
       listApprovedDirectoryReads: vi.fn(async (): Promise<readonly string[] | null> => null),
+      resolveMappedDriveRoot: vi.fn(async () => null),
       addTask: vi.fn(),
       saveNote: vi.fn(),
       config: {

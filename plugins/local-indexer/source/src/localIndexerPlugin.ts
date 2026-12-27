@@ -11,7 +11,7 @@ import type {
   PluginWorkerExitInfo,
 } from "./types.js";
 import { EgressBroker } from "./egressBroker.js";
-import { errorLogFields, WorkerClient, type WorkerRuntimeInfo } from "./workerClient.js";
+import { errorLogFields, WorkerCallError, WorkerClient, type WorkerRuntimeInfo } from "./workerClient.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -176,7 +176,11 @@ export class LocalIndexerPlugin {
         signal: AbortSignal.timeout(this.options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS),
       });
     } catch (err) {
-      this.options.onDiagnostic?.("warn", "local_indexer.worker.shutdown_failed", errorLogFields(err));
+      // Ave may close the worker before its shutdown acknowledgement arrives.
+      // Other errors, including a store close failure or a timeout, still matter.
+      if (!(err instanceof WorkerCallError && err.code === "worker-incarnation-ended" && this.lastExit?.reason === "stopped")) {
+        this.options.onDiagnostic?.("warn", "local_indexer.worker.shutdown_failed", errorLogFields(err));
+      }
     }
     this.workerClient.attach(null);
     try {
@@ -490,6 +494,9 @@ export class LocalIndexerPlugin {
       this.flushWorkerStderr();
       this.workerHandle = null;
       this.workerClient.attach(null);
+      // A host stop is expected when quitting or retiring this version for an
+      // update. Ave republishes the kept version if the update is refused.
+      if (info.reason === "stopped") return;
       this.options.onDiagnostic?.("warn", "local_indexer.worker.exited", {
         reason: info.reason,
         code: info.code ?? null,

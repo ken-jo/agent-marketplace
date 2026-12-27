@@ -1971,6 +1971,11 @@ export default async function createPlugin(context: PluginRuntimeContext) {
   });
 
   let folderSummaryVersion = 0;
+  // Single-folder refreshes use the existing incremental worker path, outside scanOnce.
+  let refresh: { progress: ScanProgressSnapshot; canceled: boolean; folder?: string } | undefined;
+  function assertNoRunningRefresh() {
+    if (refresh?.progress.status === "running") throw new Error("A folder refresh is already running");
+  }
   const folderSummaryCache = new Map<
     string,
     { summary: FolderIndexSummary; cachedAt: number; version: number }
@@ -2056,6 +2061,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       }
     };
     indexer.onScanProgress = (snapshot: ScanProgressSnapshot) => {
+      if (refresh?.progress.status !== "running") refresh = undefined;
       changes.publish("index.scan.progress", snapshot);
     };
   };
@@ -3509,9 +3515,11 @@ export default async function createPlugin(context: PluginRuntimeContext) {
     }
     if (started && plugin.isRunning) return;
     if (started && !plugin.isRunning) {
-      console.error("warn", "local_indexer.worker_restart_required", {
-        reason: "started flag set but worker process is not running",
-      });
+      if (plugin.getLastWorkerExit()?.reason !== "stopped") {
+        console.error("warn", "local_indexer.worker_restart_required", {
+          reason: "started flag set but worker process is not running",
+        });
+      }
       started = false;
     }
     startingPromise = (async () => {
@@ -3704,6 +3712,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         onFolderSet?: (set: { source: FolderSource; folders: string[] }) => void;
       } = {}) => {
         assertGrantLookup();
+        assertNoRunningRefresh();
         clearRecentIndexWarnings();
         changes.publish("warnings.cleared", {});
         _surfacedWarningKeys.clear();
@@ -4134,6 +4143,8 @@ export default async function createPlugin(context: PluginRuntimeContext) {
           scanning: foldersToScan.length,
         });
 
+        // A refresh can start during the asynchronous provider and folder checks.
+        assertNoRunningRefresh();
         const res = await autoIndexer.scanOnce(foldersToScan);
         invalidateFolderSummaryCache();
         console.error("info", "index_scan.complete", {
@@ -4180,8 +4191,14 @@ export default async function createPlugin(context: PluginRuntimeContext) {
       },
 
       index_scan_cancel: async () => {
-        await ensureStarted();
-        const canceled = autoIndexer.cancelScan();
+        let canceled: boolean;
+        if (refresh?.progress.status === "running") {
+          canceled = !refresh.canceled;
+          refresh.canceled = true;
+        } else {
+          await ensureStarted();
+          canceled = autoIndexer.cancelScan();
+        }
         return {
           canceled,
           message: canceled
@@ -4192,8 +4209,13 @@ export default async function createPlugin(context: PluginRuntimeContext) {
 
       index_scan_status: async () => {
         await ensureStarted();
+        const progress = refresh ? { ...refresh.progress } : autoIndexer.getScanProgress();
+        if (refresh?.folder) {
+          const { total, processed, indexed, failed } = progress;
+          progress.byFolder = { [refresh.folder]: { total, processed, indexed, failed } };
+        }
         return {
-          ...autoIndexer.getScanProgress(),
+          ...progress,
           warnings: recentIndexWarnings.map((warning) => ({ ...warning })),
           indexMigration: indexMigrationStatus ? { ...indexMigrationStatus } : null,
         };
@@ -4501,7 +4523,7 @@ export default async function createPlugin(context: PluginRuntimeContext) {
         return { folders: allFolders, summaries, purged: totalPurged };
       },
 
-      index_refresh_folder: async (payload?: unknown) => {
+      index_refresh_folder: async (payload: unknown, run: NonNullable<typeof refresh>) => {
         const p = (payload ?? {}) as { folder?: string };
         if (!p.folder) throw new Error("folder path is required");
         const folder = resolveFolderArgument(p.folder, userHome);
@@ -4525,8 +4547,14 @@ export default async function createPlugin(context: PluginRuntimeContext) {
 
         let indexed = 0;
         let failed = 0;
+        const { progress } = run;
+        run.folder = folder;
+        progress.total = refreshTargets.length;
         for (const target of refreshTargets) {
+          if (run.canceled) break;
           if (teardownPromise) throw new Error("Local Indexer runtime is stopping or stopped");
+          progress.currentPath = target.filePath;
+          changes.publish("index.scan.progress");
           try {
             const docId = await plugin.indexDocument(
               target.filePath,
@@ -4539,8 +4567,10 @@ export default async function createPlugin(context: PluginRuntimeContext) {
             if (refusal) throw refusal;
             failed += 1;
           }
+          Object.assign(progress, { indexed, failed, processed: indexed + failed });
         }
 
+        if (run.canceled) return { folder, indexed, failed, canceled: true, message: "스캔이 중단되었습니다." };
         const removedDocs = await removeIndexedDocumentsForPaths(orphanPaths);
         for (const filePath of orphanPaths) {
           await Promise.all(indexStateStores.map((store) => store.removeEntry(filePath)));
@@ -5199,7 +5229,6 @@ export default async function createPlugin(context: PluginRuntimeContext) {
     async stop() {
       changes.close();
       await teardown();
-      console.error("local-indexer plugin stopped");
     },
 
     handlers: {
@@ -5214,7 +5243,27 @@ export default async function createPlugin(context: PluginRuntimeContext) {
           return folderOperationResult(() => handlerImpls.document_index_scan(payload));
         }
         if (typeof p.folder === "string" && p.folder.length > 0) {
-          return folderOperationResult(() => handlerImpls.index_refresh_folder(payload));
+          assertNoRunningRefresh();
+          if (autoIndexer.getScanProgress().status === "running") {
+            throw new Error("A scan is already running");
+          }
+          const progress: ScanProgressSnapshot = { status: "running", total: 0, processed: 0, indexed: 0, failed: 0 };
+          const run = { progress, canceled: false };
+          refresh = run;
+          changes.publish("index.scan.progress");
+          return folderOperationResult(async () => {
+            try {
+              const result = await handlerImpls.index_refresh_folder(payload, run);
+              progress.status = run.canceled ? "canceled" : result.failed ? "failed" : "done";
+              return run.canceled ? { ...result, canceled: true, message: "스캔이 중단되었습니다." } : result;
+            } catch (error) {
+              progress.status = "failed";
+              throw error;
+            } finally {
+              delete progress.currentPath;
+              changes.publish("index.scan.completed");
+            }
+          });
         }
         return folderOperationResult(async () => {
           const result = await handlerImpls.index_scan();

@@ -313,6 +313,7 @@ vi.mock("../src/localIndexerPlugin.js", async (importOriginal) => {
       localIndexerPluginInstances.push(this);
     }
     get isRunning() { return this.started; }
+    getLastWorkerExit() { return null; }
     getWorkerClient() {
       return {
         legacyIndexManifest: legacyIndexManifestMock,
@@ -548,6 +549,8 @@ describe("hostPlugin createPlugin", () => {
       expect(listing.folders).toEqual([legacy, approved]);
       expect(listing.summaries[0]).toMatchObject({ status: "read_refused", code: "plugin-read-root-unapproved" });
       await expect(plugin.handlers.index_scan()).resolves.toMatchObject({ code: "plugin-read-root-unapproved" });
+      await expect(plugin.handlers.index_scan({ folder: legacy })).resolves.toMatchObject({ code: "plugin-read-root-unapproved" });
+      await expect(plugin.handlers.index_scan({ folder: approved })).resolves.toMatchObject({ folder: approved });
       await expect(plugin.handlers.index_folders_purge_orphans())
         .rejects.toMatchObject({ code: "plugin-read-root-unapproved" });
       expect(removeDocumentMock).not.toHaveBeenCalled();
@@ -1124,7 +1127,7 @@ describe("hostPlugin createPlugin", () => {
     expect(ctx.stderr).toHaveBeenCalledWith("local-indexer plugin started");
 
     await plugin.stop();
-    expect(ctx.stderr).toHaveBeenCalledWith("local-indexer plugin stopped");
+    expect(ctx.stderr).not.toHaveBeenCalledWith("local-indexer plugin stopped");
   });
 
   it("delivers scan invalidations through the app-only wait and releases it on stop", async () => {
@@ -2197,7 +2200,8 @@ describe("hostPlugin createPlugin", () => {
       await writeFile(join(docs, "Note.md"), "# note");
       const st = await stat(join(docs, "Note.md"));
       // As on a case-sensitive volume holding both Note.md and nOTE.MD.
-      lstatHook = (path, real) => (path.endsWith("nOTE.MD") ? { ...real, ino: Number(real.ino) + 1 } : real);
+      // NTFS file IDs can exceed the range where adding one changes a JS number.
+      lstatHook = (path, real) => (path.endsWith("nOTE.MD") ? { ...real, ino: Number(real.ino) === 1 ? 2 : 1 } : real);
       if ((await stat(join(docs, "nOTE.MD")).catch(() => null)) === null) await writeFile(join(docs, "nOTE.MD"), "# other");
       mockLegacyManifest = [{
         docId: "old-note", path: join(docs, "Note.md"), mtimeMs: Math.floor(st.mtimeMs),
@@ -2562,7 +2566,10 @@ describe("hostPlugin createPlugin", () => {
       expect(result.indexed).toBe(1);
       const wake = await waiting;
       const remaining = await plugin.handlers.index_wait_changes({ cursor: wake.cursor, waitMs: 0 });
-      expect([...wake.changes, ...remaining.changes]).toContainEqual({ kind: "index.document.updated" });
+      expect([...wake.changes, ...remaining.changes]).toEqual(expect.arrayContaining([
+        { kind: "index.document.updated" },
+        { kind: "index.scan.completed" },
+      ]));
     } finally { await plugin.stop(); }
   });
 
@@ -2714,6 +2721,22 @@ describe("hostPlugin createPlugin", () => {
     }
   });
 
+  it("starts one worker when a refused update republishes the kept version", async () => {
+    const { ctx, logs } = makeContext(hostRoot);
+    const plugin = await createPlugin(ctx);
+    try {
+      await plugin.onPublished();
+      const worker = localIndexerPluginInstances[0];
+      worker.started = false;
+      worker.getLastWorkerExit = () => ({ reason: "stopped", code: null, signal: null });
+      await Promise.all([plugin.onPublished(), plugin.handlers.index_scan_status()]);
+      expect(localIndexerStartMock).toHaveBeenCalledTimes(2);
+      expect(logs.some(([key]) => key === "warn:local_indexer.worker_restart_required")).toBe(false);
+    } finally {
+      await plugin.stop();
+    }
+  });
+
   it("restarts the worker when the started flag is stale but the process is gone", async () => {
     const { ctx, logs } = makeContext(hostRoot);
     const plugin = await createPlugin(ctx);
@@ -2769,6 +2792,9 @@ describe("hostPlugin createPlugin", () => {
     try {
       await plugin.onPublished?.();
       expect(localIndexerStartMock.mock.lastCall?.[0].allowedRoots).toContain(outsideOnly);
+      // The background warmup still writes through the junction. Wait until
+      // it finishes syncing the index before replacing the junction.
+      await vi.waitFor(() => expect(setAllowedRootsMock).toHaveBeenCalled());
       await rm(alias);
       await symlink(data, alias, linkType);
       localIndexerPluginInstances[0].started = false;
@@ -3021,6 +3047,54 @@ describe("hostPlugin createPlugin", () => {
     expect(indexDocumentMock).not.toHaveBeenCalled();
   });
 
+  it("refreshes each newly added root without touching a previously registered root", async () => {
+    const home = fixtureUserHome(hostRoot);
+    const existing = join(home, "docs");
+    const first = join(home, "first");
+    const second = join(home, "second");
+    for (const folder of [existing, first, second]) {
+      await mkdir(folder, { recursive: true });
+      await writeFile(join(folder, "note.md"), "file");
+    }
+    const { ctx } = makeContext(hostRoot, { scanFolders: [existing] });
+    const plugin = await createPlugin(ctx);
+    try {
+      await plugin.onPublished();
+      const { added } = await plugin.handlers.index_folders({ action: "add", folders: [first, existing, second] });
+      expect(added).toEqual([first, second]);
+      for (const folder of added) {
+        await expect(plugin.handlers.index_scan({ folder })).resolves.toMatchObject({ folder, indexed: 1, failed: 0 });
+      }
+      expect(indexDocumentMock.mock.calls.map(([path]) => path)).toEqual(added.map((folder) => join(folder, "note.md")));
+      await expect(plugin.handlers.index_scan({ folder: join(home, "unknown") })).rejects.toThrow(/not registered/);
+    } finally {
+      await plugin.stop();
+    }
+  });
+
+  it("cancels a single-folder refresh before indexing the next file", async () => {
+    const folder = join(fixtureUserHome(hostRoot), "docs");
+    await mkdir(folder, { recursive: true });
+    for (const name of ["a.md", "b.md"]) await writeFile(join(folder, name), "file");
+    const { ctx } = makeContext(hostRoot, { scanFolders: [folder] });
+    const plugin = await createPlugin(ctx);
+    try {
+      await plugin.onPublished();
+      indexDocumentMock.mockImplementationOnce(async () => {
+        await plugin.handlers.index_scan_cancel();
+        return "d1";
+      });
+      await expect(plugin.handlers.index_scan({ folder })).resolves.toMatchObject({ canceled: true, indexed: 1 });
+      expect(indexDocumentMock).toHaveBeenCalledTimes(1);
+      await expect(plugin.handlers.index_scan_status()).resolves.toMatchObject({
+        status: "canceled", total: 2, processed: 1,
+        byFolder: { [folder]: { total: 2, processed: 1, indexed: 1, failed: 0 } },
+      });
+    } finally {
+      await plugin.stop();
+    }
+  });
+
   it("index_folders dispatch: default lists, unknown action throws", async () => {
     const { ctx } = makeContext(hostRoot, { scanFolders: ["docs"] });
     const plugin = await createPlugin(ctx);
@@ -3262,7 +3336,7 @@ describe("hostPlugin createPlugin", () => {
   });
 
   it("index_preview_folder aggregates indexable files by extension", async () => {
-    const folder = join(hostRoot, "preview-target");
+    const folder = join(fixtureUserHome(hostRoot), "preview-target");
     await mkdir(folder, { recursive: true });
     await writeFile(join(folder, "a.pdf"), "x", "utf-8");
     await writeFile(join(folder, "b.pdf"), "y", "utf-8");
@@ -3302,8 +3376,8 @@ describe("hostPlugin createPlugin", () => {
   });
 
   it.each([false, true])("index_preview_folder bounds nested traversal, including hidden entries (%s)", async (hidden) => {
-    const folder = join(hostRoot, "bounded-preview");
-    await mkdir(folder);
+    const folder = join(fixtureUserHome(hostRoot), "bounded-preview");
+    await mkdir(folder, { recursive: true });
     // Nest the files so the budget must be shared across recursive calls.
     const nested = join(folder, "nested");
     await mkdir(nested);
@@ -3339,7 +3413,8 @@ describe("hostPlugin createPlugin", () => {
   });
 
   it("index_preview_folder returns error when path is a file, not a directory", async () => {
-    const filePath = join(hostRoot, "not-a-folder.pdf");
+    await mkdir(fixtureUserHome(hostRoot), { recursive: true });
+    const filePath = join(fixtureUserHome(hostRoot), "not-a-folder.pdf");
     await writeFile(filePath, "x", "utf-8");
 
     const { ctx } = makeContext(hostRoot);
@@ -4466,17 +4541,17 @@ describe("hostPlugin createPlugin", () => {
       mockDocuments = [
         ...Array.from({ length: 55 }, (_, i) => ({
           id: `e${i}`, doc_id: `e${i}`, doc_name: `e${i}.md`, doc_type: "md", type: "md",
-          path: `/tmp/embed-failed-${i}.md`, status: "indexed", content_state: "embed_failed",
+          path: join(hostRoot, `embed-failed-${i}.md`), status: "indexed", content_state: "embed_failed",
         })),
         { id: "ok", doc_id: "ok", doc_name: "ok.md", doc_type: "md", type: "md",
-          path: "/tmp/ok.md", status: "indexed", content_state: "ok" },
+          path: join(hostRoot, "ok.md"), status: "indexed", content_state: "ok" },
         { id: "f", doc_id: "f", doc_name: "f.md", doc_type: "md", type: "md",
-          path: "/tmp/failed.md", status: "failed", content_state: "embed_failed" },
+          path: join(hostRoot, "failed.md"), status: "failed", content_state: "embed_failed" },
       ] as typeof mockDocuments;
       reconcileMock.mockResolvedValue({
         checked: true,
         // One drifted document is also embed_failed: healed once.
-        drifted_docs: [{ doc_id: "d1", path: "/tmp/drift-1.md" }, { doc_id: "e0", path: "/tmp/embed-failed-0.md" }],
+        drifted_docs: [{ doc_id: "d1", path: join(hostRoot, "drift-1.md") }, { doc_id: "e0", path: join(hostRoot, "embed-failed-0.md") }],
         drifted_doc_count: 2,
         orphan_vectors_deleted: 0,
       });
@@ -4486,10 +4561,10 @@ describe("hostPlugin createPlugin", () => {
 
       await vi.waitFor(() => expect(reindexMock).toHaveBeenCalledTimes(50), { timeout: 3000 });
       const healed = reindexMock.mock.calls.map((c) => c[0]);
-      expect(healed.slice(0, 3)).toEqual(["/tmp/drift-1.md", "/tmp/embed-failed-0.md", "/tmp/embed-failed-1.md"]);
+      expect(healed.slice(0, 3)).toEqual(["drift-1.md", "embed-failed-0.md", "embed-failed-1.md"].map((name) => join(hostRoot, name)));
       expect(new Set(healed).size).toBe(50);
-      expect(healed).not.toContain("/tmp/ok.md");
-      expect(healed).not.toContain("/tmp/failed.md");
+      expect(healed).not.toContain(join(hostRoot, "ok.md"));
+      expect(healed).not.toContain(join(hostRoot, "failed.md"));
       // 1 drifted + 55 embed_failed (one shared) = 56; 50 healed, 6 next cycle.
       await vi.waitFor(() => {
         const done = (ctx.stderr as ReturnType<typeof vi.fn>).mock.calls.find(
@@ -4534,7 +4609,7 @@ describe("hostPlugin createPlugin", () => {
     }
 
     it("heal stops after 3 failures in a row, and puts documents that keep failing at the back", async () => {
-      const paths = Array.from({ length: 10 }, (_, i) => `/tmp/heal-${i}.md`);
+      const paths = Array.from({ length: 10 }, (_, i) => join(hostRoot, `heal-${i}.md`));
       const alwaysFails = new Set(paths.slice(0, 3)); // e.g. over the provider's token limit
       try {
         const first = await healOnce(paths, (p) => alwaysFails.has(p));
@@ -4583,7 +4658,7 @@ describe("hostPlugin createPlugin", () => {
     it("seeds the scan cache only from indexed rows, so a failed file is retried after a restart", async () => {
       const { ctx } = makeContext(hostRoot, {}, { pluginDataDir: hostRoot });
       mockDocuments = [
-        { id: "a", doc_id: "a", doc_name: "a.md", doc_type: "md", type: "md", path: "/tmp/a.md",
+        { id: "a", doc_id: "a", doc_name: "a.md", doc_type: "md", type: "md", path: join(hostRoot, "a.md"),
           status: "indexed", mtime_ms: 1_700_000_000_000 },
         { id: "f", doc_id: "f", doc_name: "f.md", doc_type: "md", type: "md", path: "/tmp/failed.md",
           status: "failed", mtime_ms: 1_700_000_000_000 },
@@ -4594,14 +4669,14 @@ describe("hostPlugin createPlugin", () => {
       await plugin.handlers.index_scan();
       await vi.waitFor(() => expect(prePopulateCacheMock).toHaveBeenCalled(), { timeout: 3000 });
       const seeded = (prePopulateCacheMock.mock.calls.at(-1)![0] as Array<{ path: string }>).map((d) => d.path);
-      expect(seeded).toEqual(["/tmp/a.md"]);
+      expect(seeded).toEqual([join(hostRoot, "a.md")]);
       // Nor does the DB-to-state sync record the failed rows as indexed.
       await vi.waitFor(async () => {
         const state = JSON.parse(await readFile(join(hostRoot, "index-state.json"), "utf-8"));
-        expect(Object.keys(state.entries)).toEqual(["/tmp/a.md"]);
+        expect(Object.keys(state.entries)).toEqual([join(hostRoot, "a.md")]);
       });
       const fromState = [...(prePopulateCacheFromStateMock.mock.calls.at(-1)![0] as Map<string, unknown>).keys()];
-      expect(fromState.every((p) => p === "/tmp/a.md")).toBe(true);
+      expect(fromState.every((p) => p === join(hostRoot, "a.md"))).toBe(true);
     });
 
     it("heal deferred when no embedding key — detect runs key-free, no reindex", async () => {
