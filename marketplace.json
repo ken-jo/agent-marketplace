@@ -1639,8 +1639,14 @@
       "path": "mcp/memory-mcp",
       "displayName": "Memory MCP",
       "description": "Keeps a local knowledge graph in Ave’s data folder. Before updating, stop Memory and copy your verified graph to mcp-data/memory-mcp/memory.jsonl under your Ave home. Keep the original. If unsure or the destination exists, defer the update. The server starts empty without this file and does not import the old cache.",
-      "latest": "2026.1.28",
+      "latest": "2026.1.29",
       "versions": [
+        {
+          "version": "2026.1.29",
+          "commit": "f2f5c7834db6b44e26663a7c555f6b7002f18ff7",
+          "minAppVersion": "0.18.0",
+          "publishedAt": "2027-01-01T18:46:55Z"
+        },
         {
           "version": "2026.1.28",
           "commit": "237f5ad8c0eaf7dd2836a3ecf8a25ae2bcd1ad24",
@@ -1936,9 +1942,15 @@
       "name": "stripe-mcp",
       "path": "mcp/stripe-mcp",
       "displayName": "Stripe MCP",
-      "description": "Version 0.3.4 runs a local program that reads STRIPE_SECRET_KEY. Version 1.0.0 connects directly to mcp.stripe.com without using that key. Sign in with Stripe in the browser to choose accounts, sandboxes and permissions. The server can read and change Stripe data within those permissions. Stripe asks you to confirm refunds and transfers in its Dashboard. The sign-in ends after 14 days.",
-      "latest": "1.0.0",
+      "description": "Version 0.3.4 runs a local program that reads STRIPE_SECRET_KEY. Since version 1.0.0 it connects directly to mcp.stripe.com without using that key. Sign in with Stripe in the browser to choose accounts, sandboxes and permissions. The server can read and change Stripe data within those permissions. Stripe asks you to confirm refunds and transfers in its Dashboard. The sign-in ends after 14 days.",
+      "latest": "1.0.1",
       "versions": [
+        {
+          "version": "1.0.1",
+          "commit": "f2f5c7834db6b44e26663a7c555f6b7002f18ff7",
+          "minAppVersion": "0.18.0",
+          "publishedAt": "2027-01-01T18:46:55Z"
+        },
         {
           "version": "1.0.0",
           "commit": "1e5d95461a7b677b145abfa856d75a8b11842d48",
