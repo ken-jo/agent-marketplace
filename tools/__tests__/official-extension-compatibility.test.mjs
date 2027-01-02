@@ -5,7 +5,7 @@ import { pluginAuthority, compareVersions } from "../repo.mjs";
 
 // Exercise the real official manifests and descriptors, not synthetic packages.
 // Release bytes are independently checked by release.mjs verify.
-const minimumVersions = { "hello-world": "0.16.0", "local-indexer": "0.17.4", meeting: "0.17.0" };
+const minimumVersions = { "hello-world": "0.16.0", "local-indexer": "0.18.0", meeting: "0.17.0" };
 for (const [name, minimumVersion] of Object.entries(minimumVersions)) {
   test(`${name}: the protocol-5 source is ready for a later release pin`, () => {
     const read = (path) => JSON.parse(readFileSync(new URL(`../../plugins/${name}/${path}`, import.meta.url), "utf8"));

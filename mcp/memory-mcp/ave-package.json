@@ -2,8 +2,8 @@
   "schemaVersion": 2,
   "kind": "mcp",
   "name": "memory-mcp",
-  "version": "2026.1.28",
-  "minAppVersion": "0.17.4",
+  "version": "2026.1.29",
+  "minAppVersion": "0.18.0",
   "displayName": "Memory MCP",
   "description": "Keeps a local knowledge graph in Ave’s data folder. Before updating, stop Memory and copy your verified graph to mcp-data/memory-mcp/memory.jsonl under your Ave home. Keep the original. If unsure or the destination exists, defer the update. The server starts empty without this file and does not import the old cache.",
   "author": {

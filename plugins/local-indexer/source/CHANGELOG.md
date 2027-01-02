@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.8.9] - Unreleased
+
+- Requires Ave 0.18.0 or newer. Ave 0.17.4, which 0.8.8 names, was never published. Nothing else changes.
+
 ## [0.8.8] - Unreleased
 
 - Requires Ave 0.17.4 or newer for worker recovery after a refused Windows update.
